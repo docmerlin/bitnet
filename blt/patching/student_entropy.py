@@ -6,44 +6,12 @@ import torch
 import torch.nn as nn
 
 from blt.config import TernaryBLTConfig
-from blt.patching.teacher_patcher import normalize_patch_lengths
+from blt.patching.entropy_model import cap_patch_lengths, patch_lengths_from_starts
 
 
 def _causal_mask(seq_len: int, device: torch.device) -> torch.Tensor:
     mask = torch.full((seq_len, seq_len), float("-inf"), device=device)
     return torch.triu(mask, diagonal=1)
-
-
-def _split_segment_length(length: int, max_patch_length: int | None) -> list[int]:
-    if max_patch_length is None or max_patch_length <= 0:
-        return [length]
-    chunks: list[int] = []
-    remaining = length
-    while remaining > max_patch_length:
-        chunks.append(max_patch_length)
-        remaining -= max_patch_length
-    chunks.append(remaining)
-    return chunks
-
-
-def _patch_lengths_from_boundary_mask(boundary_mask: torch.Tensor, *, max_patch_length: int | None = None) -> torch.Tensor:
-    batch_lengths: list[list[int]] = []
-    max_patches = 0
-    for row in boundary_mask.to(dtype=torch.bool):
-        starts = torch.nonzero(row, as_tuple=False).flatten().tolist()
-        if not starts or starts[0] != 0:
-            starts = [0] + starts
-        starts.append(row.numel())
-        lengths: list[int] = []
-        for start_index, end_index in zip(starts, starts[1:]):
-            lengths.extend(_split_segment_length(end_index - start_index, max_patch_length))
-        batch_lengths.append(lengths)
-        max_patches = max(max_patches, len(lengths))
-
-    patch_lengths = boundary_mask.new_zeros((boundary_mask.size(0), max_patches), dtype=torch.long)
-    for index, lengths in enumerate(batch_lengths):
-        patch_lengths[index, : len(lengths)] = torch.tensor(lengths, dtype=torch.long, device=boundary_mask.device)
-    return patch_lengths
 
 
 class StudentEntropyModel(nn.Module):
@@ -93,8 +61,9 @@ class StudentEntropyModel(nn.Module):
     ) -> torch.Tensor:
         boundary_mask = boundary_logits > threshold
         boundary_mask[:, 0] = True
-        patch_lengths = _patch_lengths_from_boundary_mask(boundary_mask, max_patch_length=self.max_patch_length)
-        return normalize_patch_lengths(patch_lengths, boundary_logits.size(1))
+        # Vectorized: one cap scan + one scatter, rows already sum to seq_len.
+        starts = cap_patch_lengths(boundary_mask, self.max_patch_length or 0)
+        return patch_lengths_from_starts(starts)
 
     def predict_patch_lengths(self, input_ids: torch.Tensor, *, threshold: float = 0.0) -> torch.Tensor:
         boundary_logits = self.forward(input_ids)

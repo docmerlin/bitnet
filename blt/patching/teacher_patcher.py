@@ -31,6 +31,23 @@ def patch_ids_from_lengths(patch_lengths: torch.Tensor, seq_len: int) -> torch.T
     return (positions >= cumulative.unsqueeze(-1)).sum(dim=1)
 
 
+def _fit_rows(lengths: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+    """Trim or extend each row of ``lengths`` to sum to its ``targets`` entry.
+
+    Same algorithm as :func:`blt.mlx_patching.normalize_patch_lengths_to_targets`:
+    patch ``i`` keeps ``clip(target - offset_i, 0, len_i)``, then any shortfall
+    lands on the last non-empty patch (patch 0 for an empty row). No per-row loop
+    and no host sync, so ``torch.compile`` sees no graph break here.
+    """
+    offsets = lengths.cumsum(dim=-1) - lengths
+    trimmed = torch.minimum((targets - offsets).clamp_min(0), lengths)
+    shortfall = targets - trimmed.sum(dim=-1, keepdim=True)
+    columns = torch.arange(lengths.size(1), device=lengths.device).view(1, -1)
+    last = torch.where(trimmed > 0, columns, -1).amax(dim=-1, keepdim=True).clamp_min(0)
+    extended = trimmed + torch.where(columns == last, shortfall, 0)
+    return torch.where(targets == 0, 0, extended)
+
+
 def normalize_patch_lengths_to_targets(
     patch_lengths: torch.Tensor,
     target_lengths: torch.Tensor,
@@ -40,15 +57,13 @@ def normalize_patch_lengths_to_targets(
     if target_lengths.ndim != 1 or target_lengths.size(0) != patch_lengths.size(0):
         raise ValueError("target_lengths must be shaped [batch]")
 
-    normalized = patch_lengths.clone().to(dtype=torch.long)
-    for row, target_length in zip(normalized, target_lengths.tolist()):
-        if target_length < 0:
-            raise ValueError("target lengths must be non-negative")
-        if target_length == 0:
-            row.zero_()
-            continue
-        row.copy_(normalize_patch_lengths(row.unsqueeze(0), target_length)[0])
-    return normalized
+    lengths = patch_lengths.to(dtype=torch.long)
+    if lengths.size(1) == 0:
+        return lengths.clone()
+    # No negative-target check: reading the values would sync. Targets are
+    # attention-mask row sums, which cannot be negative.
+    targets = target_lengths.to(device=lengths.device, dtype=torch.long).view(-1, 1)
+    return _fit_rows(lengths, targets)
 
 
 def patch_presence_mask(patch_lengths: torch.Tensor) -> torch.Tensor:
@@ -93,38 +108,13 @@ def patch_membership_mask(
 
 def normalize_patch_lengths(patch_lengths: torch.Tensor, target_length: int) -> torch.Tensor:
     """Trim or extend trailing patches so lengths sum to ``target_length``."""
-
-    normalized = patch_lengths.clone().to(dtype=torch.long)
-    for row in normalized:
-        total = int(row.sum().item())
-        if total == target_length:
-            continue
-
-        if target_length < 0:
-            raise ValueError("target_length must be non-negative")
-        if target_length == 0:
-            row.zero_()
-            continue
-
-        valid = torch.nonzero(row > 0, as_tuple=False).flatten()
-        if valid.numel() == 0:
-            row[0] = target_length
-            continue
-
-        if total > target_length:
-            overflow = total - target_length
-            for index in reversed(valid.tolist()):
-                if overflow <= 0:
-                    break
-                removable = min(int(row[index].item()), overflow)
-                row[index] -= removable
-                overflow -= removable
-            if overflow != 0:
-                raise ValueError("could not normalize patch lengths down to the target length")
-        else:
-            row[valid[-1]] += target_length - total
-
-    return normalized
+    if target_length < 0:
+        raise ValueError("target_length must be non-negative")
+    lengths = patch_lengths.to(dtype=torch.long)
+    if lengths.size(1) == 0:
+        return lengths.clone()
+    targets = torch.full((lengths.size(0), 1), target_length, dtype=torch.long, device=lengths.device)
+    return _fit_rows(lengths, targets)
 
 
 def pool_patch_representations(
@@ -147,17 +137,20 @@ def pool_patch_representations(
     else:
         token_mask = token_mask.to(device=hidden_states.device, dtype=torch.bool)
 
+    # One scatter over the whole batch rather than a per-row index_add_ loop.
+    # Masked bytes, ids of -1 (padding) and ids past the last patch get weight 0.
     max_num_patches = patch_lengths.size(1)
+    in_range = token_mask & (patch_ids >= 0) & (patch_ids < max_num_patches)
+    weights = in_range.to(hidden_states.dtype)
+    index = patch_ids.clamp(0, max(max_num_patches - 1, 0))
     pooled = hidden_states.new_zeros(batch_size, max_num_patches, hidden_dim)
-    counts = hidden_states.new_zeros(batch_size, max_num_patches, 1)
-    ones = hidden_states.new_ones(seq_len, 1)
-
-    for batch_index in range(batch_size):
-        valid = token_mask[batch_index]
-        if not torch.any(valid):
-            continue
-        pooled[batch_index].index_add_(0, patch_ids[batch_index][valid], hidden_states[batch_index][valid])
-        counts[batch_index].index_add_(0, patch_ids[batch_index][valid], ones[: valid.sum()])
+    counts = hidden_states.new_zeros(batch_size, max_num_patches)
+    if max_num_patches:
+        pooled = pooled.scatter_add(
+            1, index.unsqueeze(-1).expand(-1, -1, hidden_dim), hidden_states * weights.unsqueeze(-1)
+        )
+        counts = counts.scatter_add(1, index, weights)
+    counts = counts.unsqueeze(-1)
 
     if pooling == "mean":
         pooled = pooled / counts.clamp_min(1.0)
