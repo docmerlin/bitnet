@@ -10,8 +10,9 @@ against the BLT torch modules and parity-tested against them.
 
 Conventions worth stating because they are easy to get silently wrong:
 
-- RoPE rotates *interleaved pairs* (``x[0::2]``/``x[1::2]``), the GPT-NeoX form,
-  not the half-split Llama form. ``cos``/``sin`` are repeat-interleaved to match.
+- RoPE rotates *interleaved pairs* (``x[0::2]``/``x[1::2]``), the original
+  RoFormer/GPT-J form (``mx.fast.rope(traditional=True)``), not the half-split
+  NeoX/Llama form.
 - ``RMSNorm`` uses the float32 machine epsilon, because ``torch.nn.RMSNorm``
   defaults ``eps=None`` and falls back to ``finfo(dtype).eps``. MLX's own default
   is 1e-5, which would quietly diverge.
@@ -35,25 +36,17 @@ _TORCH_FLOAT32_EPS = 1.1920928955078125e-07
 _MASK_FLOOR = -3.4028234663852886e38
 
 
-def rotate_half(x: mx.array) -> mx.array:
-    """Rotate the last dimension by pairs, matching ``utils.rotate_half``."""
-    x_even = x[..., 0::2]
-    x_odd = x[..., 1::2]
-    return mx.stack([-x_odd, x_even], axis=-1).reshape(x.shape)
+def rope(x: mx.array, *, theta: float, offset: int = 0) -> mx.array:
+    """RoPE on ``x`` [batch, heads, seq, head_dim], matching ``utils.apply_rotary_emb``.
 
+    ``traditional=True`` rotates consecutive pairs, the layout ``utils.rotate_half``
+    uses. The fused kernel needs no cos/sin tables, so decode at ``offset`` costs
+    O(new positions), not O(offset).
 
-def build_rope_cache(seq_len: int, dim: int, *, theta: float = 10000.0) -> tuple[mx.array, mx.array]:
-    positions = mx.arange(seq_len, dtype=mx.float32)
-    inv_freq = 1.0 / (theta ** (mx.arange(0, dim, 2, dtype=mx.float32) / dim))
-    freqs = positions[:, None] * inv_freq[None, :]
-    return mx.repeat(mx.cos(freqs), 2, axis=-1), mx.repeat(mx.sin(freqs), 2, axis=-1)
-
-
-def apply_rotary_emb(x: mx.array, cos: mx.array, sin: mx.array) -> mx.array:
-    """``x`` is [batch, heads, seq, head_dim]."""
-    cos = cos[None, None].astype(x.dtype)
-    sin = sin[None, None].astype(x.dtype)
-    return (x * cos) + (rotate_half(x) * sin)
+    Needs MLX with PrismML-Eng/mlx 76a977ca (ml-explore #3498): older builds
+    rotate only batch row 0 for ``seq == 1``, ``batch > 1``, scalar offset.
+    """
+    return mx.fast.rope(x, x.shape[-1], traditional=True, base=theta, scale=1.0, offset=offset)
 
 
 def causal_window_attention_bias(seq_len: int, window: int | None, *, dtype=mx.float32) -> mx.array:
@@ -288,9 +281,8 @@ class MLXTernarySelfAttention(nn.Module):
     def __call__(self, x: mx.array, attention_mask: mx.array | None = None) -> mx.array:
         batch_size, seq_len, _ = x.shape
         q, k, v = self._project_qkv(x)
-        cos, sin = build_rope_cache(seq_len, self.head_dim, theta=self.rope_theta)
-        q = apply_rotary_emb(q, cos, sin)
-        k = apply_rotary_emb(k, cos, sin)
+        q = rope(q, theta=self.rope_theta)
+        k = rope(k, theta=self.rope_theta)
 
         if self._chunkable(seq_len, attention_mask):
             context = self._windowed_attend(q, k, v)
@@ -319,9 +311,8 @@ class MLXTernarySelfAttention(nn.Module):
         """
         batch_size, seq_len, _ = x.shape
         q, k, v = self._project_qkv(x)
-        cos, sin = build_rope_cache(seq_len, self.head_dim, theta=self.rope_theta)
-        q = apply_rotary_emb(q, cos, sin)
-        k = apply_rotary_emb(k, cos, sin)
+        q = rope(q, theta=self.rope_theta)
+        k = rope(k, theta=self.rope_theta)
         if self._chunkable(seq_len, None):
             context = self._windowed_attend(q, k, v)
         else:
@@ -346,11 +337,8 @@ class MLXTernarySelfAttention(nn.Module):
         batch_size, new_len, _ = x.shape
         q, k_new, v_new = self._project_qkv(x)
         total = offset + new_len
-        cos, sin = build_rope_cache(total, self.head_dim, theta=self.rope_theta)
-        cos = cos[offset:total]
-        sin = sin[offset:total]
-        q = apply_rotary_emb(q, cos, sin)
-        k_new = apply_rotary_emb(k_new, cos, sin)
+        q = rope(q, theta=self.rope_theta, offset=offset)
+        k_new = rope(k_new, theta=self.rope_theta, offset=offset)
         k = mx.concatenate([cache[0], k_new], axis=2)
         v = mx.concatenate([cache[1], v_new], axis=2)
         window = self.local_window

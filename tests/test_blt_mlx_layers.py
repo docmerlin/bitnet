@@ -27,8 +27,7 @@ from blt.mlx_layers import (
     MLXTernaryPatchGather,
     MLXTernarySelfAttention,
     MLXTransformerBlock,
-    apply_rotary_emb,
-    build_rope_cache,
+    rope,
 )
 
 # Was 2e-4, which only held while the FFN mid quantised to eye(N)/N and so
@@ -72,9 +71,11 @@ def test_rope_matches_torch():
     x = rng.standard_normal((2, 4, 16, 8)).astype(np.float32)
     cos, sin = torch_cache(16, 8, theta=10000.0)
     expected = torch_rope(torch.from_numpy(x), cos, sin).numpy()
-
-    mlx_cos, mlx_sin = build_rope_cache(16, 8, theta=10000.0)
-    _close(expected, apply_rotary_emb(mx.array(x), mlx_cos, mlx_sin))
+    _close(expected, rope(mx.array(x), theta=10000.0))
+    # Decode path: positions 10..15 rotated at an offset match the full table rows.
+    _close(expected[:, :, 10:], rope(mx.array(x[:, :, 10:]), theta=10000.0, offset=10))
+    # Single-position batched decode: the shape a scalar mx.fast.rope offset gets wrong.
+    _close(expected[:, :, 12:13], rope(mx.array(np.ascontiguousarray(x[:, :, 12:13])), theta=10000.0, offset=12))
 
 
 @pytest.mark.parametrize("in_features,out_features", [(64, 64), (64, 256), (48, 64)])
