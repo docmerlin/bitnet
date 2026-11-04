@@ -917,7 +917,11 @@ def load_checkpoint(path: Path, model: MLXBitNet, optimizer: optim.Optimizer) ->
     optimizer.state = tree_unflatten(list(optimizer_state.items()))
     metadata = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
     if metadata.get("mlx_random_state") is not None:
-        mx.random.state[:] = [mx.array(value, dtype=mx.uint32) for value in metadata["mlx_random_state"]]
+        # ponytail: MLX >= 0.32 made mx.random.state read-only with no public
+        # setter; its iterator still walks the live key list, reached via
+        # __reduce__. Swap for a real setter if MLX adds one.
+        live_state = iter(mx.random.state).__reduce__()[1][0]
+        live_state[:] = [mx.array(value, dtype=mx.uint32) for value in metadata["mlx_random_state"]]
     return metadata["trainer_state"]
 
 

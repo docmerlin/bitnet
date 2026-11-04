@@ -218,3 +218,21 @@ def test_migration_leaves_a_current_checkpoint_alone() -> None:
     mx.eval(model.parameters())
     expected = dict(tree_flatten(optimizer.state))
     assert migrate_two_group_optimizer_state(dict(expected), expected, optimizer) == expected
+
+
+def test_resume_restores_the_mlx_random_stream(tmp_path) -> None:
+    # MLX >= 0.32 made mx.random.state read-only; resume must still replay the
+    # same draws, not just load without error.
+    config = _config()
+    model = MLXBitNet(config)
+    optimizer = _optimizer()
+    optimizer.init(model.trainable_parameters())
+    mx.eval(model.parameters())
+    mx.random.seed(7)
+    path = save_checkpoint(tmp_path, model, optimizer, config, {"step": 1}, "ckpt")
+    expected = mx.random.uniform(shape=(4,))
+
+    mx.random.seed(123)  # drift the global stream
+    mx.random.uniform(shape=(4,))
+    load_checkpoint(path, model, optimizer)
+    assert mx.array_equal(mx.random.uniform(shape=(4,)), expected).item()

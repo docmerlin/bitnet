@@ -701,6 +701,11 @@ class MLXEngram(nn.Module):
         return convolved
 
     def __call__(self, hidden_states: mx.array, input_ids: mx.array, segment_ids: mx.array | None) -> mx.array:
+        # Ids index the hash tables. Activation checkpointing differentiates every
+        # argument, and MLX >= 0.32 raises on a gather VJP w.r.t. indices.
+        input_ids = mx.stop_gradient(input_ids)
+        if segment_ids is not None:
+            segment_ids = mx.stop_gradient(segment_ids)
         value, normalized = self._values(hidden_states, input_ids, segment_ids)
         return value + nn.silu(self._convolve(normalized, segment_ids))
 
@@ -1210,7 +1215,8 @@ class MLXPaTHAttention(nn.Module):
         summary = mx.mean(key_blocks.astype(mx.float32), axis=3)
         probe = q_chunk[:, :, :1].astype(mx.float32)
         scores = mx.sum(summary * probe, axis=-1)
-        chosen = mx.argpartition(-scores, kth=take - 1, axis=-1)[..., :take]
+        # Indices carry no gradient; MLX >= 0.32 raises unless that is explicit.
+        chosen = mx.stop_gradient(mx.argpartition(-scores, kth=take - 1, axis=-1)[..., :take])
         chosen = chosen[:, :, :, None, None]
         selected_k = mx.take_along_axis(key_blocks, chosen, axis=2).reshape(
             batch, heads, take * block, dim
