@@ -110,6 +110,9 @@ class MLXBitNetMainNetwork(nn.Module):
         span_conditioning: bool = True,
         adaptive_looping: bool = True,
         loop_skip_threshold: float = 0.0,
+        identity_path_gate: bool = True,
+        hard_concrete_gate: bool = True,
+        gate_temperature: float = 1.0,
     ) -> None:
         super().__init__()
         if backbone is not None:
@@ -146,6 +149,11 @@ class MLXBitNetMainNetwork(nn.Module):
         if not 0.0 <= float(loop_skip_threshold) <= 1.0:
             raise ValueError(f"loop_skip_threshold must be in [0, 1], got {loop_skip_threshold}")
         self.loop_skip_threshold = float(loop_skip_threshold)
+        self.identity_path_gate = bool(identity_path_gate)
+        self.hard_concrete_gate = bool(hard_concrete_gate)
+        if float(gate_temperature) <= 0.0:
+            raise ValueError(f"gate_temperature must be > 0, got {gate_temperature}")
+        self.gate_temperature = float(gate_temperature)
         self.last_executed_loops = 0
         self.last_skipped_loops = 0
         self.backbone = (
@@ -178,28 +186,33 @@ class MLXBitNetMainNetwork(nn.Module):
         )
         if self.adaptive_looping and extra_loops > 0:
             self.loop_gate_proj = nn.Linear(2, extra_loops, bias=True)
-            # Positive initial slope on surprise (col 1) and positive bias (+1.5)
-            # so extra loops start open (~0.82-0.92) with strong gradients and
-            # naturally favor higher-surprise boundaries from step 0.
+            # Positive initial slope on surprise (col 1) and positive bias so extra
+            # loops start open (~0.82-0.96, unclipped even under stretched hard-sigmoid)
+            # with strong gradients and naturally favor higher-surprise boundaries.
+            init_slope = 0.8 if self.hard_concrete_gate else 1.0
+            init_bias = 1.2 if self.hard_concrete_gate else 1.5
             init_w = mx.concatenate(
                 [
                     mx.zeros((extra_loops, 1), dtype=mx.float32),
-                    mx.ones((extra_loops, 1), dtype=mx.float32),
+                    mx.full((extra_loops, 1), init_slope, dtype=mx.float32),
                 ],
                 axis=1,
             )
             self.loop_gate_proj.weight = init_w
-            self.loop_gate_proj.bias = mx.full((extra_loops,), 1.5, dtype=mx.float32)
+            self.loop_gate_proj.bias = mx.full((extra_loops,), init_bias, dtype=mx.float32)
         else:
             self.loop_gate_proj = None
 
         self.output_norm = nn.RMSNorm(config.main_dim, eps=_TORCH_FLOAT32_EPS)
 
-    def adapter_config(self) -> dict[str, bool]:
+    def adapter_config(self) -> dict[str, bool | float]:
         """Serializable BitLoom adapter settings persisted alongside ``main_config.json``."""
         return {
             "span_conditioning": self.span_conditioning,
             "adaptive_looping": self.adaptive_looping,
+            "identity_path_gate": self.identity_path_gate,
+            "hard_concrete_gate": self.hard_concrete_gate,
+            "gate_temperature": self.gate_temperature,
         }
 
     @staticmethod
@@ -251,15 +264,31 @@ class MLXBitNetMainNetwork(nn.Module):
         if self.loop_gate_proj is not None and active_loops > 1:
             g_dtype = self.loop_gate_proj.weight.dtype
             logits = self.loop_gate_proj(feat.astype(g_dtype)).astype(mx.float32)
-            extra_needed = active_loops - 1
-            if logits.shape[-1] >= extra_needed:
-                gate_rest = mx.sigmoid(logits[..., :extra_needed])
+            scaled = logits / self.gate_temperature
+            if self.hard_concrete_gate:
+                # Stretched hard-sigmoid: hits exact 0.0 (below -2.4) and exact 1.0 (above +2.4)
+                # while staying smooth and differentiable in between.
+                activated = mx.clip(mx.sigmoid(scaled) * 1.2 - 0.1, 0.0, 1.0)
             else:
-                pad_cols = extra_needed - logits.shape[-1]
-                gate_rest = mx.concatenate(
-                    [mx.sigmoid(logits), mx.ones((*logits.shape[:-1], pad_cols), dtype=mx.float32)],
+                activated = mx.sigmoid(scaled)
+            extra_needed = active_loops - 1
+            if activated.shape[-1] >= extra_needed:
+                raw_rest = activated[..., :extra_needed]
+            else:
+                pad_cols = extra_needed - activated.shape[-1]
+                raw_rest = mx.concatenate(
+                    [activated, mx.ones((*activated.shape[:-1], pad_cols), dtype=mx.float32)],
                     axis=-1,
                 )
+            # Enforce monotonic survival across extra loops: g_r = g_{r-1} * raw_r
+            # so exiting at loop r guarantees exact 0.0 on all deeper loops > r.
+            if extra_needed > 1:
+                cols = [raw_rest[..., 0:1]]
+                for idx in range(1, extra_needed):
+                    cols.append(cols[-1] * raw_rest[..., idx : idx + 1])
+                gate_rest = mx.concatenate(cols, axis=-1)
+            else:
+                gate_rest = raw_rest
             if mask is not None:
                 valid = mask.astype(mx.float32)
                 denom = mx.maximum(mx.sum(valid) * float(gate_rest.shape[-1]), mx.array(1.0, dtype=mx.float32))
@@ -306,6 +335,7 @@ class MLXBitNetMainNetwork(nn.Module):
             num_loops=num_loops,
             checkpoint_activations=self.checkpoint_activations,
             loop_gate=loop_gate,
+            identity_path_gate=self.identity_path_gate,
         )
         out = self.output_norm(hidden)
         if mask is not None:
@@ -336,6 +366,7 @@ class MLXBitNetMainNetwork(nn.Module):
             inputs_embeds=conditioned,
             loop_gate=loop_gate,
             loop_skip_threshold=self.loop_skip_threshold,
+            identity_path_gate=self.identity_path_gate,
         )
         return self.output_norm(hidden), cache
 
@@ -373,6 +404,7 @@ class MLXBitNetMainNetwork(nn.Module):
             inputs_embeds=conditioned,
             loop_gate=loop_gate,
             exec_loops=exec_loops,
+            identity_path_gate=self.identity_path_gate,
         )
         return self.output_norm(hidden), cache
 
@@ -410,6 +442,9 @@ def build_bitloom(
     span_conditioning: bool = True,
     adaptive_looping: bool = True,
     loop_skip_threshold: float = 0.0,
+    identity_path_gate: bool = True,
+    hard_concrete_gate: bool = True,
+    gate_temperature: float = 1.0,
 ):
     """Build a BitLoom model: H-Net dynamic chunking wrapping looped :class:`MLXBitNet`."""
     from hnet.mlx_model import MLXTernaryHNetModel
@@ -423,6 +458,9 @@ def build_bitloom(
         span_conditioning=span_conditioning,
         adaptive_looping=adaptive_looping,
         loop_skip_threshold=loop_skip_threshold,
+        identity_path_gate=identity_path_gate,
+        hard_concrete_gate=hard_concrete_gate,
+        gate_temperature=gate_temperature,
     )
     return MLXTernaryHNetModel(hnet_config, main_network=main_network)
 

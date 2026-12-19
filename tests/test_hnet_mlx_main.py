@@ -243,6 +243,8 @@ def test_hnet_bitnet_compiled_training_and_checkpoint_roundtrip(tmp_path) -> Non
     assert float(mx.max(mx.abs(out_orig.logits - out_load.logits)).item()) == 0.0
     assert reloaded.inner_main_network.span_conditioning is True
     assert reloaded.inner_main_network.adaptive_looping is True
+    assert reloaded.inner_main_network.identity_path_gate is True
+    assert reloaded.inner_main_network.hard_concrete_gate is True
 
 
 def test_dead_embedding_and_lm_head_are_frozen_and_cmud_routes_synergies() -> None:
@@ -750,6 +752,183 @@ def test_generate_with_loop_skip_threshold_reports_skipped_loops() -> None:
     assert st.executed_loops == st.main_steps
     # Original threshold (0.0) restored after generate()
     assert model.inner_main_network.loop_skip_threshold == 0.0
+
+
+def test_identity_path_gate_exact_zero_matches_hard_skip() -> None:
+    """#2: Dense training with exact g=0 matches sparse hard-skip prefill & step to <1e-4."""
+    cfg = _hnet_cfg()
+    main_cfg = main_config_for(cfg, num_loops=3, path_window_size=64)
+
+    def _build(identity: bool, threshold: float) -> MLXBitNetMainNetwork:
+        mx.random.seed(101)
+        net = MLXBitNetMainNetwork(
+            cfg,
+            main_cfg,
+            span_conditioning=True,
+            adaptive_looping=True,
+            loop_skip_threshold=threshold,
+            identity_path_gate=identity,
+            hard_concrete_gate=True,
+        )
+        # Sharp slope on surprise so low-surprise chunks clip to exact 0.0,
+        # mid-surprise chunks take loop 1 only (loop 2 == exact 0.0),
+        # and high-surprise chunks take all 3 loops (including soft gates in [0.6, 1.0]).
+        net.loop_gate_proj.weight = mx.array([[0.0, 10.0], [0.0, 12.0]], dtype=mx.float32)
+        net.loop_gate_proj.bias = mx.array([-3.0, -9.0], dtype=mx.float32)
+        # Activate attention gates & output projections (initialized small for depth stability)
+        # so PaTH state divergence is strongly exercised.
+        for blk in net.backbone.blocks:
+            if blk.attn_gate is not None:
+                blk.attn_gate = mx.array([1.0], dtype=mx.float32)
+            if blk.attn is not None:
+                blk.attn.out.weight = blk.attn.out.weight * 50.0
+        mx.eval(net.parameters())
+        return net
+
+    mx.random.seed(7)
+    chunks = mx.random.normal((1, 10, 64))
+    probs = mx.array([[0.95, 0.52, 0.72, 0.51, 0.98, 0.50, 0.70, 0.53, 0.92, 0.74]], dtype=mx.float32)
+    spans = mx.array([[0, 2, 4, 1, 5, 2, 3, 1, 6, 3]], dtype=mx.int32)
+
+    net_id_dense = _build(identity=True, threshold=0.0)
+    _, gate, _ = net_id_dense._apply_synergies(
+        chunks, chunk_probs=probs, prev_spans=spans, mask=None, num_loops=3
+    )
+    mx.eval(gate)
+    g1 = gate[0, :, 1].tolist()
+    g2 = gate[0, :, 2].tolist()
+    # Verify test actually exercises exact zeros, soft active gates, and monotonic 1/2/3-loop tiers.
+    assert any(v == 0.0 for v in g1)
+    assert any(0.5 < v <= 1.0 for v in g1)
+    assert any(v1 > 0.5 and v2 == 0.0 for v1, v2 in zip(g1, g2))
+    assert any(v2 > 0.5 for v2 in g2)
+    assert all(v2 <= v1 + 1e-6 for v1, v2 in zip(g1, g2))
+
+    # 1. Dense training forward (all 10 chunks run through every loop)
+    out_dense = net_id_dense(chunks, chunk_probs=probs, prev_spans=spans)
+
+    # 2. Sparse prefill with hard skipping (g == 0 chunks physically omitted from loop caches)
+    net_id_sparse = _build(identity=True, threshold=0.5)
+    out_sparse_pre, cache_sparse = net_id_sparse.prefill(chunks, chunk_probs=probs, prev_spans=spans)
+
+    # 3. Sparse streaming prefill(prefix) + step(suffix)
+    net_id_stream = _build(identity=True, threshold=0.5)
+    split = 4
+    pre_part, cache_inc = net_id_stream.prefill(
+        chunks[:, :split], chunk_probs=probs[:, :split], prev_spans=spans[:, :split]
+    )
+    step_parts = [pre_part]
+    for t in range(split, chunks.shape[1]):
+        y_t, cache_inc = net_id_stream.step(
+            chunks[:, t : t + 1],
+            cache_inc,
+            chunk_probs=probs[:, t : t + 1],
+            prev_spans=spans[:, t : t + 1],
+        )
+        step_parts.append(y_t)
+    out_sparse_stream = mx.concatenate(step_parts, axis=1)
+    mx.eval(out_dense, out_sparse_pre, out_sparse_stream)
+
+    diff_pre = float(mx.max(mx.abs(out_dense - out_sparse_pre)).item())
+    diff_stream = float(mx.max(mx.abs(out_dense - out_sparse_stream)).item())
+    assert diff_pre < 1e-4, f"Identity-PaTH dense vs sparse prefill mismatch: {diff_pre}"
+    assert diff_stream < 1e-4, f"Identity-PaTH dense vs sparse stream mismatch: {diff_stream}"
+
+    # Verify the caches actually omitted the skipped chunks!
+    n_pre = main_cfg.num_prelude_layers
+    n_rec = main_cfg.num_recurrent_layers
+    assert cache_sparse.layers[n_pre].attention.open_len == 10
+    assert cache_sparse.layers[n_pre + n_rec].attention.open_len < 10
+    assert cache_sparse.layers[n_pre + 2 * n_rec].attention.open_len < cache_sparse.layers[n_pre + n_rec].attention.open_len
+
+    # Contrast: without identity_path_gate, dense vs hard-skip diverges noticeably on PaTH state.
+    net_old_dense = _build(identity=False, threshold=0.0)
+    net_old_sparse = _build(identity=False, threshold=0.5)
+    old_dense = net_old_dense(chunks, chunk_probs=probs, prev_spans=spans)
+    old_sparse, _ = net_old_sparse.prefill(chunks, chunk_probs=probs, prev_spans=spans)
+    mx.eval(old_dense, old_sparse)
+    old_diff = float(mx.max(mx.abs(old_dense - old_sparse)).item())
+    assert old_diff > 1e-3, f"expected noticeable mismatch without identity_path_gate, got {old_diff}"
+
+
+def test_identity_path_gate_infini_zero_write_and_finite_grads() -> None:
+    """All-zero Infini window writes nothing, and gradients stay finite with exact-zero gates."""
+    import mlx.nn as nn
+
+    cfg = _hnet_cfg()
+    main_cfg = main_config_for(cfg, num_loops=2, path_window_size=4)
+
+    mx.random.seed(109)
+    net_dense = MLXBitNetMainNetwork(
+        cfg,
+        main_cfg,
+        checkpoint_activations="recurrent",
+        span_conditioning=True,
+        adaptive_looping=True,
+        loop_skip_threshold=0.0,
+        identity_path_gate=True,
+        hard_concrete_gate=True,
+    )
+    net_dense.loop_gate_proj.weight = mx.array([[0.0, 10.0]], dtype=mx.float32)
+    net_dense.loop_gate_proj.bias = mx.array([-4.0], dtype=mx.float32)
+    for blk in net_dense.backbone.blocks:
+        if blk.attn_gate is not None:
+            blk.attn_gate = mx.array([1.0], dtype=mx.float32)
+    mx.eval(net_dense.parameters())
+
+    mx.random.seed(109)
+    net_sparse = MLXBitNetMainNetwork(
+        cfg,
+        main_cfg,
+        span_conditioning=True,
+        adaptive_looping=True,
+        loop_skip_threshold=0.5,
+        identity_path_gate=True,
+        hard_concrete_gate=True,
+    )
+    net_sparse.loop_gate_proj.weight = mx.array([[0.0, 10.0]], dtype=mx.float32)
+    net_sparse.loop_gate_proj.bias = mx.array([-4.0], dtype=mx.float32)
+    for blk in net_sparse.backbone.blocks:
+        if blk.attn_gate is not None:
+            blk.attn_gate = mx.array([1.0], dtype=mx.float32)
+    mx.eval(net_sparse.parameters())
+
+    # First window (4 chunks) all hit exact 0.0; second window (4 chunks) has soft+1.0 active gates.
+    mx.random.seed(15)
+    chunks = mx.random.normal((1, 8, 64))
+    probs = mx.array([[0.50, 0.51, 0.52, 0.50, 0.72, 0.95, 0.75, 0.98]], dtype=mx.float32)
+    spans = mx.array([[0, 2, 3, 2, 4, 5, 3, 6]], dtype=mx.int32)
+
+    out_dense = net_dense(chunks, chunk_probs=probs, prev_spans=spans)
+    out_sparse, _ = net_sparse.prefill(chunks, chunk_probs=probs, prev_spans=spans)
+    # Also verify soft-mode (threshold=0.0) prefill + step matches dense forward!
+    out_soft_pre, cache_soft = net_dense.prefill(chunks[:, :3], chunk_probs=probs[:, :3], prev_spans=spans[:, :3])
+    soft_steps = [out_soft_pre]
+    for t in range(3, 8):
+        yt, cache_soft = net_dense.step(
+            chunks[:, t : t + 1], cache_soft, chunk_probs=probs[:, t : t + 1], prev_spans=spans[:, t : t + 1]
+        )
+        soft_steps.append(yt)
+    out_soft_stream = mx.concatenate(soft_steps, axis=1)
+    mx.eval(out_dense, out_sparse, out_soft_stream)
+
+    assert float(mx.max(mx.abs(out_dense - out_sparse)).item()) < 1e-4
+    assert float(mx.max(mx.abs(out_dense - out_soft_stream)).item()) < 1e-4
+
+    # Gradients through checkpointed recurrent blocks must be finite (no softmax NaN on g=0 rows)
+    # and non-zero on loop_gate_proj (via the unclipped 0.72/0.75 chunks).
+    def loss_fn(m):
+        y = m(chunks, chunk_probs=probs, prev_spans=spans)
+        return mx.mean(y * y)
+
+    _, grads = nn.value_and_grad(net_dense, loss_fn)(net_dense)
+    flat_g = dict(tree_flatten(grads))
+    mx.eval(*flat_g.values())
+    for k, g in flat_g.items():
+        assert bool(mx.all(mx.isfinite(g)).item()), f"non-finite grad in {k}"
+    assert float(mx.max(mx.abs(flat_g["loop_gate_proj.weight"])).item()) > 0.0
+    assert float(mx.max(mx.abs(flat_g["loop_gate_proj.bias"])).item()) > 0.0
+
 
 
 

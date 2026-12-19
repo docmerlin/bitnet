@@ -1092,6 +1092,17 @@ val BPB 8.29 → 4.00, learned compression 2.02x → 3.42x (target 4.0x), stream
   per chunk and per loop (`loop_gate` in `MLXBitNet.hidden_states`, `prefill`, and
   `inference_step`), with exact streaming parity and optional `loop_gate_coef` ponder reg.
   *(Follow-up: optional hard early-exit skipping at inference when `g_r < threshold`.)*
+- [x] **Algebraic Identity-Transition PaTH (#2: zero train–inference mismatch for hard loop skipping).**
+  In loops `r >= 1` (`identity_path_gate=True`, `hard_concrete_gate=True`, default on in
+  `MLXBitNetMainNetwork` / `build_bitloom`), driving a chunk's stretched hard-sigmoid monotonic
+  gate `g_{m,r} -> 0.0` collapses all 6 stateful PaTH-FoX + Infini + Hyperloop transitions to
+  exact algebraic identities: pointwise lag-0 `path_conv` (`_path_pointwise_mode`), `beta *= g`
+  (Householder `I - 0·ww^T = I`), `log_forget *= g` (FoX decay `e^0 = 1`), off-diagonal causal
+  key logit bias `log(g)` (`-1e4` at `g=0`, keeping diagonal `k==q` unpenalized so skipped rows
+  never NaN softmax), Infini `sk *= g` (with zero-write `memory_initialized` guard), and
+  Hyperloop residual `streams + g·(next - streams)`. Verified **`0.000e+00`** max diff between
+  dense training forward (`g_m == 0.0`) and sparse hard-skip `prefill`/`step` (`threshold=0.5`),
+  plus finite checkpointed gradients (`tests/test_hnet_mlx_main.py`).
 - [x] **Span-aware chunk conditioning** (`span_conditioning=True` in `hnet/mlx_main.py`).
   Strictly causal `prev_spans` (`order[m] - order[m-1]`, tracked via `last_boundary_offset`
   in streaming `MLXStageCache`) + router boundary prob `p_t` feed a zero-initialized 2-layer

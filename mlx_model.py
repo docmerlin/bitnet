@@ -40,6 +40,14 @@ _effective_weight_cache: ContextVar[dict[tuple[object, str], object] | None] = C
 _recurrent_quantized_matmul: ContextVar[bool] = ContextVar("recurrent_quantized_matmul", default=False)
 # "last" = last-query PaTH decode (default); "recompute" = full open-chunk path_chunk baseline.
 _path_decode_mode: ContextVar[str] = ContextVar("path_decode_mode", default="last")
+_path_pointwise_mode: ContextVar[bool] = ContextVar("path_pointwise_mode", default=False)
+_path_token_gate: ContextVar[mx.array | None] = ContextVar("path_token_gate", default=None)
+
+
+def _key_gate_logit_bias(key_gate: mx.array) -> mx.array:
+    """Off-diagonal log-visibility bias for PaTH keys: 0 at g=1, -1e4 at g=0."""
+    g = key_gate.astype(mx.float32)
+    return mx.where(g > 0.0, mx.log(mx.maximum(g, 1e-6)), mx.array(-1e4, dtype=mx.float32))
 
 
 _MEMORY_EPS = 1e-6
@@ -1202,6 +1210,7 @@ class MLXPaTHAttention(nn.Module):
         *,
         reset_rows: mx.array | None = None,
         key_mask: mx.array | None = None,
+        key_weights: mx.array | None = None,
     ):
         """Paper Linear or Linear+Delta update; rows masks batch items that may write.
 
@@ -1219,24 +1228,30 @@ class MLXPaTHAttention(nn.Module):
         else:
             base_m = memory_m
             base_z = memory_z
-        sk = self._memory_features(keys.astype(mx.float32))
+        sk_raw = self._memory_features(keys.astype(mx.float32))
+        sk = sk_raw
         if key_mask is not None:
             sk = mx.where(key_mask[:, None, :, None], sk, 0.0)
+        if key_weights is not None:
+            sk = sk * key_weights.astype(mx.float32)[:, None, :, None]
         vf = values.astype(mx.float32)
         if self.config.infini_delta_rule:
-            den = mx.sum(sk * base_z[:, :, None, :], axis=-1, keepdims=True)
+            den = mx.sum(sk_raw * base_z[:, :, None, :], axis=-1, keepdims=True)
             den = mx.maximum(den, _MEMORY_EPS)
-            retrieved = (sk @ base_m) / den
+            retrieved = (sk_raw @ base_m) / den
             delta_v = vf - retrieved
             m_update = sk.swapaxes(-1, -2) @ delta_v
         else:
             m_update = sk.swapaxes(-1, -2) @ vf
         z_update = mx.sum(sk, axis=2)
-        rows_m = rows[:, None, None, None]
-        rows_z = rows[:, None, None]
+        write_rows = rows
+        if key_weights is not None:
+            write_rows = write_rows & (mx.sum(key_weights.astype(mx.float32), axis=1) > 0.0)
+        rows_m = write_rows[:, None, None, None]
+        rows_z = write_rows[:, None, None]
         next_m = mx.where(rows_m, base_m + m_update, memory_m)
         next_z = mx.where(rows_z, base_z + z_update, memory_z)
-        return next_m, next_z, memory_initialized | rows
+        return next_m, next_z, memory_initialized | write_rows
 
     def _topk_context(
         self, q_chunk: mx.array, keys: mx.array, values: mx.array, start: int
@@ -1302,11 +1317,14 @@ class MLXPaTHAttention(nn.Module):
             else self.path_down.forward_prepared(prepared_x)
         )
         projected = self.path_up(path_input)
-        convolved = (
-            projected * self.path_conv_weight[:, 2]
-            + self._shift(projected, segment_ids, 1) * self.path_conv_weight[:, 1]
-            + self._shift(projected, segment_ids, 2) * self.path_conv_weight[:, 0]
-        )
+        if _path_pointwise_mode.get():
+            convolved = projected * self.path_conv_weight[:, 2]
+        else:
+            convolved = (
+                projected * self.path_conv_weight[:, 2]
+                + self._shift(projected, segment_ids, 1) * self.path_conv_weight[:, 1]
+                + self._shift(projected, segment_ids, 2) * self.path_conv_weight[:, 0]
+            )
         convolved = nn.silu(convolved.astype(mx.float32)).reshape(
             x.shape[0], x.shape[1], self.config.num_attention_heads, self.head_dim
         )
@@ -1432,6 +1450,9 @@ class MLXPaTHAttention(nn.Module):
         return (
             self.fused_decode
             and _path_decode_mode.get() != "recompute"
+            and not _path_pointwise_mode.get()
+            and _path_token_gate.get() is None
+            and cache.key_gate is None
             and not self.cache_path_products
             and self.memory_dim == self.head_dim
             and self.head_dim in (32, 64, 128, 256)
@@ -1488,7 +1509,7 @@ class MLXPaTHAttention(nn.Module):
             v = qkv[:, :, 2].transpose(0, 2, 1, 3)
 
             convolved = projected * self.path_conv_weight[:, 2]
-            if cache.path_projected is not None and cache.path_projected.shape[1] > 0:
+            if not _path_pointwise_mode.get() and cache.path_projected is not None and cache.path_projected.shape[1] > 0:
                 history = cache.path_projected
                 hist_len = history.shape[1]
                 if hist_len >= 1:
@@ -1507,9 +1528,15 @@ class MLXPaTHAttention(nn.Module):
             beta = 2.0 * mx.sigmoid(self.path_beta(x).astype(mx.float32))
             forget_logits = self.path_forget(x).astype(mx.float32)
             log_forget = -mx.logaddexp(mx.zeros_like(forget_logits), -forget_logits)
+            step_gate = _path_token_gate.get()
+            if step_gate is not None:
+                g_f = step_gate.astype(mx.float32)
+                beta = beta * g_f[:, :, None]
+                log_forget = log_forget * g_f[:, :, None]
             if starting:
                 cache.q, cache.k, cache.v = q, k, v
                 cache.w, cache.beta, cache.log_forget = w, beta, log_forget
+                cache.key_gate = step_gate.astype(mx.float32) if step_gate is not None else None
                 cache.open_len = 1
                 cache.t_inverse = None
                 cache.wk = None
@@ -1520,10 +1547,28 @@ class MLXPaTHAttention(nn.Module):
                 cache.w = mx.concatenate((cache.w, w), axis=1)
                 cache.beta = mx.concatenate((cache.beta, beta), axis=1)
                 cache.log_forget = mx.concatenate((cache.log_forget, log_forget), axis=1)
+                if step_gate is not None:
+                    prev_g = (
+                        cache.key_gate
+                        if cache.key_gate is not None
+                        else mx.ones((batch, cache.open_len), dtype=mx.float32)
+                    )
+                    cache.key_gate = mx.concatenate((prev_g, step_gate.astype(mx.float32)), axis=1)
+                elif cache.key_gate is not None:
+                    cache.key_gate = mx.concatenate(
+                        (cache.key_gate, mx.ones((batch, 1), dtype=mx.float32)), axis=1
+                    )
                 cache.open_len = cache.open_len + 1
             if _path_decode_mode.get() == "recompute":
                 full, t_inverse, wk = self.path_chunk_with_state(
-                    cache.q, cache.k, cache.v, cache.w, cache.beta, cache.log_forget, None
+                    cache.q,
+                    cache.k,
+                    cache.v,
+                    cache.w,
+                    cache.beta,
+                    cache.log_forget,
+                    None,
+                    key_gate=cache.key_gate,
                 )
                 last = cache.open_len - 1
                 local = full[:, :, last : last + 1]
@@ -1543,6 +1588,7 @@ class MLXPaTHAttention(nn.Module):
                     cache.t_inverse,
                     None,
                     wk=cache.wk,
+                    key_gate=cache.key_gate,
                 )
             memory_context = self._retrieve_memory(q, cache.memory_m, cache.memory_z).astype(v.dtype)
             gate = mx.sigmoid(self.memory_gate)[None, :, None, None]
@@ -1559,6 +1605,7 @@ class MLXPaTHAttention(nn.Module):
                     cache.memory_m,
                     cache.memory_z,
                     cache.memory_initialized,
+                    key_weights=cache.key_gate,
                 )
             cache.clear_open_chunk()
         return self.out(context)
@@ -1636,6 +1683,11 @@ class MLXPaTHAttention(nn.Module):
     ) -> mx.array:
         batch, length, hidden = x.shape
         q, k, v, w, beta, log_forget, projected = self._project(x, None)
+        token_gate = _path_token_gate.get()
+        if token_gate is not None:
+            g_f = token_gate.astype(mx.float32)
+            beta = beta * g_f[:, :, None]
+            log_forget = log_forget * g_f[:, :, None]
         chunks = []
         chunk_width = min(self.fixed_block_width or self.config.path_window_size, self.config.path_window_size)
         n_complete = length // chunk_width
@@ -1651,12 +1703,13 @@ class MLXPaTHAttention(nn.Module):
                 None,
                 n_complete,
             )
-            if n_complete > 1
+            if n_complete > 1 and token_gate is None
             else None
         )
         for index in range(n_complete):
             start = index * chunk_width
             end = start + chunk_width
+            chunk_gate = token_gate[:, start:end] if token_gate is not None else None
             if stacked is not None:
                 local = stacked[:, index]
             else:
@@ -1668,6 +1721,7 @@ class MLXPaTHAttention(nn.Module):
                     beta[:, start:end],
                     log_forget[:, start:end],
                     None,
+                    key_gate=chunk_gate,
                 )
             memory_context = self._retrieve_memory(
                 q[:, :, start:end], cache.memory_m, cache.memory_z
@@ -1683,9 +1737,11 @@ class MLXPaTHAttention(nn.Module):
                     cache.memory_m,
                     cache.memory_z,
                     cache.memory_initialized,
+                    key_weights=chunk_gate,
                 )
             chunks.append(local)
         if remainder_start < length:
+            rem_gate = token_gate[:, remainder_start:] if token_gate is not None else None
             local, t_inverse, wk = self.path_chunk_with_state(
                 q[:, :, remainder_start:],
                 k[:, :, remainder_start:],
@@ -1694,6 +1750,7 @@ class MLXPaTHAttention(nn.Module):
                 beta[:, remainder_start:],
                 log_forget[:, remainder_start:],
                 None,
+                key_gate=rem_gate,
             )
             memory_context = self._retrieve_memory(
                 q[:, :, remainder_start:], cache.memory_m, cache.memory_z
@@ -1707,6 +1764,7 @@ class MLXPaTHAttention(nn.Module):
             cache.w = w[:, remainder_start:]
             cache.beta = beta[:, remainder_start:]
             cache.log_forget = log_forget[:, remainder_start:]
+            cache.key_gate = rem_gate.astype(mx.float32) if rem_gate is not None else None
             cache.open_len = length - remainder_start
             cache.t_inverse = t_inverse
             cache.wk = wk if self.cache_path_products else None
@@ -1742,8 +1800,12 @@ class MLXPaTHAttention(nn.Module):
         beta: mx.array,
         log_forget: mx.array,
         segment_ids: mx.array | None,
+        *,
+        key_gate: mx.array | None = None,
     ) -> mx.array:
-        output, _, _ = self.path_chunk_with_state(q, k, v, w, beta, log_forget, segment_ids)
+        output, _, _ = self.path_chunk_with_state(
+            q, k, v, w, beta, log_forget, segment_ids, key_gate=key_gate
+        )
         return output
 
     def path_chunk_with_state(
@@ -1756,6 +1818,8 @@ class MLXPaTHAttention(nn.Module):
         log_forget: mx.array,
         segment_ids: mx.array | None,
         query_start: int = 0,
+        *,
+        key_gate: mx.array | None = None,
     ) -> tuple[mx.array, mx.array, mx.array]:
         """PaTH chunk; returns ``(output, T, WK)`` so callers can reuse the solve.
 
@@ -1783,6 +1847,10 @@ class MLXPaTHAttention(nn.Module):
             logits = logits + prefix[..., :, None] - prefix[..., None, :]
             if segment_ids is not None:
                 keep = keep & (segment_ids[:, None, :, None] == segment_ids[:, None, None, :])
+            if key_gate is not None:
+                off_diag = mx.tril(mx.ones((length, length), dtype=mx.bool_), k=-1)
+                bias = _key_gate_logit_bias(key_gate)[:, None, None, :]
+                logits = logits + mx.where(off_diag, bias, mx.array(0.0, dtype=mx.float32))
         else:
             q_pos = mx.arange(query_start, length)[:, None]
             k_pos = mx.arange(length)[None, :]
@@ -1794,6 +1862,10 @@ class MLXPaTHAttention(nn.Module):
                 keep = keep & (
                     segment_ids[:, None, query_start:, None] == segment_ids[:, None, None, :]
                 )
+            if key_gate is not None:
+                off_diag = q_pos > k_pos
+                bias = _key_gate_logit_bias(key_gate)[:, None, None, :]
+                logits = logits + mx.where(off_diag, bias, mx.array(0.0, dtype=mx.float32))
         logits = mx.where(keep, logits, -1e9)
         return mx.softmax(logits, axis=-1).astype(v.dtype) @ v, t_inverse, wk
 
@@ -1870,6 +1942,7 @@ class MLXPaTHAttention(nn.Module):
         segment_ids: mx.array | None = None,
         *,
         wk: mx.array | None = None,
+        key_gate: mx.array | None = None,
     ) -> mx.array:
         """Last-query PaTH using a provided running T (no system rebuild or re-solve)."""
         length = q.shape[2]
@@ -1884,6 +1957,10 @@ class MLXPaTHAttention(nn.Module):
         logits = (qk - corrected) * self.head_dim**-0.5
         prefix = mx.cumsum(log_forget.transpose(0, 2, 1).astype(mx.float32), axis=-1)
         logits = logits + prefix[:, :, length - 1 : length, None] - prefix[:, :, None, :]
+        if key_gate is not None and length > 1:
+            bias = _key_gate_logit_bias(key_gate[:, : length - 1])[:, None, None, :]
+            zero_self = mx.zeros((bias.shape[0], 1, 1, 1), dtype=mx.float32)
+            logits = logits + mx.concatenate((bias, zero_self), axis=-1)
         if segment_ids is not None:
             keep = segment_ids[:, None, length - 1 : length, None] == segment_ids[:, None, None, :]
             logits = mx.where(keep, logits, -1e9)
@@ -1953,9 +2030,14 @@ class MLXPaTHAttention(nn.Module):
         memory_z: mx.array,
         memory_initialized: mx.array,
         update_memory: bool,
+        token_gate: mx.array | None = None,
     ):
         batch, length, hidden = x.shape
         q, k, v, w, beta, log_forget, _ = self._project(x, segment_ids)
+        if token_gate is not None:
+            g_f = token_gate.astype(mx.float32)
+            beta = beta * g_f[:, :, None]
+            log_forget = log_forget * g_f[:, :, None]
         chunks = []
         bounds = self._chunk_bounds(length)
         all_rows = mx.ones((batch,), dtype=mx.bool_)
@@ -1970,11 +2052,12 @@ class MLXPaTHAttention(nn.Module):
         widths = {end - start for start, end in bounds}
         stacked = (
             self._batched_path_chunks(q, k, v, w, beta, log_forget, segment_ids, len(bounds))
-            if len(widths) == 1 and len(bounds) > 1
+            if len(widths) == 1 and len(bounds) > 1 and token_gate is None
             else None
         )
         for index, (start, end) in enumerate(bounds):
             chunk_segments = segment_ids[:, start:end] if segment_ids is not None else None
+            chunk_gate = token_gate[:, start:end] if token_gate is not None else None
             if stacked is None:
                 local = self.path_chunk(
                     q[:, :, start:end],
@@ -1984,6 +2067,7 @@ class MLXPaTHAttention(nn.Module):
                     beta[:, start:end],
                     log_forget[:, start:end],
                     chunk_segments,
+                    key_gate=chunk_gate,
                 )
             else:
                 local = stacked[:, index]
@@ -2018,6 +2102,7 @@ class MLXPaTHAttention(nn.Module):
                         memory_initialized,
                         reset_rows=reset_rows,
                         key_mask=key_mask,
+                        key_weights=chunk_gate,
                     )
                     memory_seg = end_seg
                 else:
@@ -2028,6 +2113,7 @@ class MLXPaTHAttention(nn.Module):
                         memory_m,
                         memory_z,
                         memory_initialized,
+                        key_weights=chunk_gate,
                     )
             chunks.append(local)
         context = mx.concatenate(chunks, axis=2).transpose(0, 2, 1, 3).reshape(batch, length, hidden)
@@ -2063,16 +2149,26 @@ class MLXPaTHAttention(nn.Module):
             mx.stop_gradient(self.memory_z),
             self.memory_initialized,
         )
+        token_gate = _path_token_gate.get()
         if checkpoint_activations:
             run = activation_checkpoint(self, self.forward_arrays)
         else:
             run = self.forward_arrays
-        output, memory_m, memory_z, memory_initialized = run(
-            x,
-            segment_ids,
-            *memory,
-            update_memory,
-        )
+        if token_gate is None:
+            output, memory_m, memory_z, memory_initialized = run(
+                x,
+                segment_ids,
+                *memory,
+                update_memory,
+            )
+        else:
+            output, memory_m, memory_z, memory_initialized = run(
+                x,
+                segment_ids,
+                *memory,
+                update_memory,
+                token_gate,
+            )
         # Default: do not write new memory tensors into Module state. Callers that
         # need inspectable buffers (unit tests, eager single-layer use) pass
         # persist_memory=True. Inference decode uses MLXPaTHInferenceCache.
@@ -2101,16 +2197,19 @@ class MLXPaTHInferenceCache:
     # Running tril(W @ K.T, k=-1); border-appended with T so last-query decode
     # does not rebuild old-old products.
     wk: mx.array | None = None
+    # Optional per-key gate values [B, open_len] for algebraic identity-transition PaTH.
+    key_gate: mx.array | None = None
 
     def clear_open_chunk(self) -> None:
         self.q = self.k = self.v = self.w = self.beta = self.log_forget = None
         self.t_inverse = None
         self.wk = None
+        self.key_gate = None
         self.open_len = 0
 
     _BATCHED = (
         "memory_m", "memory_z", "memory_initialized", "path_projected",
-        "q", "k", "v", "w", "beta", "log_forget", "t_inverse", "wk",
+        "q", "k", "v", "w", "beta", "log_forget", "t_inverse", "wk", "key_gate",
     )
 
     @classmethod
@@ -2145,6 +2244,7 @@ class MLXPaTHInferenceCache:
             self.t_inverse,
             self.open_len,
             self.wk,
+            self.key_gate,
         )
 
     def arrays(self) -> list[mx.array]:
@@ -2163,6 +2263,7 @@ class MLXPaTHInferenceCache:
                 self.log_forget,
                 self.t_inverse,
                 self.wk,
+                self.key_gate,
             )
             if value is not None
         ]
@@ -2741,24 +2842,39 @@ class MLXBitNet(nn.Module):
         inputs_embeds: mx.array | None = None,
         loop_gate: mx.array | None = None,
         exec_loops: int | None = None,
+        identity_path_gate: bool = False,
     ) -> mx.array:
         if cache is None:
             raise ValueError("inference_step requires an inference cache")
         with self._inference_weight_context(cache):
             if inputs_embeds is not None:
                 embed_step = getattr(self, "_compiled_embed_inference_step", None)
-                if embed_step is not None and exec_loops is None:
+                has_key_gate = any(
+                    layer.attention is not None and layer.attention.key_gate is not None
+                    for layer in cache.layers
+                )
+                if embed_step is not None and exec_loops is None and not identity_path_gate and not has_key_gate:
                     return embed_step(inputs_embeds, cache, loop_gate=loop_gate)
                 return self._inference_step(
-                    None, cache, inputs_embeds=inputs_embeds, loop_gate=loop_gate, exec_loops=exec_loops
+                    None,
+                    cache,
+                    inputs_embeds=inputs_embeds,
+                    loop_gate=loop_gate,
+                    exec_loops=exec_loops,
+                    identity_path_gate=identity_path_gate,
                 )
             step = getattr(self, "_compiled_inference_step", None)
-            if step is not None and loop_gate is None and exec_loops is None:
+            if step is not None and loop_gate is None and exec_loops is None and not identity_path_gate:
                 return step(tokens, cache)
-            if loop_gate is None and exec_loops is None:
+            if loop_gate is None and exec_loops is None and not identity_path_gate:
                 return self._inference_step(tokens, cache)
             return self._inference_step(
-                tokens, cache, inputs_embeds=None, loop_gate=loop_gate, exec_loops=exec_loops
+                tokens,
+                cache,
+                inputs_embeds=None,
+                loop_gate=loop_gate,
+                exec_loops=exec_loops,
+                identity_path_gate=identity_path_gate,
             )
 
     def _cache_layout(self, cache: MLXInferenceCache) -> list[bool]:
@@ -3052,6 +3168,7 @@ class MLXBitNet(nn.Module):
         inputs_embeds: mx.array | None = None,
         loop_gate: mx.array | None = None,
         exec_loops: int | None = None,
+        identity_path_gate: bool = False,
     ) -> mx.array:
         if (tokens is None) == (inputs_embeds is None):
             raise ValueError("pass exactly one of tokens or inputs_embeds")
@@ -3089,15 +3206,24 @@ class MLXBitNet(nn.Module):
             for loop_index in range(run_loops):
                 x, post, residual = self.loop_hc.project_in(streams)
                 # Fresh AttnRes history each loop (matches train).
-                x = self._run_decode_stack(
-                    self.blocks[prelude_end:recurrent_end],
-                    x,
-                    tokens,
-                    cache.token_history,
-                    cache.layers[cache_index : cache_index + n_rec],
-                    [loop_index == cache.num_loops - 1] * n_rec,
-                    "incremental",
-                )
+                use_id_gate = identity_path_gate and loop_index > 0 and loop_gate is not None
+                pw_tok = _path_pointwise_mode.set(True) if use_id_gate else None
+                tg_tok = _path_token_gate.set(loop_gate[:, :, loop_index]) if use_id_gate else None
+                try:
+                    x = self._run_decode_stack(
+                        self.blocks[prelude_end:recurrent_end],
+                        x,
+                        tokens,
+                        cache.token_history,
+                        cache.layers[cache_index : cache_index + n_rec],
+                        [loop_index == cache.num_loops - 1] * n_rec,
+                        "incremental",
+                    )
+                finally:
+                    if pw_tok is not None:
+                        _path_pointwise_mode.reset(pw_tok)
+                    if tg_tok is not None:
+                        _path_token_gate.reset(tg_tok)
                 cache_index += n_rec
                 embedding_index = min(loop_index, 63)
                 output = x + self.loop_hc.loop_embed.weight[embedding_index].astype(x.dtype)
@@ -3195,11 +3321,17 @@ class MLXBitNet(nn.Module):
         inputs_embeds: mx.array | None = None,
         loop_gate: mx.array | None = None,
         loop_skip_threshold: float = 0.0,
+        identity_path_gate: bool = False,
     ) -> mx.array:
         if cache is None:
             raise ValueError("prefill requires an inference cache")
         with self._inference_weight_context(cache):
-            if inputs_embeds is None and loop_gate is None and loop_skip_threshold <= 0.0:
+            if (
+                inputs_embeds is None
+                and loop_gate is None
+                and loop_skip_threshold <= 0.0
+                and not identity_path_gate
+            ):
                 return self._prefill(tokens, cache)
             return self._prefill(
                 tokens,
@@ -3207,6 +3339,7 @@ class MLXBitNet(nn.Module):
                 inputs_embeds=inputs_embeds,
                 loop_gate=loop_gate,
                 loop_skip_threshold=loop_skip_threshold,
+                identity_path_gate=identity_path_gate,
             )
 
     def _prefill(
@@ -3217,6 +3350,7 @@ class MLXBitNet(nn.Module):
         inputs_embeds: mx.array | None = None,
         loop_gate: mx.array | None = None,
         loop_skip_threshold: float = 0.0,
+        identity_path_gate: bool = False,
     ) -> mx.array:
         if (tokens is None) == (inputs_embeds is None):
             raise ValueError("pass exactly one of tokens or inputs_embeds")
@@ -3279,15 +3413,27 @@ class MLXBitNet(nn.Module):
                         sub_streams = mx.take(streams, idx_arr, axis=1)
                         sub_tokens = mx.zeros((1, len(active_indices)), dtype=mx.int32)
                         sub_x, post, residual = self.loop_hc.project_in(sub_streams)
-                        sub_x = self._run_decode_stack(
-                            self.blocks[prelude_end:recurrent_end],
-                            sub_x,
-                            sub_tokens,
-                            empty_hist,
-                            cache.layers[cache_index : cache_index + n_rec],
-                            [loop_index == cache.num_loops - 1] * n_rec,
-                            "prefill",
+                        pw_tok = _path_pointwise_mode.set(True) if identity_path_gate else None
+                        tg_tok = (
+                            _path_token_gate.set(mx.take(loop_gate[:, :, loop_index], idx_arr, axis=1))
+                            if identity_path_gate
+                            else None
                         )
+                        try:
+                            sub_x = self._run_decode_stack(
+                                self.blocks[prelude_end:recurrent_end],
+                                sub_x,
+                                sub_tokens,
+                                empty_hist,
+                                cache.layers[cache_index : cache_index + n_rec],
+                                [loop_index == cache.num_loops - 1] * n_rec,
+                                "prefill",
+                            )
+                        finally:
+                            if pw_tok is not None:
+                                _path_pointwise_mode.reset(pw_tok)
+                            if tg_tok is not None:
+                                _path_token_gate.reset(tg_tok)
                         cache_index += n_rec
                         embedding_index = min(loop_index, 63)
                         sub_out = sub_x + self.loop_hc.loop_embed.weight[embedding_index].astype(sub_x.dtype)
@@ -3300,15 +3446,24 @@ class MLXBitNet(nn.Module):
                         continue
 
                 x, post, residual = self.loop_hc.project_in(streams)
-                x = self._run_decode_stack(
-                    self.blocks[prelude_end:recurrent_end],
-                    x,
-                    tokens,
-                    empty_hist,
-                    cache.layers[cache_index : cache_index + n_rec],
-                    [loop_index == cache.num_loops - 1] * n_rec,
-                    "prefill",
-                )
+                use_id_gate = identity_path_gate and loop_index > 0 and loop_gate is not None
+                pw_tok = _path_pointwise_mode.set(True) if use_id_gate else None
+                tg_tok = _path_token_gate.set(loop_gate[:, :, loop_index]) if use_id_gate else None
+                try:
+                    x = self._run_decode_stack(
+                        self.blocks[prelude_end:recurrent_end],
+                        x,
+                        tokens,
+                        empty_hist,
+                        cache.layers[cache_index : cache_index + n_rec],
+                        [loop_index == cache.num_loops - 1] * n_rec,
+                        "prefill",
+                    )
+                finally:
+                    if pw_tok is not None:
+                        _path_pointwise_mode.reset(pw_tok)
+                    if tg_tok is not None:
+                        _path_token_gate.reset(tg_tok)
                 cache_index += n_rec
                 embedding_index = min(loop_index, 63)
                 output = x + self.loop_hc.loop_embed.weight[embedding_index].astype(x.dtype)
@@ -3472,6 +3627,7 @@ class MLXBitNet(nn.Module):
         apply_input_norm: bool = True,
         cond: mx.array | None = None,
         loop_gate: mx.array | None = None,
+        identity_path_gate: bool = False,
         flatten_loops: bool = False,
         layer_start: int | None = None,
         layer_end: int | None = None,
@@ -3546,16 +3702,25 @@ class MLXBitNet(nn.Module):
                 for loop_index in range(loops):
                     # Reset AttnRes history each Hyperloop iteration (HC owns cross-loop mix).
                     x, post, residual = self.loop_hc.project_in(streams)
-                    x = self._run_block_stack(
-                        self.blocks[prelude_end:recurrent_end],
-                        x,
-                        tokens,
-                        segment_ids,
-                        loop_index == loops - 1,
-                        checkpoint_scope in ("recurrent", "all"),
-                        cond,
-                        persist_memory=persist_memory,
-                    )
+                    use_id_gate = identity_path_gate and loop_index > 0 and loop_gate is not None
+                    pw_tok = _path_pointwise_mode.set(True) if use_id_gate else None
+                    tg_tok = _path_token_gate.set(loop_gate[:, :, loop_index]) if use_id_gate else None
+                    try:
+                        x = self._run_block_stack(
+                            self.blocks[prelude_end:recurrent_end],
+                            x,
+                            tokens,
+                            segment_ids,
+                            loop_index == loops - 1,
+                            checkpoint_scope in ("recurrent", "all"),
+                            cond,
+                            persist_memory=persist_memory,
+                        )
+                    finally:
+                        if pw_tok is not None:
+                            _path_pointwise_mode.reset(pw_tok)
+                        if tg_tok is not None:
+                            _path_token_gate.reset(tg_tok)
                     embedding_index = min(loop_index, 63)
                     output = x + self.loop_hc.loop_embed.weight[embedding_index].astype(x.dtype)
                     next_streams = self.loop_hc.write_back(streams, output, post, residual)

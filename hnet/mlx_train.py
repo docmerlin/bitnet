@@ -544,11 +544,17 @@ def load_hnet_model(directory: str | Path, *, dtype=mx.bfloat16) -> MLXTernaryHN
         raw_main = json.loads(main_cfg_path.read_text(encoding="utf-8"))
         main_cfg = config_from_saved(raw_main)
         adapter_path = src / "bitloom_adapter.json"
-        adapter_kwargs = (
-            json.loads(adapter_path.read_text(encoding="utf-8"))
-            if adapter_path.exists()
-            else {"span_conditioning": False, "adaptive_looping": False}
-        )
+        if adapter_path.exists():
+            adapter_kwargs = json.loads(adapter_path.read_text(encoding="utf-8"))
+            adapter_kwargs.setdefault("identity_path_gate", False)
+            adapter_kwargs.setdefault("hard_concrete_gate", False)
+        else:
+            adapter_kwargs = {
+                "span_conditioning": False,
+                "adaptive_looping": False,
+                "identity_path_gate": False,
+                "hard_concrete_gate": False,
+            }
         main_network = MLXBitNetMainNetwork(cfg, main_cfg, **adapter_kwargs)
     model = MLXTernaryHNetModel(cfg, main_network=main_network)
     model.set_dtype(dtype)
@@ -592,6 +598,9 @@ def main() -> None:
     parser.add_argument("--bitnet-recurrent-quantized-matmul", action="store_true")
     parser.add_argument("--no-span-conditioning", action="store_true")
     parser.add_argument("--no-adaptive-looping", action="store_true")
+    parser.add_argument("--no-identity-path-gate", action="store_true")
+    parser.add_argument("--no-hard-concrete-gate", action="store_true")
+    parser.add_argument("--gate-temperature", type=float, default=1.0)
     parser.add_argument("--loop-gate-coef", type=float, default=0.0)
     parser.add_argument("--loop-gate-warmup-steps", type=int, default=0)
     parser.add_argument("--capacity-factor", type=float, default=1.5)
@@ -639,6 +648,9 @@ def main() -> None:
             recurrent_quantized_matmul=args.bitnet_recurrent_quantized_matmul,
             span_conditioning=not args.no_span_conditioning,
             adaptive_looping=not args.no_adaptive_looping,
+            identity_path_gate=not args.no_identity_path_gate,
+            hard_concrete_gate=not args.no_hard_concrete_gate,
+            gate_temperature=args.gate_temperature,
         )
     model = MLXTernaryHNetModel(cfg, main_network=main_network)
     model.set_dtype(dtype)
