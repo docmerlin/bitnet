@@ -75,6 +75,7 @@ class HNetCMUD(CMUD):
             or path.endswith(".span_cond_in.weight")
             or path.endswith(".span_cond_out.weight")
             or path.endswith(".loop_gate_proj.weight")
+            or path.endswith(".loop_hidden_gate.weight")
         ):
             return False
         return CMUD._is_mud_parameter(path, parameter)
@@ -101,6 +102,7 @@ class HNetTrainingConfig:
     grad_accumulation_steps: int = 1
     mtp_loss_coef: float = 0.3
     ratio_loss_weight: float | None = None
+    mod_ratio_loss_weight: float = 0.03
     loop_gate_coef: float = 0.0
     loop_gate_warmup_steps: int = 0
     min_loops: int | None = None
@@ -202,6 +204,19 @@ class MLXHNetTrainer:
             if output.loop_gate_mean is not None and self.config.loop_gate_coef > 0.0:
                 total = total + gate_coef * output.loop_gate_mean
 
+            mod_ratio_loss = (
+                output.mod_ratio_loss
+                if output.mod_ratio_loss is not None
+                else mx.array(0.0, dtype=mx.float32)
+            )
+            mod_overflow = (
+                output.mod_overflow_fraction
+                if output.mod_overflow_fraction is not None
+                else mx.array(0.0, dtype=mx.float32)
+            )
+            if output.mod_ratio_loss is not None and self.config.mod_ratio_loss_weight > 0.0:
+                total = total + self.config.mod_ratio_loss_weight * output.mod_ratio_loss
+
             mtp_loss = mx.array(0.0, dtype=mx.float32)
             if mtp_index is not None and self.config.mtp_loss_coef > 0.0:
                 m_labels, m_mask = shifted_mtp_labels(labels, loss_mask, mtp_index)
@@ -226,6 +241,8 @@ class MLXHNetTrainer:
                 loop_gate_mean,
                 overflow_frac,
                 max_b_count,
+                mod_ratio_loss,
+                mod_overflow,
             )
 
         self._raw_loss_and_grad = nn.value_and_grad(self.model, loss_fn)
@@ -367,6 +384,8 @@ class MLXHNetTrainer:
         gate_acc = mx.array(0.0, dtype=mx.float32)
         overflow_acc = mx.array(0.0, dtype=mx.float32)
         max_b_acc = mx.array(0, dtype=mx.int32)
+        mod_ratio_acc = mx.array(0.0, dtype=mx.float32)
+        mod_ovf_acc = mx.array(0.0, dtype=mx.float32)
 
         for micro in range(accum):
             tokens, mask = self.sample_batch()
@@ -378,7 +397,18 @@ class MLXHNetTrainer:
             (loss, aux), grads = self._get_grad_step(mtp_idx, active_loops, cap_factor)(
                 tokens, mask, gate_coef_arr
             )
-            ce_loss, ratio_loss, _, comp_ratio, b_frac, loop_gate, overflow_frac, max_b_count = aux
+            (
+                ce_loss,
+                ratio_loss,
+                _,
+                comp_ratio,
+                b_frac,
+                loop_gate,
+                overflow_frac,
+                max_b_count,
+                mod_ratio_loss,
+                mod_overflow,
+            ) = aux
             if total_grad is None:
                 total_grad = grads
             else:
@@ -391,6 +421,8 @@ class MLXHNetTrainer:
             gate_acc = gate_acc + loop_gate
             overflow_acc = overflow_acc + overflow_frac
             max_b_acc = mx.maximum(max_b_acc, max_b_count)
+            mod_ratio_acc = mod_ratio_acc + mod_ratio_loss
+            mod_ovf_acc = mod_ovf_acc + mod_overflow
             # Async launch across microbatches keeps peak memory bounded with zero CPU sync.
             if accum > 1 and micro + 1 < accum:
                 mx.async_eval(total_grad)
@@ -405,6 +437,8 @@ class MLXHNetTrainer:
             b_frac_acc = b_frac_acc * inv_accum
             gate_acc = gate_acc * inv_accum
             overflow_acc = overflow_acc * inv_accum
+            mod_ratio_acc = mod_ratio_acc * inv_accum
+            mod_ovf_acc = mod_ovf_acc * inv_accum
 
         lr = learning_rate_at(step_index, self.config)
         lr_scale = lr / max(self.config.learning_rate, 1e-12)
@@ -438,6 +472,8 @@ class MLXHNetTrainer:
             gate_acc,
             overflow_acc,
             max_b_acc,
+            mod_ratio_acc,
+            mod_ovf_acc,
         )
         overflow_val = float(overflow_acc.item())
         max_b_val = int(max_b_acc.item())
@@ -454,6 +490,8 @@ class MLXHNetTrainer:
             "overflow_fraction": overflow_val,
             "max_boundary_count": float(max_b_val),
             "loop_gate_mean": float(gate_acc.item()),
+            "mod_ratio_loss": float(mod_ratio_acc.item()),
+            "mod_overflow_fraction": float(mod_ovf_acc.item()),
             "active_loops": float(active_loops or 1),
             "mud_momentum": float(mud_mom),
             "grad_norm": float(grad_norm.item()),
@@ -548,16 +586,19 @@ def load_hnet_model(directory: str | Path, *, dtype=mx.bfloat16) -> MLXTernaryHN
             adapter_kwargs = json.loads(adapter_path.read_text(encoding="utf-8"))
             adapter_kwargs.setdefault("identity_path_gate", False)
             adapter_kwargs.setdefault("hard_concrete_gate", False)
+            adapter_kwargs.setdefault("mod_loop_capacity", None)
+            adapter_kwargs.setdefault("hidden_loop_gate", False)
         else:
             adapter_kwargs = {
                 "span_conditioning": False,
                 "adaptive_looping": False,
                 "identity_path_gate": False,
                 "hard_concrete_gate": False,
+                "mod_loop_capacity": None,
+                "hidden_loop_gate": False,
             }
         main_network = MLXBitNetMainNetwork(cfg, main_cfg, **adapter_kwargs)
     model = MLXTernaryHNetModel(cfg, main_network=main_network)
-    model.set_dtype(dtype)
     loaded = {
         k: v for k, v in mx.load(str(src / "model.safetensors")).items()
         if not _is_transient_memory_state(k)
@@ -571,6 +612,7 @@ def load_hnet_model(directory: str | Path, *, dtype=mx.bfloat16) -> MLXTernaryHN
         extra = sorted(loaded.keys() - expected)
         raise ValueError(f"checkpoint weight mismatch (missing={missing[:5]}, extra={extra[:5]})")
     model.load_weights(list(loaded.items()), strict=False)
+    model.set_dtype(dtype)
     mx.eval(model.parameters())
     return model
 
@@ -601,6 +643,10 @@ def main() -> None:
     parser.add_argument("--no-identity-path-gate", action="store_true")
     parser.add_argument("--no-hard-concrete-gate", action="store_true")
     parser.add_argument("--gate-temperature", type=float, default=1.0)
+    parser.add_argument("--mod-loop-capacity", type=float, default=None)
+    parser.add_argument("--mod-loop-threshold", type=float, default=0.5)
+    parser.add_argument("--hidden-loop-gate", action="store_true")
+    parser.add_argument("--mod-ratio-loss-weight", type=float, default=0.03)
     parser.add_argument("--loop-gate-coef", type=float, default=0.0)
     parser.add_argument("--loop-gate-warmup-steps", type=int, default=0)
     parser.add_argument("--capacity-factor", type=float, default=1.5)
@@ -651,6 +697,9 @@ def main() -> None:
             identity_path_gate=not args.no_identity_path_gate,
             hard_concrete_gate=not args.no_hard_concrete_gate,
             gate_temperature=args.gate_temperature,
+            mod_loop_capacity=args.mod_loop_capacity,
+            mod_loop_threshold=args.mod_loop_threshold,
+            hidden_loop_gate=args.hidden_loop_gate,
         )
     model = MLXTernaryHNetModel(cfg, main_network=main_network)
     model.set_dtype(dtype)
@@ -666,6 +715,7 @@ def main() -> None:
         mud_momentum_warmup=args.mud_momentum_warmup,
         clion_interval=args.clion_interval,
         mud_master_dtype=args.mud_master_dtype,
+        mod_ratio_loss_weight=args.mod_ratio_loss_weight,
         loop_gate_coef=args.loop_gate_coef,
         loop_gate_warmup_steps=args.loop_gate_warmup_steps,
         min_loops=args.bitnet_min_loops,

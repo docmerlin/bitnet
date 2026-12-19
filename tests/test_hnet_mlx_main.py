@@ -930,6 +930,193 @@ def test_identity_path_gate_infini_zero_write_and_finite_grads() -> None:
     assert float(mx.max(mx.abs(flat_g["loop_gate_proj.bias"])).item()) > 0.0
 
 
+@pytest.mark.parametrize("identity_path_gate", [True, False])
+def test_mod_loop_exact_train_prefill_step_parity_across_windows(identity_path_gate: bool) -> None:
+    """#4: Sparse MoD-Loop training matches prefill & step to <1e-4 even across Infini window flushes."""
+    cfg = _hnet_cfg()
+    main_cfg = main_config_for(cfg, num_loops=3, path_window_size=4)
+
+    def _build() -> MLXBitNetMainNetwork:
+        mx.random.seed(137)
+        net = MLXBitNetMainNetwork(
+            cfg,
+            main_cfg,
+            span_conditioning=True,
+            adaptive_looping=True,
+            identity_path_gate=identity_path_gate,
+            hard_concrete_gate=True,
+            mod_loop_capacity=0.5,
+            mod_loop_threshold=0.5,
+            hidden_loop_gate=True,
+        )
+        net.loop_gate_proj.weight = mx.array([[0.0, 2.5], [0.0, 3.0]], dtype=mx.float32)
+        net.loop_gate_proj.bias = mx.array([-1.0, -1.5], dtype=mx.float32)
+        net.loop_hidden_gate.weight = mx.random.normal(net.loop_hidden_gate.weight.shape) * 0.6
+        for blk in net.backbone.blocks:
+            if blk.attn_gate is not None:
+                blk.attn_gate = mx.array([1.0], dtype=mx.float32)
+            if blk.attn is not None:
+                blk.attn.out.weight = blk.attn.out.weight * 30.0
+        mx.eval(net.parameters())
+        return net
+
+    mx.random.seed(19)
+    chunks = mx.random.normal((1, 12, 64))
+    probs = mx.array([[0.95, 0.52, 0.85, 0.51, 0.92, 0.54, 0.88, 0.50, 0.96, 0.55, 0.90, 0.53]], dtype=mx.float32)
+    spans = mx.array([[0, 2, 4, 1, 5, 2, 3, 1, 6, 3, 4, 2]], dtype=mx.int32)
+
+    net_train = _build()
+    out_train, gate_mean, mod_ratio, mod_ovf = net_train(
+        chunks, chunk_probs=probs, prev_spans=spans, use_static_capacity=False, return_mod_aux=True
+    )
+
+    net_pre = _build()
+    out_pre, _ = net_pre.prefill(chunks, chunk_probs=probs, prev_spans=spans)
+
+    net_stream = _build()
+    split = 5
+    pre_part, cache_inc = net_stream.prefill(
+        chunks[:, :split], chunk_probs=probs[:, :split], prev_spans=spans[:, :split]
+    )
+    parts = [pre_part]
+    net_stream.last_executed_loops = 0
+    net_stream.last_skipped_loops = 0
+    for t in range(split, chunks.shape[1]):
+        yt, cache_inc = net_stream.step(
+            chunks[:, t : t + 1],
+            cache_inc,
+            chunk_probs=probs[:, t : t + 1],
+            prev_spans=spans[:, t : t + 1],
+        )
+        parts.append(yt)
+    out_stream = mx.concatenate(parts, axis=1)
+    mx.eval(out_train, out_pre, out_stream, gate_mean, mod_ratio, mod_ovf)
+
+    assert net_stream.last_skipped_loops > 0
+    assert net_stream.last_executed_loops > 0
+    assert float(mod_ovf.item()) == 0.0
+    assert np.isfinite(float(mod_ratio.item()))
+    assert float(mx.max(mx.abs(out_train - out_pre)).item()) < 1e-4
+    assert float(mx.max(mx.abs(out_train - out_stream)).item()) < 1e-4
+
+
+def test_mod_loop_causality_cmud_routing_and_gradients() -> None:
+    """#4: MoD-Loop + hidden_loop_gate is strictly causal, CMUD-safe, and differentiates cleanly."""
+    import mlx.nn as nn
+
+    cfg = _hnet_cfg()
+    mx.random.seed(43)
+    main_cfg = main_config_for(cfg, num_loops=3, path_window_size=64)
+    model = build_bitloom(
+        cfg,
+        main_cfg,
+        checkpoint_activations="recurrent",
+        span_conditioning=True,
+        adaptive_looping=True,
+        mod_loop_capacity=0.5,
+        mod_loop_threshold=0.5,
+        hidden_loop_gate=True,
+    )
+    inner = model.inner_main_network
+    inner.loop_hidden_gate.weight = mx.random.normal(inner.loop_hidden_gate.weight.shape) * 0.5
+    mx.eval(model.parameters())
+
+    trainable = dict(tree_flatten(model.trainable_parameters()))
+    h_keys = [k for k in trainable if k.endswith(".loop_hidden_gate.weight")]
+    assert h_keys and not HNetCMUD._is_mud_parameter(h_keys[0], trainable[h_keys[0]])
+
+    # Strict causality for both static-capacity (compiled training) and dynamic packing
+    x = _tokens(1, 32, seed=29)
+    x_mut = mx.concatenate([x[:, :16], mx.full((1, 16), 99, dtype=mx.int32)], axis=1)
+    for use_static in (True, False):
+        o1 = model(x, use_static_capacity=use_static)
+        o2 = model(x_mut, use_static_capacity=use_static)
+        mx.eval(o1.logits, o2.logits)
+        diff = float(mx.max(mx.abs(o1.logits[:, :16] - o2.logits[:, :16])).item())
+        assert diff < 1e-4, f"MoD-Loop causality violated (static={use_static}): {diff}"
+
+    # Gradients through static-capacity MoD packing + mod_ratio_loss + checkpointed recurrent blocks
+    xb = _tokens(2, 48, seed=11)
+
+    def loss_fn(m):
+        out = m(xb, use_static_capacity=True)
+        ce = nn.losses.cross_entropy(out.logits[:, :-1].astype(mx.float32), xb[:, 1:], reduction="mean")
+        return ce + 0.03 * out.mod_ratio_loss
+
+    _, grads = nn.value_and_grad(model, loss_fn)(model)
+    flat_g = dict(tree_flatten(grads))
+    mx.eval(*flat_g.values())
+    for k, g in flat_g.items():
+        assert bool(mx.all(mx.isfinite(g)).item()), f"non-finite grad in {k}"
+    for suffix in (".loop_hidden_gate.weight", ".loop_gate_proj.weight", ".loop_gate_proj.bias"):
+        matches = [v for k, v in flat_g.items() if k.endswith(suffix)]
+        assert matches and float(mx.max(mx.abs(matches[0])).item()) > 0.0, f"zero grad for {suffix}"
+
+
+def test_mod_loop_compiled_training_checkpoint_and_streaming_generate(tmp_path) -> None:
+    """#4: Compiled training, checkpoint round-trip, and greedy streaming match naive full-prefix."""
+    cfg = _hnet_cfg(capacity_factor=1.5, capacity_align=8)
+    mx.random.seed(67)
+    main_cfg = main_config_for(cfg, num_loops=3, path_window_size=64)
+    model = build_bitloom(
+        cfg,
+        main_cfg,
+        span_conditioning=True,
+        adaptive_looping=True,
+        mod_loop_capacity=0.5,
+        mod_loop_threshold=0.5,
+        hidden_loop_gate=True,
+    )
+    model.set_dtype(mx.bfloat16)
+    mx.eval(model.parameters())
+
+    corpus_path = write_byte_corpus(
+        tmp_path / "mod_bitloom.bin",
+        b"Nested MoD-Loop packs active chunks cleanly across training and streaming.\n" * 64,
+    )
+    corpus = ByteCorpus(corpus_path, seq_len=48, offset=cfg.offset)
+    trainer = MLXHNetTrainer(
+        model,
+        corpus,
+        HNetTrainingConfig(
+            steps=8,
+            batch_size=2,
+            learning_rate=2e-3,
+            fallback_learning_rate=5e-4,
+            warmup_steps=1,
+            mod_ratio_loss_weight=0.03,
+            compile_step=True,
+            log_every=100,
+            seed=0,
+        ),
+    )
+    history = trainer.train(log_fn=lambda *_: None)
+    assert len(history) == 8
+    assert all(np.isfinite(row["loss"]) for row in history)
+    assert all(np.isfinite(row["mod_ratio_loss"]) for row in history)
+
+    ckpt_dir = trainer.save(tmp_path / "mod_ckpt")
+    reloaded = load_hnet_model(ckpt_dir, dtype=mx.float32)
+    assert reloaded.inner_main_network.mod_loop_capacity == pytest.approx(0.5)
+    assert reloaded.inner_main_network.hidden_loop_gate is True
+
+    # Streaming generate (automatic MoD hard-skip) must match naive full-prefix decode bit-for-bit!
+    prompt = _tokens(1, 12, seed=41)
+    streamed, stats = generate(reloaded, prompt, max_new_bytes=10, eos_id=-1)
+    mx.eval(streamed)
+    assert stats.bytes_generated == 10
+    assert stats.skipped_loops > 0
+
+    seq = prompt
+    for _ in range(10):
+        out = reloaded(seq, use_static_capacity=False)
+        nxt = mx.argmax(out.logits[:, -1:], axis=-1).astype(mx.int32)
+        seq = mx.concatenate([seq, nxt], axis=1)
+        mx.eval(seq)
+    assert streamed[0].tolist() == seq[0].tolist()
+
+
+
 
 
 

@@ -113,6 +113,10 @@ class MLXBitNetMainNetwork(nn.Module):
         identity_path_gate: bool = True,
         hard_concrete_gate: bool = True,
         gate_temperature: float = 1.0,
+        mod_loop_capacity: float | None = None,
+        mod_loop_threshold: float = 0.5,
+        mod_capacity_align: int = 8,
+        hidden_loop_gate: bool = False,
     ) -> None:
         super().__init__()
         if backbone is not None:
@@ -154,6 +158,14 @@ class MLXBitNetMainNetwork(nn.Module):
         if float(gate_temperature) <= 0.0:
             raise ValueError(f"gate_temperature must be > 0, got {gate_temperature}")
         self.gate_temperature = float(gate_temperature)
+        if mod_loop_capacity is not None and not (0.0 < float(mod_loop_capacity) <= 1.0):
+            raise ValueError(f"mod_loop_capacity must be in (0, 1], got {mod_loop_capacity}")
+        self.mod_loop_capacity = None if mod_loop_capacity is None else float(mod_loop_capacity)
+        if not (0.0 < float(mod_loop_threshold) <= 1.0):
+            raise ValueError(f"mod_loop_threshold must be in (0, 1], got {mod_loop_threshold}")
+        self.mod_loop_threshold = float(mod_loop_threshold)
+        self.mod_capacity_align = max(1, int(mod_capacity_align))
+        self.hidden_loop_gate = bool(hidden_loop_gate)
         self.last_executed_loops = 0
         self.last_skipped_loops = 0
         self.backbone = (
@@ -186,11 +198,14 @@ class MLXBitNetMainNetwork(nn.Module):
         )
         if self.adaptive_looping and extra_loops > 0:
             self.loop_gate_proj = nn.Linear(2, extra_loops, bias=True)
-            # Positive initial slope on surprise (col 1) and positive bias so extra
-            # loops start open (~0.82-0.96, unclipped even under stretched hard-sigmoid)
-            # with strong gradients and naturally favor higher-surprise boundaries.
+            # Positive initial slope on surprise (col 1). For standard dense training,
+            # positive bias starts extra loops open (~0.82-0.96, unclipped); for MoD-Loop
+            # sparse packing, center bias so ~50% of chunks route into extra loops from step 0.
             init_slope = 0.8 if self.hard_concrete_gate else 1.0
-            init_bias = 1.2 if self.hard_concrete_gate else 1.5
+            if self.mod_loop_capacity is not None and self.mod_loop_capacity < 1.0:
+                init_bias = -0.5 * init_slope
+            else:
+                init_bias = 1.2 if self.hard_concrete_gate else 1.5
             init_w = mx.concatenate(
                 [
                     mx.zeros((extra_loops, 1), dtype=mx.float32),
@@ -200,12 +215,18 @@ class MLXBitNetMainNetwork(nn.Module):
             )
             self.loop_gate_proj.weight = init_w
             self.loop_gate_proj.bias = mx.full((extra_loops,), init_bias, dtype=mx.float32)
+            if self.hidden_loop_gate:
+                self.loop_hidden_gate = nn.Linear(config.main_dim, extra_loops, bias=False)
+                self.loop_hidden_gate.weight = mx.zeros((extra_loops, config.main_dim), dtype=mx.float32)
+            else:
+                self.loop_hidden_gate = None
         else:
             self.loop_gate_proj = None
+            self.loop_hidden_gate = None
 
         self.output_norm = nn.RMSNorm(config.main_dim, eps=_TORCH_FLOAT32_EPS)
 
-    def adapter_config(self) -> dict[str, bool | float]:
+    def adapter_config(self) -> dict[str, bool | float | int | None]:
         """Serializable BitLoom adapter settings persisted alongside ``main_config.json``."""
         return {
             "span_conditioning": self.span_conditioning,
@@ -213,7 +234,18 @@ class MLXBitNetMainNetwork(nn.Module):
             "identity_path_gate": self.identity_path_gate,
             "hard_concrete_gate": self.hard_concrete_gate,
             "gate_temperature": self.gate_temperature,
+            "mod_loop_capacity": self.mod_loop_capacity,
+            "mod_loop_threshold": self.mod_loop_threshold,
+            "mod_capacity_align": self.mod_capacity_align,
+            "hidden_loop_gate": self.hidden_loop_gate,
         }
+
+    def _effective_skip_threshold(self) -> float:
+        if self.loop_skip_threshold > 0.0:
+            return self.loop_skip_threshold
+        if self.mod_loop_capacity is not None:
+            return self.mod_loop_threshold
+        return 0.0
 
     @staticmethod
     def _chunk_features(
@@ -231,6 +263,56 @@ class MLXBitNetMainNetwork(nn.Module):
         else:
             f_surprise = mx.clip((chunk_probs.astype(mx.float32) - 0.5) * 2.0, 0.0, 1.0)
         return mx.stack([f_span, f_surprise], axis=-1)
+
+    def _compute_loop_gate(
+        self,
+        feat: mx.array,
+        *,
+        mask: mx.array | None,
+        active_loops: int,
+        loop0_hidden: mx.array | None = None,
+    ) -> tuple[mx.array, mx.array]:
+        assert self.loop_gate_proj is not None
+        g_dtype = self.loop_gate_proj.weight.dtype
+        logits = self.loop_gate_proj(feat.astype(g_dtype)).astype(mx.float32)
+        if self.loop_hidden_gate is not None and loop0_hidden is not None:
+            h_dtype = self.loop_hidden_gate.weight.dtype
+            logits = logits + self.loop_hidden_gate(loop0_hidden.astype(h_dtype)).astype(mx.float32)
+        scaled = logits / self.gate_temperature
+        if self.hard_concrete_gate:
+            # Stretched hard-sigmoid: hits exact 0.0 (below -2.4) and exact 1.0 (above +2.4)
+            # while staying smooth and differentiable in between.
+            activated = mx.clip(mx.sigmoid(scaled) * 1.2 - 0.1, 0.0, 1.0)
+        else:
+            activated = mx.sigmoid(scaled)
+        extra_needed = active_loops - 1
+        if activated.shape[-1] >= extra_needed:
+            raw_rest = activated[..., :extra_needed]
+        else:
+            pad_cols = extra_needed - activated.shape[-1]
+            raw_rest = mx.concatenate(
+                [activated, mx.ones((*activated.shape[:-1], pad_cols), dtype=mx.float32)],
+                axis=-1,
+            )
+        # Enforce monotonic survival across extra loops: g_r = g_{r-1} * raw_r
+        # so exiting at loop r guarantees exact 0.0 on all deeper loops > r.
+        if extra_needed > 1:
+            cols = [raw_rest[..., 0:1]]
+            for idx in range(1, extra_needed):
+                cols.append(cols[-1] * raw_rest[..., idx : idx + 1])
+            gate_rest = mx.concatenate(cols, axis=-1)
+        else:
+            gate_rest = raw_rest
+        if mask is not None:
+            valid = mask.astype(mx.float32)
+            denom = mx.maximum(mx.sum(valid) * float(gate_rest.shape[-1]), mx.array(1.0, dtype=mx.float32))
+            loop_gate_mean = mx.sum(gate_rest * valid[..., None]) / denom
+            gate_rest = mx.where(mask[..., None], gate_rest, 0.0)
+        else:
+            loop_gate_mean = mx.mean(gate_rest)
+        ones_first = mx.ones((feat.shape[0], feat.shape[1], 1), dtype=mx.float32)
+        loop_gate = mx.concatenate([ones_first, gate_rest], axis=-1)
+        return loop_gate, loop_gate_mean
 
     def _apply_synergies(
         self,
@@ -262,44 +344,56 @@ class MLXBitNetMainNetwork(nn.Module):
         loop_gate = None
         loop_gate_mean = None
         if self.loop_gate_proj is not None and active_loops > 1:
-            g_dtype = self.loop_gate_proj.weight.dtype
-            logits = self.loop_gate_proj(feat.astype(g_dtype)).astype(mx.float32)
-            scaled = logits / self.gate_temperature
-            if self.hard_concrete_gate:
-                # Stretched hard-sigmoid: hits exact 0.0 (below -2.4) and exact 1.0 (above +2.4)
-                # while staying smooth and differentiable in between.
-                activated = mx.clip(mx.sigmoid(scaled) * 1.2 - 0.1, 0.0, 1.0)
-            else:
-                activated = mx.sigmoid(scaled)
-            extra_needed = active_loops - 1
-            if activated.shape[-1] >= extra_needed:
-                raw_rest = activated[..., :extra_needed]
-            else:
-                pad_cols = extra_needed - activated.shape[-1]
-                raw_rest = mx.concatenate(
-                    [activated, mx.ones((*activated.shape[:-1], pad_cols), dtype=mx.float32)],
-                    axis=-1,
-                )
-            # Enforce monotonic survival across extra loops: g_r = g_{r-1} * raw_r
-            # so exiting at loop r guarantees exact 0.0 on all deeper loops > r.
-            if extra_needed > 1:
-                cols = [raw_rest[..., 0:1]]
-                for idx in range(1, extra_needed):
-                    cols.append(cols[-1] * raw_rest[..., idx : idx + 1])
-                gate_rest = mx.concatenate(cols, axis=-1)
-            else:
-                gate_rest = raw_rest
-            if mask is not None:
-                valid = mask.astype(mx.float32)
-                denom = mx.maximum(mx.sum(valid) * float(gate_rest.shape[-1]), mx.array(1.0, dtype=mx.float32))
-                loop_gate_mean = mx.sum(gate_rest * valid[..., None]) / denom
-                gate_rest = mx.where(mask[..., None], gate_rest, 0.0)
-            else:
-                loop_gate_mean = mx.mean(gate_rest)
-            ones_first = mx.ones((chunk_states.shape[0], chunk_states.shape[1], 1), dtype=mx.float32)
-            loop_gate = mx.concatenate([ones_first, gate_rest], axis=-1)
+            loop_gate, loop_gate_mean = self._compute_loop_gate(
+                feat, mask=mask, active_loops=active_loops, loop0_hidden=None
+            )
 
         return conditioned, loop_gate, loop_gate_mean
+
+    def _prepare_synergies(
+        self,
+        chunk_states: mx.array,
+        *,
+        chunk_probs: mx.array | None,
+        prev_spans: mx.array | None,
+        mask: mx.array | None,
+        num_loops: int | None,
+    ):
+        active_loops = self.main_config.num_loops if num_loops is None else int(num_loops)
+        need_features = (
+            self.span_cond_in is not None
+            or (self.loop_gate_proj is not None and active_loops > 1)
+        )
+        if not need_features:
+            return chunk_states, None, None, [None]
+
+        feat = self._chunk_features(chunk_states, chunk_probs, prev_spans)
+        conditioned = chunk_states
+        if self.span_cond_in is not None and self.span_cond_out is not None:
+            w_dtype = self.span_cond_in.weight.dtype
+            cond_delta = self.span_cond_out(nn.silu(self.span_cond_in(feat.astype(w_dtype))))
+            cond_delta = cond_delta.astype(chunk_states.dtype)
+            if mask is not None:
+                cond_delta = mx.where(mask[..., None], cond_delta, 0.0)
+            conditioned = chunk_states + cond_delta
+
+        captured_mean: list[mx.array | None] = [None]
+        if self.loop_gate_proj is not None and active_loops > 1:
+            if self.loop_hidden_gate is not None:
+                def _gate_fn(h0: mx.array) -> mx.array:
+                    gate, mean_val = self._compute_loop_gate(
+                        feat, mask=mask, active_loops=active_loops, loop0_hidden=h0
+                    )
+                    captured_mean[0] = mean_val
+                    return gate
+
+                return conditioned, None, _gate_fn, captured_mean
+            loop_gate, loop_gate_mean = self._compute_loop_gate(
+                feat, mask=mask, active_loops=active_loops, loop0_hidden=None
+            )
+            captured_mean[0] = loop_gate_mean
+            return conditioned, loop_gate, None, captured_mean
+        return conditioned, None, None, captured_mean
 
     def __call__(
         self,
@@ -309,8 +403,10 @@ class MLXBitNetMainNetwork(nn.Module):
         chunk_probs: mx.array | None = None,
         prev_spans: mx.array | None = None,
         num_loops: int | None = None,
+        use_static_capacity: bool = True,
         return_aux: bool = False,
-    ) -> mx.array | tuple[mx.array, mx.array | None]:
+        return_mod_aux: bool = False,
+    ):
         segment_ids = None
         mask = None
         if attention_mask is not None:
@@ -322,24 +418,40 @@ class MLXBitNetMainNetwork(nn.Module):
                 mx.zeros(mask.shape, dtype=mx.int32),
                 mx.ones(mask.shape, dtype=mx.int32),
             )
-        conditioned, loop_gate, loop_gate_mean = self._apply_synergies(
+        conditioned, loop_gate, loop_gate_fn, captured_mean = self._prepare_synergies(
             chunk_states,
             chunk_probs=chunk_probs,
             prev_spans=prev_spans,
             mask=mask,
             num_loops=num_loops,
         )
+        mod_aux: dict[str, mx.array] = {}
         hidden = self.backbone.hidden_states(
             inputs_embeds=conditioned,
             segment_ids=segment_ids,
             num_loops=num_loops,
             checkpoint_activations=self.checkpoint_activations,
             loop_gate=loop_gate,
+            loop_gate_fn=loop_gate_fn,
             identity_path_gate=self.identity_path_gate,
+            mod_loop_capacity=self.mod_loop_capacity,
+            mod_loop_threshold=self.mod_loop_threshold,
+            mod_static_capacity=use_static_capacity,
+            mod_capacity_align=self.mod_capacity_align,
+            mod_valid_mask=mask,
+            mod_aux_out=mod_aux if self.mod_loop_capacity is not None else None,
         )
         out = self.output_norm(hidden)
         if mask is not None:
             out = mx.where(mask[..., None], out, 0.0)
+        loop_gate_mean = captured_mean[0]
+        if return_mod_aux:
+            return (
+                out,
+                loop_gate_mean,
+                mod_aux.get("ratio_loss"),
+                mod_aux.get("overflow_fraction"),
+            )
         if return_aux:
             return out, loop_gate_mean
         return out
@@ -352,7 +464,7 @@ class MLXBitNetMainNetwork(nn.Module):
         prev_spans: mx.array | None = None,
         num_loops: int | None = None,
     ) -> tuple[mx.array, MLXInferenceCache]:
-        conditioned, loop_gate, _ = self._apply_synergies(
+        conditioned, loop_gate, loop_gate_fn, _ = self._prepare_synergies(
             chunk_states,
             chunk_probs=chunk_probs,
             prev_spans=prev_spans,
@@ -365,7 +477,8 @@ class MLXBitNetMainNetwork(nn.Module):
             cache,
             inputs_embeds=conditioned,
             loop_gate=loop_gate,
-            loop_skip_threshold=self.loop_skip_threshold,
+            loop_gate_fn=loop_gate_fn,
+            loop_skip_threshold=self._effective_skip_threshold(),
             identity_path_gate=self.identity_path_gate,
         )
         return self.output_norm(hidden), cache
@@ -378,34 +491,38 @@ class MLXBitNetMainNetwork(nn.Module):
         chunk_probs: mx.array | None = None,
         prev_spans: mx.array | None = None,
     ) -> tuple[mx.array, MLXInferenceCache]:
-        conditioned, loop_gate, _ = self._apply_synergies(
+        conditioned, loop_gate, loop_gate_fn, _ = self._prepare_synergies(
             chunk_step,
             chunk_probs=chunk_probs,
             prev_spans=prev_spans,
             mask=None,
             num_loops=cache.num_loops,
         )
+        thresh = self._effective_skip_threshold()
         exec_loops: int | None = None
         total_loops = cache.num_loops if self.main_config.num_recurrent_layers > 0 else 0
-        if self.loop_skip_threshold > 0.0 and loop_gate is not None and total_loops > 1:
+        if loop_gate_fn is None and thresh > 0.0 and loop_gate is not None and total_loops > 1:
             mx.eval(loop_gate)
             gates = loop_gate[0, 0].tolist()
             run_loops = 1
-            while run_loops < total_loops and float(gates[run_loops]) >= self.loop_skip_threshold:
+            while run_loops < total_loops and float(gates[run_loops]) >= thresh:
                 run_loops += 1
             exec_loops = run_loops
-            self.last_executed_loops += run_loops
-            self.last_skipped_loops += total_loops - run_loops
-        else:
-            self.last_executed_loops += total_loops
         hidden = self.backbone.inference_step(
             None,
             cache,
             inputs_embeds=conditioned,
             loop_gate=loop_gate,
+            loop_gate_fn=loop_gate_fn,
             exec_loops=exec_loops,
+            loop_skip_threshold=thresh if loop_gate_fn is not None else 0.0,
             identity_path_gate=self.identity_path_gate,
         )
+        if total_loops > 0:
+            exec_n = getattr(self.backbone, "_last_step_executed_loops", total_loops)
+            skip_n = getattr(self.backbone, "_last_step_skipped_loops", 0)
+            self.last_executed_loops += int(exec_n)
+            self.last_skipped_loops += int(skip_n)
         return self.output_norm(hidden), cache
 
     def pin_inference_weights(self) -> None:
@@ -445,6 +562,10 @@ def build_bitloom(
     identity_path_gate: bool = True,
     hard_concrete_gate: bool = True,
     gate_temperature: float = 1.0,
+    mod_loop_capacity: float | None = None,
+    mod_loop_threshold: float = 0.5,
+    mod_capacity_align: int = 8,
+    hidden_loop_gate: bool = False,
 ):
     """Build a BitLoom model: H-Net dynamic chunking wrapping looped :class:`MLXBitNet`."""
     from hnet.mlx_model import MLXTernaryHNetModel
@@ -461,6 +582,10 @@ def build_bitloom(
         identity_path_gate=identity_path_gate,
         hard_concrete_gate=hard_concrete_gate,
         gate_temperature=gate_temperature,
+        mod_loop_capacity=mod_loop_capacity,
+        mod_loop_threshold=mod_loop_threshold,
+        mod_capacity_align=mod_capacity_align,
+        hidden_loop_gate=hidden_loop_gate,
     )
     return MLXTernaryHNetModel(hnet_config, main_network=main_network)
 

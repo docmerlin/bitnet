@@ -2841,7 +2841,9 @@ class MLXBitNet(nn.Module):
         *,
         inputs_embeds: mx.array | None = None,
         loop_gate: mx.array | None = None,
+        loop_gate_fn=None,
         exec_loops: int | None = None,
+        loop_skip_threshold: float = 0.0,
         identity_path_gate: bool = False,
     ) -> mx.array:
         if cache is None:
@@ -2853,27 +2855,45 @@ class MLXBitNet(nn.Module):
                     layer.attention is not None and layer.attention.key_gate is not None
                     for layer in cache.layers
                 )
-                if embed_step is not None and exec_loops is None and not identity_path_gate and not has_key_gate:
+                if (
+                    embed_step is not None
+                    and exec_loops is None
+                    and loop_gate_fn is None
+                    and loop_skip_threshold <= 0.0
+                    and not identity_path_gate
+                    and not has_key_gate
+                ):
                     return embed_step(inputs_embeds, cache, loop_gate=loop_gate)
                 return self._inference_step(
                     None,
                     cache,
                     inputs_embeds=inputs_embeds,
                     loop_gate=loop_gate,
+                    loop_gate_fn=loop_gate_fn,
                     exec_loops=exec_loops,
+                    loop_skip_threshold=loop_skip_threshold,
                     identity_path_gate=identity_path_gate,
                 )
             step = getattr(self, "_compiled_inference_step", None)
-            if step is not None and loop_gate is None and exec_loops is None and not identity_path_gate:
+            no_opts = (
+                loop_gate is None
+                and loop_gate_fn is None
+                and exec_loops is None
+                and loop_skip_threshold <= 0.0
+                and not identity_path_gate
+            )
+            if step is not None and no_opts:
                 return step(tokens, cache)
-            if loop_gate is None and exec_loops is None and not identity_path_gate:
+            if no_opts:
                 return self._inference_step(tokens, cache)
             return self._inference_step(
                 tokens,
                 cache,
                 inputs_embeds=None,
                 loop_gate=loop_gate,
+                loop_gate_fn=loop_gate_fn,
                 exec_loops=exec_loops,
+                loop_skip_threshold=loop_skip_threshold,
                 identity_path_gate=identity_path_gate,
             )
 
@@ -3167,7 +3187,9 @@ class MLXBitNet(nn.Module):
         *,
         inputs_embeds: mx.array | None = None,
         loop_gate: mx.array | None = None,
+        loop_gate_fn=None,
         exec_loops: int | None = None,
+        loop_skip_threshold: float = 0.0,
         identity_path_gate: bool = False,
     ) -> mx.array:
         if (tokens is None) == (inputs_embeds is None):
@@ -3203,7 +3225,11 @@ class MLXBitNet(nn.Module):
             streams = self.loop_hc.expand(x)
             n_rec = recurrent_end - prelude_end
             run_loops = cache.num_loops if exec_loops is None else max(1, min(int(exec_loops), cache.num_loops))
-            for loop_index in range(run_loops):
+            executed_loops = 0
+            for loop_index in range(cache.num_loops):
+                if loop_index >= run_loops:
+                    cache_index += (cache.num_loops - loop_index) * n_rec
+                    break
                 x, post, residual = self.loop_hc.project_in(streams)
                 # Fresh AttnRes history each loop (matches train).
                 use_id_gate = identity_path_gate and loop_index > 0 and loop_gate is not None
@@ -3228,13 +3254,32 @@ class MLXBitNet(nn.Module):
                 embedding_index = min(loop_index, 63)
                 output = x + self.loop_hc.loop_embed.weight[embedding_index].astype(x.dtype)
                 next_streams = self.loop_hc.write_back(streams, output, post, residual)
-                if loop_gate is not None:
+                if loop_gate is not None and loop_index > 0:
+                    g = loop_gate[:, :, loop_index : loop_index + 1, None].astype(streams.dtype)
+                    streams = streams + g * (next_streams - streams)
+                elif loop_gate is not None and loop_gate_fn is None:
                     g = loop_gate[:, :, loop_index : loop_index + 1, None].astype(streams.dtype)
                     streams = streams + g * (next_streams - streams)
                 else:
                     streams = next_streams
-            if run_loops < cache.num_loops:
-                cache_index += (cache.num_loops - run_loops) * n_rec
+                executed_loops += 1
+                if loop_index == 0:
+                    if loop_gate_fn is not None:
+                        loop_gate = loop_gate_fn(self.loop_hc.fold(streams))
+                    if (
+                        exec_loops is None
+                        and loop_skip_threshold > 0.0
+                        and loop_gate is not None
+                        and cache.num_loops > 1
+                    ):
+                        mx.eval(loop_gate)
+                        gates = loop_gate[0, 0].tolist()
+                        rl = 1
+                        while rl < cache.num_loops and float(gates[rl]) >= loop_skip_threshold:
+                            rl += 1
+                        run_loops = rl
+            self._last_step_executed_loops = executed_loops
+            self._last_step_skipped_loops = cache.num_loops - executed_loops
             x = self.loop_hc.fold(streams)
         n_coda = len(self.blocks) - recurrent_end
         x = self._run_decode_stack(
@@ -3320,6 +3365,7 @@ class MLXBitNet(nn.Module):
         *,
         inputs_embeds: mx.array | None = None,
         loop_gate: mx.array | None = None,
+        loop_gate_fn=None,
         loop_skip_threshold: float = 0.0,
         identity_path_gate: bool = False,
     ) -> mx.array:
@@ -3329,6 +3375,7 @@ class MLXBitNet(nn.Module):
             if (
                 inputs_embeds is None
                 and loop_gate is None
+                and loop_gate_fn is None
                 and loop_skip_threshold <= 0.0
                 and not identity_path_gate
             ):
@@ -3338,6 +3385,7 @@ class MLXBitNet(nn.Module):
                 cache,
                 inputs_embeds=inputs_embeds,
                 loop_gate=loop_gate,
+                loop_gate_fn=loop_gate_fn,
                 loop_skip_threshold=loop_skip_threshold,
                 identity_path_gate=identity_path_gate,
             )
@@ -3349,6 +3397,7 @@ class MLXBitNet(nn.Module):
         *,
         inputs_embeds: mx.array | None = None,
         loop_gate: mx.array | None = None,
+        loop_gate_fn=None,
         loop_skip_threshold: float = 0.0,
         identity_path_gate: bool = False,
     ) -> mx.array:
@@ -3387,18 +3436,21 @@ class MLXBitNet(nn.Module):
         if self.config.num_recurrent_layers:
             streams = self.loop_hc.expand(x)
             n_rec = recurrent_end - prelude_end
-            use_hard_skip = (
-                loop_skip_threshold > 0.0
-                and loop_gate is not None
-                and cache.num_loops > 1
-                and streams.shape[0] == 1
-            )
-            active_indices: list[int] | None = list(range(streams.shape[1])) if use_hard_skip else None
+            use_hard_skip = False
+            active_indices: list[int] | None = None
             gate_table = None
-            if use_hard_skip:
-                mx.eval(loop_gate)
-                gate_table = loop_gate[0].tolist()
             for loop_index in range(cache.num_loops):
+                if loop_index == 1:
+                    use_hard_skip = (
+                        loop_skip_threshold > 0.0
+                        and loop_gate is not None
+                        and cache.num_loops > 1
+                        and streams.shape[0] == 1
+                    )
+                    if use_hard_skip:
+                        active_indices = list(range(streams.shape[1]))
+                        mx.eval(loop_gate)
+                        gate_table = loop_gate[0].tolist()
                 if use_hard_skip and loop_index > 0:
                     assert active_indices is not None and gate_table is not None
                     active_indices = [
@@ -3468,11 +3520,13 @@ class MLXBitNet(nn.Module):
                 embedding_index = min(loop_index, 63)
                 output = x + self.loop_hc.loop_embed.weight[embedding_index].astype(x.dtype)
                 next_streams = self.loop_hc.write_back(streams, output, post, residual)
-                if loop_gate is not None:
+                if loop_gate is not None and (loop_index > 0 or loop_gate_fn is None):
                     g = loop_gate[:, :, loop_index : loop_index + 1, None].astype(streams.dtype)
                     streams = streams + g * (next_streams - streams)
                 else:
                     streams = next_streams
+                if loop_index == 0 and loop_gate_fn is not None:
+                    loop_gate = loop_gate_fn(self.loop_hc.fold(streams))
             x = self.loop_hc.fold(streams)
         n_coda = len(self.blocks) - recurrent_end
         x = self._run_decode_stack(
@@ -3627,7 +3681,14 @@ class MLXBitNet(nn.Module):
         apply_input_norm: bool = True,
         cond: mx.array | None = None,
         loop_gate: mx.array | None = None,
+        loop_gate_fn=None,
         identity_path_gate: bool = False,
+        mod_loop_capacity: float | None = None,
+        mod_loop_threshold: float = 0.5,
+        mod_static_capacity: bool = True,
+        mod_capacity_align: int = 8,
+        mod_valid_mask: mx.array | None = None,
+        mod_aux_out: dict[str, mx.array] | None = None,
         flatten_loops: bool = False,
         layer_start: int | None = None,
         layer_end: int | None = None,
@@ -3698,8 +3759,114 @@ class MLXBitNet(nn.Module):
             streams = self.loop_hc.expand(x)
             cache_token = _effective_weight_cache.set({}) if self.reuse_recurrent_weights and loops > 1 else None
             quantized_token = _recurrent_quantized_matmul.set(self.recurrent_quantized_matmul)
+            prev_active: mx.array | None = None
+            mod_ratio_terms: list[mx.array] = []
+            mod_overflow_terms: list[mx.array] = []
+            mod_active_terms: list[mx.array] = []
             try:
                 for loop_index in range(loops):
+                    if (
+                        loop_index > 0
+                        and mod_loop_capacity is not None
+                        and loop_gate is not None
+                    ):
+                        batch_n, seq_m = streams.shape[0], streams.shape[1]
+                        valid_mask = (
+                            mod_valid_mask.astype(mx.bool_)
+                            if mod_valid_mask is not None
+                            else mx.ones((batch_n, seq_m), dtype=mx.bool_)
+                        )
+                        g_r = loop_gate[:, :, loop_index].astype(mx.float32)
+                        if prev_active is None:
+                            prev_active = valid_mask
+                        active_r = mx.stop_gradient(prev_active & (g_r >= mod_loop_threshold))
+                        prev_active = active_r
+
+                        target_frac = min(max(float(mod_loop_capacity) ** loop_index, 1e-3), 0.999)
+                        valid_f = valid_mask.astype(mx.float32)
+                        denom = mx.maximum(mx.sum(valid_f), mx.array(1.0, dtype=mx.float32))
+                        f_r = mx.stop_gradient(mx.sum(active_r.astype(mx.float32) * valid_f) / denom)
+                        g_mean_r = mx.sum(g_r * valid_f) / denom
+                        inv_c = 1.0 / target_frac
+                        ratio_r = (inv_c / max(inv_c - 1.0, 1e-6)) * (
+                            (inv_c - 1.0) * f_r * g_mean_r + (1.0 - f_r) * (1.0 - g_mean_r)
+                        )
+                        mod_ratio_terms.append(ratio_r)
+                        mod_active_terms.append(f_r)
+
+                        if mod_static_capacity:
+                            raw_cap = max(1, math.ceil(seq_m * target_frac))
+                            align = max(1, int(mod_capacity_align))
+                            cap = min(seq_m, ((raw_cap + align - 1) // align) * align)
+                        else:
+                            max_c = int(mx.max(mx.sum(active_r.astype(mx.int32), axis=1)).item())
+                            if max_c == 0:
+                                mod_overflow_terms.append(mx.array(0.0, dtype=mx.float32))
+                                continue
+                            cap = max_c
+
+                        raw_pos = mx.cumsum(active_r.astype(mx.int32), axis=1) - 1
+                        effective_a = mx.stop_gradient(active_r & (raw_pos < cap))
+                        req_counts = mx.sum(active_r.astype(mx.int32), axis=1)
+                        eff_counts = mx.sum(effective_a.astype(mx.int32), axis=1)
+                        dropped = mx.sum((req_counts - eff_counts).astype(mx.float32))
+                        req_tot = mx.maximum(
+                            mx.sum(req_counts.astype(mx.float32)), mx.array(1.0, dtype=mx.float32)
+                        )
+                        mod_overflow_terms.append(mx.stop_gradient(dropped / req_tot))
+
+                        positions = mx.arange(seq_m, dtype=mx.int32)[None, :]
+                        slots = mx.where(effective_a, raw_pos, cap)
+                        row_idx = mx.arange(batch_n, dtype=mx.int32)[:, None]
+                        table = mx.zeros((batch_n, cap + 1), dtype=mx.int32)
+                        order = mx.stop_gradient(
+                            table.at[row_idx, slots].add(mx.where(effective_a, positions, 0))[:, :cap]
+                        )
+                        sub_mask = mx.arange(cap, dtype=mx.int32)[None, :] < eff_counts[:, None]
+                        sub_streams = mx.take_along_axis(streams, order[:, :, None, None], axis=1)
+                        sub_streams = mx.where(sub_mask[:, :, None, None], sub_streams, 0.0)
+                        sub_g = mx.take_along_axis(g_r, order, axis=1)
+                        sub_g = mx.where(sub_mask, sub_g, 0.0)
+                        if segment_ids is not None:
+                            g_seg = mx.take_along_axis(segment_ids, order, axis=1)
+                            sub_seg = mx.where(sub_mask, g_seg, mx.array(-1, dtype=segment_ids.dtype))
+                        else:
+                            sub_seg = mx.where(
+                                sub_mask,
+                                mx.zeros((batch_n, cap), dtype=mx.int32),
+                                mx.full((batch_n, cap), -1, dtype=mx.int32),
+                            )
+                        sub_tokens = None if tokens is None else mx.take_along_axis(tokens, order, axis=1)
+
+                        sub_x, post, residual = self.loop_hc.project_in(sub_streams)
+                        pw_tok = _path_pointwise_mode.set(True) if identity_path_gate else None
+                        tg_tok = _path_token_gate.set(sub_g) if identity_path_gate else None
+                        try:
+                            sub_x = self._run_block_stack(
+                                self.blocks[prelude_end:recurrent_end],
+                                sub_x,
+                                sub_tokens,
+                                sub_seg,
+                                loop_index == loops - 1,
+                                checkpoint_scope in ("recurrent", "all"),
+                                cond,
+                                persist_memory=persist_memory,
+                            )
+                        finally:
+                            if pw_tok is not None:
+                                _path_pointwise_mode.reset(pw_tok)
+                            if tg_tok is not None:
+                                _path_token_gate.reset(tg_tok)
+                        embedding_index = min(loop_index, 63)
+                        sub_out = sub_x + self.loop_hc.loop_embed.weight[embedding_index].astype(sub_x.dtype)
+                        sub_next = self.loop_hc.write_back(sub_streams, sub_out, post, residual)
+                        sub_delta = sub_g[:, :, None, None].astype(sub_streams.dtype) * (sub_next - sub_streams)
+                        sub_delta = mx.where(sub_mask[:, :, None, None], sub_delta, 0.0)
+                        safe_pos = mx.stop_gradient(mx.clip(raw_pos, 0, cap - 1))
+                        unpacked_delta = mx.take_along_axis(sub_delta, safe_pos[:, :, None, None], axis=1)
+                        streams = mx.where(effective_a[:, :, None, None], streams + unpacked_delta, streams)
+                        continue
+
                     # Reset AttnRes history each Hyperloop iteration (HC owns cross-loop mix).
                     x, post, residual = self.loop_hc.project_in(streams)
                     use_id_gate = identity_path_gate and loop_index > 0 and loop_gate is not None
@@ -3724,15 +3891,21 @@ class MLXBitNet(nn.Module):
                     embedding_index = min(loop_index, 63)
                     output = x + self.loop_hc.loop_embed.weight[embedding_index].astype(x.dtype)
                     next_streams = self.loop_hc.write_back(streams, output, post, residual)
-                    if loop_gate is not None:
+                    if loop_gate is not None and (loop_index > 0 or loop_gate_fn is None):
                         g = loop_gate[:, :, loop_index : loop_index + 1, None].astype(streams.dtype)
                         streams = streams + g * (next_streams - streams)
                     else:
                         streams = next_streams
+                    if loop_index == 0 and loop_gate_fn is not None:
+                        loop_gate = loop_gate_fn(self.loop_hc.fold(streams))
             finally:
                 if cache_token is not None:
                     _effective_weight_cache.reset(cache_token)
                 _recurrent_quantized_matmul.reset(quantized_token)
+            if mod_aux_out is not None and mod_ratio_terms:
+                mod_aux_out["ratio_loss"] = sum(mod_ratio_terms) / float(len(mod_ratio_terms))
+                mod_aux_out["overflow_fraction"] = sum(mod_overflow_terms) / float(len(mod_overflow_terms))
+                mod_aux_out["active_fraction"] = sum(mod_active_terms) / float(len(mod_active_terms))
             x = self.loop_hc.fold(streams)
         # Coda: fresh AttnRes segment after HC fold.
         x = self._run_block_stack(

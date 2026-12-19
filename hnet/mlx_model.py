@@ -61,6 +61,8 @@ class MLXTernaryHNetOutput:
     stage_metrics: list[MLXStageMetrics]
     decoder_hidden: mx.array
     loop_gate_mean: mx.array | None = None
+    mod_ratio_loss: mx.array | None = None
+    mod_overflow_fraction: mx.array | None = None
 
 
 @dataclass
@@ -402,14 +404,17 @@ class MLXHNetStage(nn.Module):
 
         inner_in = self._pad_to_inner(chunked.chunk_hidden)
         inner_loop_gate: mx.array | None = None
+        inner_mod_ratio: mx.array | None = None
+        inner_mod_ovf: mx.array | None = None
         if isinstance(self.main_network, MLXHNetStage):
-            inner_out, inner_metrics, inner_loop_gate = self.main_network(
+            stage_res = self.main_network(
                 inner_in,
                 attention_mask=chunked.chunk_mask,
                 use_static_capacity=use_static_capacity,
                 num_loops=num_loops,
                 capacity_factor_override=capacity_factor_override,
             )
+            inner_out, inner_metrics, inner_loop_gate, inner_mod_ratio, inner_mod_ovf = stage_res
         elif isinstance(self.main_network, MLXHNetMainTransformer):
             inner_out, inner_metrics = self.main_network(
                 inner_in,
@@ -423,9 +428,10 @@ class MLXHNetStage(nn.Module):
                 chunk_probs=chunked.chunk_probs,
                 prev_spans=chunked.prev_spans,
                 num_loops=num_loops,
-                return_aux=True,
+                use_static_capacity=use_static_capacity,
+                return_mod_aux=True,
             )
-            inner_out, inner_loop_gate = main_res
+            inner_out, inner_loop_gate, inner_mod_ratio, inner_mod_ovf = main_res
             inner_metrics = []
         else:
             inner_out = self.main_network(inner_in, attention_mask=chunked.chunk_mask)
@@ -476,7 +482,7 @@ class MLXHNetStage(nn.Module):
             overflow_fraction=chunked.overflow_fraction,
             max_boundary_count=chunked.max_boundary_count,
         )
-        return out, [metric, *inner_metrics], inner_loop_gate
+        return out, [metric, *inner_metrics], inner_loop_gate, inner_mod_ratio, inner_mod_ovf
 
     def prefill(self, hidden: mx.array) -> tuple[mx.array, MLXStageCache]:
         """Streaming prefill for batch_size=1 unpadded prompt."""
@@ -756,7 +762,7 @@ class MLXTernaryHNetModel(nn.Module):
             attention_mask = input_ids != self.config.pad_id
 
         embeds = self.embed_bytes(input_ids, attention_mask)
-        hidden, stage_metrics, loop_gate_mean = self.backbone(
+        hidden, stage_metrics, loop_gate_mean, mod_ratio_loss, mod_overflow_fraction = self.backbone(
             embeds,
             attention_mask=attention_mask,
             use_static_capacity=use_static_capacity,
@@ -778,6 +784,8 @@ class MLXTernaryHNetModel(nn.Module):
             stage_metrics=stage_metrics,
             decoder_hidden=decoder_hidden,
             loop_gate_mean=loop_gate_mean,
+            mod_ratio_loss=mod_ratio_loss,
+            mod_overflow_fraction=mod_overflow_fraction,
         )
 
     def mtp_logits(self, decoder_hidden: mx.array, index: int) -> mx.array:
