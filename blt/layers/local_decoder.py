@@ -79,20 +79,21 @@ class LocalDecoder(nn.Module):
         if byte_mask is not None:
             cross_valid = cross_valid & byte_mask
 
-        cross_mask = None
+        num_patches = patch_states.size(1)
         if self.cross_attn_k > 1:
-            batch_size, num_patches = patch_states.size(0), patch_states.size(1)
-            # [B, P, D*k] -> [B, P*k, D], patch-major so slot i of patch p lands
-            # at p*k + i, which is the order repeat_interleave gives the mask.
+            batch_size = patch_states.size(0)
             latent = latent.reshape(batch_size, num_patches * self.cross_attn_k, -1)
-            cross_mask = patch_membership_mask(
-                patch_ids.clamp_min(0), num_patches, patches_as_queries=False
-            ).repeat_interleave(self.cross_attn_k, dim=-1)
-            cross_mask = cross_mask & cross_valid.unsqueeze(-1)
 
         for cross_attn, block in zip(self.cross_attn_layers, self.blocks):
             hidden = (
-                cross_attn(hidden, latent, mask=cross_mask)
+                cross_attn.forward_patch_slots(
+                    hidden,
+                    latent,
+                    patch_ids,
+                    num_patches=num_patches,
+                    k_slots=self.cross_attn_k,
+                    valid=cross_valid,
+                )
                 if self.cross_attn_k > 1
                 else cross_attn(hidden, latent, patch_ids, valid=cross_valid)
             )
@@ -137,18 +138,21 @@ class LocalDecoder(nn.Module):
         if latent is None:
             latent = self._prepare_latents(patch_states)
         cross_valid = patch_ids >= 0
-        cross_mask = None
-        if self.cross_attn_k > 1:
-            membership = patch_membership_mask(
-                patch_ids.clamp_min(0), patch_states.size(1), patches_as_queries=False
-            )
-            cross_mask = membership.repeat_interleave(self.cross_attn_k, dim=-1) & cross_valid.unsqueeze(-1)
+        num_patches = patch_states.size(1)
 
         caches: list[tuple[torch.Tensor, torch.Tensor]] = []
         for index, (cross_attn, block) in enumerate(zip(self.cross_attn_layers, self.blocks)):
             projected = None if cross_projected is None else cross_projected[index]
             hidden = (
-                cross_attn(hidden, latent, mask=cross_mask, projected_kv=projected)
+                cross_attn.forward_patch_slots(
+                    hidden,
+                    latent,
+                    patch_ids,
+                    num_patches=num_patches,
+                    k_slots=self.cross_attn_k,
+                    valid=cross_valid,
+                    projected_kv=projected,
+                )
                 if self.cross_attn_k > 1
                 else cross_attn(hidden, latent, patch_ids, valid=cross_valid, values=projected)
             )
@@ -172,12 +176,7 @@ class LocalDecoder(nn.Module):
         if latent is None:
             latent = self._prepare_latents(patch_states)
         cross_valid = patch_ids >= 0
-        cross_mask = None
-        if self.cross_attn_k > 1:
-            membership = patch_membership_mask(
-                patch_ids.clamp_min(0), patch_states.size(1), patches_as_queries=False
-            )
-            cross_mask = membership.repeat_interleave(self.cross_attn_k, dim=-1) & cross_valid.unsqueeze(-1)
+        num_patches = patch_states.size(1)
 
         new_caches: list[tuple[torch.Tensor, torch.Tensor]] = []
         for index, (cross_attn, block, cache) in enumerate(
@@ -185,7 +184,15 @@ class LocalDecoder(nn.Module):
         ):
             projected = None if cross_projected is None else cross_projected[index]
             if self.cross_attn_k > 1:
-                hidden = cross_attn(hidden, latent, mask=cross_mask, projected_kv=projected)
+                hidden = cross_attn.forward_patch_slots(
+                    hidden,
+                    latent,
+                    patch_ids,
+                    num_patches=num_patches,
+                    k_slots=self.cross_attn_k,
+                    valid=cross_valid,
+                    projected_kv=projected,
+                )
             else:
                 hidden = cross_attn(hidden, latent, patch_ids, valid=cross_valid, values=projected)
             hidden, cache = block.extend(hidden, cache, offset=offset)

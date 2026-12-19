@@ -204,11 +204,12 @@ def _dblock_cached_generate(
     layouts = [model._cache_layout(cache) for cache in caches]
     compiled: dict[int, object] = {}
 
+    flat_counts = [len(model._flatten_inference_cache(cache)) for cache in caches]
+
     def make_pure_step():
         def pure(context, targets, query, noise, z, *flat):
             views, offset = [], 0
-            for cache, layout in zip(caches, layouts):
-                count = len(model._flatten_inference_cache(cache))
+            for cache, layout, count in zip(caches, layouts, flat_counts):
                 view = model._unflatten_inference_cache(
                     list(flat[offset : offset + count]), layout, 1, cache.weight_cache, position=1
                 )
@@ -220,8 +221,12 @@ def _dblock_cached_generate(
         return pure
 
     def compiled_step(context, targets, query, noise, z) -> mx.array | None:
-        attention = caches[0].layers[0].attention
-        key = 0 if attention.q is None else int(attention.q.shape[2])
+        first_layer = next(
+            (layer for layer in caches[0].layers if layer.attention is not None),
+            None,
+        )
+        attention = None if first_layer is None else first_layer.attention
+        key = 0 if attention is None or attention.q is None else int(attention.q.shape[2])
         flats = [model._flatten_inference_cache(cache) for cache in caches]
         try:
             fn = compiled.get(key)
@@ -349,32 +354,50 @@ def load_model(
     }[training_args.get("precision", "bfloat16")]
     model.set_dtype(dtype)
 
-    loaded = mx.load(str(checkpoint))
-    parameters = dict(tree_flatten(model.parameters()))
-    expected = {
-        key
-        for key in parameters
-        if not key.endswith(
-            (
-                ".memory_m",
-                ".memory_z",
-                ".memory_initialized",
-                ".memory_k",
-                ".memory_v",
-                # Retired activation-quant module state from older checkpoints.
-                ".activation_levels",
-                ".activation_level_pair",
-                ".weight_mix_value",
-                ".activation_mix_value",
-            )
-        )
+    retired_suffixes = (
+        ".memory_m",
+        ".memory_z",
+        ".memory_initialized",
+        ".memory_k",
+        ".memory_v",
+        # Retired activation-quant module state from older checkpoints.
+        ".activation_levels",
+        ".activation_level_pair",
+        ".weight_mix_value",
+        ".activation_mix_value",
+        # Dynamic RFMoE forward stats that should not be required in checkpoints.
+        ".last_gate",
+        ".last_usage",
+        ".last_density",
+    )
+    kimi_legacy_suffixes = (
+        ".attn_post.weight",
+        ".attn_post.alpha",
+        ".attn_post.bias",
+        ".attn_scale",
+        ".mlp_post.weight",
+        ".mlp_post.alpha",
+        ".mlp_post.bias",
+        ".mlp_scale",
+    )
+    loaded = {
+        key: value
+        for key, value in mx.load(str(checkpoint)).items()
+        if not key.endswith(retired_suffixes)
+        and not (model.config.attn_res_mode == "kimi" and key.endswith(kimi_legacy_suffixes))
     }
+    parameters = dict(tree_flatten(model.parameters()))
+    expected = {key for key in parameters if not key.endswith(retired_suffixes)}
     if expected != loaded.keys():
         raise ValueError(
             f"Model checkpoint mismatch: missing={sorted(expected - loaded.keys())}; "
             f"unexpected={sorted(loaded.keys() - expected)}"
         )
-    model.load_weights(list(loaded.items()), strict=False)
+    casted = [
+        (key, value.astype(dtype) if mx.issubdtype(value.dtype, mx.floating) else value)
+        for key, value in loaded.items()
+    ]
+    model.load_weights(casted, strict=False)
 
     trainer_state = metadata.get("trainer_state") or {}
     progress = trainer_state.get("tokens_processed", 0) / max(training_args.get("total_tokens", 1), 1)
@@ -410,10 +433,10 @@ def load_model(
     model.set_path_decode_mode(path_decode_mode)
     model.eval()
     mx.eval(model.parameters())
-    if pin_weights:
-        model.pin_inference_weights(dtype)
-    if compile_step:
+    if compile_step and config.train_mode != "dblock":
         model.enable_compiled_inference()
+    elif pin_weights:
+        model.pin_inference_weights(dtype)
     return model, training_args
 
 
@@ -472,7 +495,7 @@ def model_callbacks(
             started = time.perf_counter()
             cached_state = model.inference_step(mx.array([[token]], dtype=mx.int32), cache)
             cached_tokens.append(token)
-            if compiled_decode:
+            if getattr(model, "_compiled_inference_step", None) is not None:
                 _eval(cached_state)
             else:
                 _eval(cached_state, cache.arrays())

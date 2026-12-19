@@ -138,15 +138,20 @@ class AttnResStream:
             mlp_mix=mlp_mix,
         )
 
+    def _mix(self, mixer: DepthAttnMix) -> torch.Tensor:
+        if self.partial is not None:
+            return mixer(self.completed, self.partial)
+        if len(self.completed) > 1:
+            return mixer(self.completed[:-1], self.completed[-1])
+        return mixer(self.completed, self.completed[-1])
+
     def mix_attn(self) -> torch.Tensor:
-        partial = self.partial if self.partial is not None else self.completed[-1]
-        h = self.attn_mix(self.completed, partial)
+        h = self._mix(self.attn_mix)
         self.last_hidden = h
         return h
 
     def mix_mlp(self) -> torch.Tensor:
-        partial = self.partial if self.partial is not None else self.completed[-1]
-        h = self.mlp_mix(self.completed, partial)
+        h = self._mix(self.mlp_mix)
         self.last_hidden = h
         return h
 
@@ -172,6 +177,8 @@ class AttnResStream:
         """Best single residual vector for HC / coda handoff / final norm."""
         if self.partial is not None:
             return self.mlp_mix(self.completed, self.partial)
+        if len(self.completed) > 1:
+            return self.mlp_mix(self.completed[:-1], self.completed[-1])
         return self.completed[-1]
 
     def pack(self) -> tuple[tuple[torch.Tensor, ...], Optional[torch.Tensor], bool, int, torch.Tensor]:

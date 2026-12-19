@@ -46,13 +46,16 @@ def compute_blt_distillation_loss(
     loss = student.logits.new_tensor(0.0)
     metrics: Dict[str, float] = {}
 
+    mask_bool = attention_mask.to(dtype=torch.bool)
     if weights.hard_ce > 0.0:
+        # Sanitize masked-out positions before cross_entropy so pad_id=-1 cannot OOB-index.
+        safe_labels = torch.where(mask_bool, labels, 0)
         token_ce = F.cross_entropy(
-            student.logits.reshape(-1, student.logits.size(-1)),
-            labels.reshape(-1),
+            student.logits.float().reshape(-1, student.logits.size(-1)),
+            safe_labels.reshape(-1),
             reduction="none",
         ).view_as(attention_mask)
-        hard_ce = _masked_mean(token_ce, attention_mask)
+        hard_ce = _masked_mean(token_ce, mask_bool)
         loss = loss + weights.hard_ce * hard_ce
         metrics["hard_ce"] = float(hard_ce.detach().item())
 
@@ -61,10 +64,10 @@ def compute_blt_distillation_loss(
         return loss, metrics
 
     if weights.logits_kl > 0.0:
-        student_log_probs = F.log_softmax(student.logits / temperature, dim=-1)
-        teacher_probs = F.softmax(teacher.logits / temperature, dim=-1)
-        kl = F.kl_div(student_log_probs, teacher_probs, reduction="none").sum(dim=-1)
-        logits_kl = _masked_mean(kl, attention_mask) * (temperature**2)
+        student_log_probs = F.log_softmax(student.logits.float() / temperature, dim=-1)
+        teacher_log_probs = F.log_softmax(teacher.logits.float() / temperature, dim=-1)
+        kl = F.kl_div(student_log_probs, teacher_log_probs, reduction="none", log_target=True).sum(dim=-1)
+        logits_kl = _masked_mean(kl, mask_bool) * (temperature**2)
         loss = loss + weights.logits_kl * logits_kl
         metrics["logits_kl"] = float(logits_kl.detach().item())
 

@@ -58,13 +58,28 @@ class StudentEntropyModel(nn.Module):
         boundary_logits: torch.Tensor,
         *,
         threshold: float = 0.0,
+        attention_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         boundary_mask = boundary_logits > threshold
         boundary_mask[:, 0] = True
         # Vectorized: one cap scan + one scatter, rows already sum to seq_len.
         starts = cap_patch_lengths(boundary_mask, self.max_patch_length or 0)
-        return patch_lengths_from_starts(starts)
+        lengths = patch_lengths_from_starts(starts)
+        if attention_mask is not None:
+            from blt.patching.teacher_patcher import normalize_patch_lengths_to_targets
 
-    def predict_patch_lengths(self, input_ids: torch.Tensor, *, threshold: float = 0.0) -> torch.Tensor:
+            valid_lengths = attention_mask.to(dtype=torch.long).sum(dim=1)
+            lengths = normalize_patch_lengths_to_targets(lengths, valid_lengths)
+        return lengths
+
+    def predict_patch_lengths(
+        self,
+        input_ids: torch.Tensor,
+        *,
+        threshold: float = 0.0,
+        attention_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         boundary_logits = self.forward(input_ids)
-        return self.predict_patch_lengths_from_logits(boundary_logits, threshold=threshold)
+        return self.predict_patch_lengths_from_logits(
+            boundary_logits, threshold=threshold, attention_mask=attention_mask
+        )

@@ -33,7 +33,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--reuse-recurrent-weights", action="store_true")
     parser.add_argument("--recurrent-quantized-matmul", action="store_true")
     parser.add_argument("--cmud-momentum-8bit", action="store_true")
-    parser.add_argument("--cmud-master-dtype", choices=("float32", "bfloat16"), default="bfloat16")
+    parser.add_argument("--cmud-master-dtype", choices=("float32", "float16", "bfloat16"), default="float16")
     parser.add_argument(
         "--gradient-checkpoint-scope",
         choices=("none", "recurrent", "all"),
@@ -329,6 +329,7 @@ def run_torch(args: argparse.Namespace) -> dict[str, float]:
     import torch.nn.functional as F
 
     from config import TernaryConfig
+    from layers.attn_res import AttnResStream, DepthAttnMix
     from layers.hybrid_block import HybridTransformerBlock
 
     if not torch.backends.mps.is_available():
@@ -357,10 +358,16 @@ def run_torch(args: argparse.Namespace) -> dict[str, float]:
 
         def forward(self, tokens: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
             x = self.embedding(tokens)
+            stream = AttnResStream.start(
+                x,
+                group_size=int(config.attn_res_group_size),
+                attn_mix=self.blocks[0].attn_res_mix,
+                mlp_mix=self.blocks[0].mlp_res_mix,
+            )
             for _ in range(args.active_loops or args.num_loops):
                 for block in self.blocks:
-                    x = block(x, mask, input_ids=tokens, update_memory=False)
-            return F.linear(self.norm(x), self.embedding.weight)
+                    stream = block(stream, mask, input_ids=tokens, update_memory=False)
+            return F.linear(self.norm(stream.hidden()), self.embedding.weight)
 
     torch.manual_seed(1337)
     model = Model().to(device)

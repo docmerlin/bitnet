@@ -1,0 +1,2936 @@
+{
+  "pilot": {
+    "hardware": {
+      "device_name": "Apple M1 Max",
+      "max_recommended_working_set_size": 26800603136,
+      "memory_size": 34359738368,
+      "architecture": "applegpu_g13s",
+      "max_buffer_length": 20100448256,
+      "resource_limit": 499000
+    },
+    "mlx_version": "0.31.2.dev20260426+72ec298",
+    "platform": "macOS-26.1-arm64-arm-64bit-Mach-O",
+    "args": {
+      "text": "runs/token-diffusion-benchmark/shakespeare.txt",
+      "output_dir": "runs/token-diffusion-benchmark/pilot",
+      "widths": [
+        128,
+        256
+      ],
+      "seeds": [
+        1337
+      ],
+      "steps": 800,
+      "num_layers": 4,
+      "batch_size": 8,
+      "seq_len": 128,
+      "block_size": 32,
+      "learning_rate": 0.001,
+      "denoise_steps": [
+        1,
+        2,
+        4,
+        8,
+        16,
+        32
+      ],
+      "prompt_lengths": [
+        96,
+        256
+      ],
+      "output_tokens": 128,
+      "repeats": 3,
+      "eval_batches": 20,
+      "quality_prompts": 32
+    },
+    "corpus_sha256": "86c4e6aa9db7c042ec79f339dcb96d42b0075e16b8fc2e86bf0ca57e2dc565ed",
+    "train_bytes": 1003854,
+    "heldout_bytes": 111540,
+    "runs": [
+      {
+        "width": 128,
+        "seed": 1337,
+        "arm": "ar",
+        "training": {
+          "parameters": 771840,
+          "seconds": 11.903988041973207,
+          "peak_gib": 0.16428366675972939,
+          "input_tokens": 812800,
+          "supervised_tokens": 812800,
+          "first_50_loss": 3.2177266216278078,
+          "last_50_loss": 2.1458262395858765,
+          "warm_step_median_ms": 15.654603979783133,
+          "corpus_window_tokens": 819200
+        },
+        "heldout": [
+          {
+            "mask_rate": null,
+            "ce": 2.1992876172065734,
+            "accuracy": 0.3578125,
+            "targets": 5120
+          }
+        ],
+        "continuations": [
+          {
+            "steps": null,
+            "first_byte_accuracy": 0.40625,
+            "continuation_byte_accuracy": 0.10546875,
+            "repeated_trigram_fraction": 0.790625,
+            "samples": [
+              {
+                "prompt": "l be my hen.\n\nKATHARINA:\nNo cock of mine; you crow too like a craven.\n\nPETRUCHIO:\nNay, come, Kat",
+                "reference": "e, come; you must not look so so",
+                "generated": "h the the the the the the the th"
+              },
+              {
+                "prompt": "IAN:\nLook he's winding up the watch of his wit;\nby and by it will strike.\n\nGONZALO:\nSir,--\n\nSEBA",
+                "reference": "STIAN:\nOne: tell.\n\nGONZALO:\nWhen",
+                "generated": "RCENUS:\nThe the the the the the "
+              },
+              {
+                "prompt": " they are louder than\nthe weather or our office.\nYet again! what do you here? Shall we give o'er",
+                "reference": "\nand drown? Have you a mind to s",
+                "generated": " the the the the the the the the"
+              }
+            ]
+          }
+        ],
+        "latency": [
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": null,
+            "median_seconds": 0.33943895902484655,
+            "all_seconds": [
+              0.3393114170175977,
+              0.33943895902484655,
+              0.34005420899484307
+            ],
+            "tokens_per_second": 377.09283686151815,
+            "peak_gib": 0.016445646062493324,
+            "denoise_forwards": null,
+            "commit_forwards": null
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": null,
+            "median_seconds": 0.3477739159716293,
+            "all_seconds": [
+              0.34943841700442135,
+              0.3477739159716293,
+              0.34765495802275836
+            ],
+            "tokens_per_second": 368.0552051823288,
+            "peak_gib": 0.02776147425174713,
+            "denoise_forwards": null,
+            "commit_forwards": null
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": null,
+            "median_seconds": 0.17686779203359038,
+            "all_seconds": [
+              0.17686779203359038,
+              0.17642541701206937,
+              0.18151612498331815
+            ],
+            "tokens_per_second": 723.7044038842895,
+            "peak_gib": 0.011225014925003052,
+            "denoise_forwards": null,
+            "commit_forwards": null
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": null,
+            "median_seconds": 0.18118808401050046,
+            "all_seconds": [
+              0.18118808401050046,
+              0.18909504200564697,
+              0.1805333339725621
+            ],
+            "tokens_per_second": 706.4482231214607,
+            "peak_gib": 0.02163032814860344,
+            "denoise_forwards": null,
+            "commit_forwards": null
+          }
+        ],
+        "next_byte": {
+          "ce": 2.1904788985848427,
+          "accuracy": 0.345703125,
+          "targets": 1024,
+          "conditioning": "clean prefix only; no future text"
+        }
+      },
+      {
+        "width": 128,
+        "seed": 1337,
+        "arm": "diffusion",
+        "training": {
+          "parameters": 771840,
+          "seconds": 11.744377541996073,
+          "peak_gib": 0.16332964599132538,
+          "input_tokens": 819200,
+          "supervised_tokens": 112076,
+          "first_50_loss": 3.597984857559204,
+          "last_50_loss": 3.2647029304504396,
+          "warm_step_median_ms": 15.740479022497311,
+          "corpus_window_tokens": 819200
+        },
+        "heldout": [
+          {
+            "mask_rate": 0.25,
+            "ce": 3.337763141479989,
+            "accuracy": 0.15541090317331163,
+            "targets": 1229
+          },
+          {
+            "mask_rate": 0.5,
+            "ce": 3.3471692198537775,
+            "accuracy": 0.15440613026819924,
+            "targets": 2610
+          },
+          {
+            "mask_rate": 1.0,
+            "ce": 3.355593228340149,
+            "accuracy": 0.1505859375,
+            "targets": 5120
+          }
+        ],
+        "continuations": [
+          {
+            "steps": 1,
+            "first_byte_accuracy": 0.0625,
+            "continuation_byte_accuracy": 0.1494140625,
+            "repeated_trigram_fraction": 0.9666666666666667,
+            "samples": [
+              {
+                "prompt": "l be my hen.\n\nKATHARINA:\nNo cock of mine; you crow too like a craven.\n\nPETRUCHIO:\nNay, come, Kat",
+                "reference": "e, come; you must not look so so",
+                "generated": "                                "
+              },
+              {
+                "prompt": "IAN:\nLook he's winding up the watch of his wit;\nby and by it will strike.\n\nGONZALO:\nSir,--\n\nSEBA",
+                "reference": "STIAN:\nOne: tell.\n\nGONZALO:\nWhen",
+                "generated": "                                "
+              },
+              {
+                "prompt": " they are louder than\nthe weather or our office.\nYet again! what do you here? Shall we give o'er",
+                "reference": "\nand drown? Have you a mind to s",
+                "generated": "                                "
+              }
+            ]
+          },
+          {
+            "steps": 2,
+            "first_byte_accuracy": 0.0625,
+            "continuation_byte_accuracy": 0.1494140625,
+            "repeated_trigram_fraction": 0.9666666666666667,
+            "samples": [
+              {
+                "prompt": "l be my hen.\n\nKATHARINA:\nNo cock of mine; you crow too like a craven.\n\nPETRUCHIO:\nNay, come, Kat",
+                "reference": "e, come; you must not look so so",
+                "generated": "                                "
+              },
+              {
+                "prompt": "IAN:\nLook he's winding up the watch of his wit;\nby and by it will strike.\n\nGONZALO:\nSir,--\n\nSEBA",
+                "reference": "STIAN:\nOne: tell.\n\nGONZALO:\nWhen",
+                "generated": "                                "
+              },
+              {
+                "prompt": " they are louder than\nthe weather or our office.\nYet again! what do you here? Shall we give o'er",
+                "reference": "\nand drown? Have you a mind to s",
+                "generated": "                                "
+              }
+            ]
+          },
+          {
+            "steps": 4,
+            "first_byte_accuracy": 0.0625,
+            "continuation_byte_accuracy": 0.1494140625,
+            "repeated_trigram_fraction": 0.9666666666666667,
+            "samples": [
+              {
+                "prompt": "l be my hen.\n\nKATHARINA:\nNo cock of mine; you crow too like a craven.\n\nPETRUCHIO:\nNay, come, Kat",
+                "reference": "e, come; you must not look so so",
+                "generated": "                                "
+              },
+              {
+                "prompt": "IAN:\nLook he's winding up the watch of his wit;\nby and by it will strike.\n\nGONZALO:\nSir,--\n\nSEBA",
+                "reference": "STIAN:\nOne: tell.\n\nGONZALO:\nWhen",
+                "generated": "                                "
+              },
+              {
+                "prompt": " they are louder than\nthe weather or our office.\nYet again! what do you here? Shall we give o'er",
+                "reference": "\nand drown? Have you a mind to s",
+                "generated": "                                "
+              }
+            ]
+          },
+          {
+            "steps": 8,
+            "first_byte_accuracy": 0.0625,
+            "continuation_byte_accuracy": 0.1494140625,
+            "repeated_trigram_fraction": 0.9666666666666667,
+            "samples": [
+              {
+                "prompt": "l be my hen.\n\nKATHARINA:\nNo cock of mine; you crow too like a craven.\n\nPETRUCHIO:\nNay, come, Kat",
+                "reference": "e, come; you must not look so so",
+                "generated": "                                "
+              },
+              {
+                "prompt": "IAN:\nLook he's winding up the watch of his wit;\nby and by it will strike.\n\nGONZALO:\nSir,--\n\nSEBA",
+                "reference": "STIAN:\nOne: tell.\n\nGONZALO:\nWhen",
+                "generated": "                                "
+              },
+              {
+                "prompt": " they are louder than\nthe weather or our office.\nYet again! what do you here? Shall we give o'er",
+                "reference": "\nand drown? Have you a mind to s",
+                "generated": "                                "
+              }
+            ]
+          },
+          {
+            "steps": 16,
+            "first_byte_accuracy": 0.0625,
+            "continuation_byte_accuracy": 0.1494140625,
+            "repeated_trigram_fraction": 0.9666666666666667,
+            "samples": [
+              {
+                "prompt": "l be my hen.\n\nKATHARINA:\nNo cock of mine; you crow too like a craven.\n\nPETRUCHIO:\nNay, come, Kat",
+                "reference": "e, come; you must not look so so",
+                "generated": "                                "
+              },
+              {
+                "prompt": "IAN:\nLook he's winding up the watch of his wit;\nby and by it will strike.\n\nGONZALO:\nSir,--\n\nSEBA",
+                "reference": "STIAN:\nOne: tell.\n\nGONZALO:\nWhen",
+                "generated": "                                "
+              },
+              {
+                "prompt": " they are louder than\nthe weather or our office.\nYet again! what do you here? Shall we give o'er",
+                "reference": "\nand drown? Have you a mind to s",
+                "generated": "                                "
+              }
+            ]
+          },
+          {
+            "steps": 32,
+            "first_byte_accuracy": 0.0625,
+            "continuation_byte_accuracy": 0.1494140625,
+            "repeated_trigram_fraction": 0.9666666666666667,
+            "samples": [
+              {
+                "prompt": "l be my hen.\n\nKATHARINA:\nNo cock of mine; you crow too like a craven.\n\nPETRUCHIO:\nNay, come, Kat",
+                "reference": "e, come; you must not look so so",
+                "generated": "                                "
+              },
+              {
+                "prompt": "IAN:\nLook he's winding up the watch of his wit;\nby and by it will strike.\n\nGONZALO:\nSir,--\n\nSEBA",
+                "reference": "STIAN:\nOne: tell.\n\nGONZALO:\nWhen",
+                "generated": "                                "
+              },
+              {
+                "prompt": " they are louder than\nthe weather or our office.\nYet again! what do you here? Shall we give o'er",
+                "reference": "\nand drown? Have you a mind to s",
+                "generated": "                                "
+              }
+            ]
+          }
+        ],
+        "latency": [
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 4,
+            "median_seconds": 0.07851291698170826,
+            "all_seconds": [
+              0.07793029199820012,
+              0.07851291698170826,
+              0.07977987499907613
+            ],
+            "tokens_per_second": 1630.3049857365652,
+            "peak_gib": 0.02494153380393982,
+            "denoise_forwards": 16,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 4,
+            "median_seconds": 0.0740637500421144,
+            "all_seconds": [
+              0.0740637500421144,
+              0.0739776249974966,
+              0.07479433296248317
+            ],
+            "tokens_per_second": 1728.2408725890352,
+            "peak_gib": 0.018133632838726044,
+            "denoise_forwards": 16,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 2,
+            "median_seconds": 0.0439527080161497,
+            "all_seconds": [
+              0.043228540976997465,
+              0.04473537497688085,
+              0.0439527080161497
+            ],
+            "tokens_per_second": 2912.22101611961,
+            "peak_gib": 0.016882900148630142,
+            "denoise_forwards": 8,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 16,
+            "median_seconds": 0.2683012079796754,
+            "all_seconds": [
+              0.27770649996818975,
+              0.2652310419944115,
+              0.2683012079796754
+            ],
+            "tokens_per_second": 477.075749914985,
+            "peak_gib": 0.02494153380393982,
+            "denoise_forwards": 64,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 32,
+            "median_seconds": 0.5296872080070898,
+            "all_seconds": [
+              0.5297463329625316,
+              0.528100750001613,
+              0.5296872080070898
+            ],
+            "tokens_per_second": 241.65205061604345,
+            "peak_gib": 0.02494153380393982,
+            "denoise_forwards": 128,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 2,
+            "median_seconds": 0.046253833977971226,
+            "all_seconds": [
+              0.04652241599978879,
+              0.04491220798809081,
+              0.046253833977971226
+            ],
+            "tokens_per_second": 2767.338164031139,
+            "peak_gib": 0.02494153380393982,
+            "denoise_forwards": 8,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 32,
+            "median_seconds": 0.49847812502412125,
+            "all_seconds": [
+              0.5039549589855596,
+              0.48951745801605284,
+              0.49847812502412125
+            ],
+            "tokens_per_second": 256.78157891844523,
+            "peak_gib": 0.018133632838726044,
+            "denoise_forwards": 128,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 16,
+            "median_seconds": 0.25636262499028817,
+            "all_seconds": [
+              0.25575429102173075,
+              0.268736208032351,
+              0.25636262499028817
+            ],
+            "tokens_per_second": 499.29274988836244,
+            "peak_gib": 0.018133632838726044,
+            "denoise_forwards": 64,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 8,
+            "median_seconds": 0.14209758304059505,
+            "all_seconds": [
+              0.14209758304059505,
+              0.1420079580275342,
+              0.14245270896935835
+            ],
+            "tokens_per_second": 900.7894241482799,
+            "peak_gib": 0.02361401915550232,
+            "denoise_forwards": 32,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 1,
+            "median_seconds": 0.030441292037721723,
+            "all_seconds": [
+              0.032248707953840494,
+              0.030441292037721723,
+              0.03019108303124085
+            ],
+            "tokens_per_second": 4204.814954680213,
+            "peak_gib": 0.02321729063987732,
+            "denoise_forwards": 4,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 1,
+            "median_seconds": 0.02912720903987065,
+            "all_seconds": [
+              0.028336458024568856,
+              0.029270624974742532,
+              0.02912720903987065
+            ],
+            "tokens_per_second": 4394.516475120832,
+            "peak_gib": 0.018133748322725296,
+            "denoise_forwards": 4,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 8,
+            "median_seconds": 0.13689029100351036,
+            "all_seconds": [
+              0.13960408401908353,
+              0.13689029100351036,
+              0.1358369590016082
+            ],
+            "tokens_per_second": 935.0553575543032,
+            "peak_gib": 0.017767537385225296,
+            "denoise_forwards": 32,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 8,
+            "median_seconds": 0.08809929201379418,
+            "all_seconds": [
+              0.0946268750121817,
+              0.0820828330470249,
+              0.08809929201379418
+            ],
+            "tokens_per_second": 1452.9061139328833,
+            "peak_gib": 0.018151327967643738,
+            "denoise_forwards": 32,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 2,
+            "median_seconds": 0.031730165996123105,
+            "all_seconds": [
+              0.03079404099844396,
+              0.031730165996123105,
+              0.03288750001229346
+            ],
+            "tokens_per_second": 4034.016084745332,
+            "peak_gib": 0.009836956858634949,
+            "denoise_forwards": 8,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 4,
+            "median_seconds": 0.06119350000517443,
+            "all_seconds": [
+              0.05940366699360311,
+              0.06119350000517443,
+              0.06294912501471117
+            ],
+            "tokens_per_second": 2091.725428177446,
+            "peak_gib": 0.009836956858634949,
+            "denoise_forwards": 16,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 1,
+            "median_seconds": 0.024693500017747283,
+            "all_seconds": [
+              0.0251959579763934,
+              0.024693500017747283,
+              0.02382329199463129
+            ],
+            "tokens_per_second": 5183.550323283701,
+            "peak_gib": 0.009836956858634949,
+            "denoise_forwards": 4,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 8,
+            "median_seconds": 0.12148045800859109,
+            "all_seconds": [
+              0.1303564160480164,
+              0.11055250000208616,
+              0.12148045800859109
+            ],
+            "tokens_per_second": 1053.6674136588113,
+            "peak_gib": 0.009836956858634949,
+            "denoise_forwards": 32,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 16,
+            "median_seconds": 0.20345945801818743,
+            "all_seconds": [
+              0.19832737505203113,
+              0.20345945801818743,
+              0.2169090419774875
+            ],
+            "tokens_per_second": 629.1179640739923,
+            "peak_gib": 0.009836956858634949,
+            "denoise_forwards": 64,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 2,
+            "median_seconds": 0.04119791596895084,
+            "all_seconds": [
+              0.041946624987758696,
+              0.03733791603008285,
+              0.04119791596895084
+            ],
+            "tokens_per_second": 3106.953276385832,
+            "peak_gib": 0.018151327967643738,
+            "denoise_forwards": 8,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 32,
+            "median_seconds": 0.467214124975726,
+            "all_seconds": [
+              0.467214124975726,
+              0.4615231250063516,
+              0.46917908400064334
+            ],
+            "tokens_per_second": 273.9643199071736,
+            "peak_gib": 0.018151327967643738,
+            "denoise_forwards": 128,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 1,
+            "median_seconds": 0.027642417000606656,
+            "all_seconds": [
+              0.02652954199584201,
+              0.027642417000606656,
+              0.030295707983896136
+            ],
+            "tokens_per_second": 4630.564686047202,
+            "peak_gib": 0.018151327967643738,
+            "denoise_forwards": 4,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 32,
+            "median_seconds": 0.40217974997358397,
+            "all_seconds": [
+              0.38080904103117064,
+              0.40217974997358397,
+              0.4284984160331078
+            ],
+            "tokens_per_second": 318.26565113834624,
+            "peak_gib": 0.009836956858634949,
+            "denoise_forwards": 128,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 4,
+            "median_seconds": 0.07170566695276648,
+            "all_seconds": [
+              0.07170566695276648,
+              0.06865070795174688,
+              0.0728057089727372
+            ],
+            "tokens_per_second": 1785.0750915449316,
+            "peak_gib": 0.018151327967643738,
+            "denoise_forwards": 16,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 16,
+            "median_seconds": 0.2528615409974009,
+            "all_seconds": [
+              0.2528615409974009,
+              0.25074983295053244,
+              0.2561555000138469
+            ],
+            "tokens_per_second": 506.2058844342631,
+            "peak_gib": 0.018151327967643738,
+            "denoise_forwards": 64,
+            "commit_forwards": 3
+          }
+        ],
+        "next_byte": {
+          "ce": 3.360024433583021,
+          "accuracy": 0.14453125,
+          "targets": 1024,
+          "conditioning": "first prediction from a fully masked block; no future text"
+        }
+      },
+      {
+        "width": 256,
+        "seed": 1337,
+        "arm": "ar",
+        "training": {
+          "parameters": 2854400,
+          "seconds": 14.235467416991014,
+          "peak_gib": 0.35137486830353737,
+          "input_tokens": 812800,
+          "supervised_tokens": 812800,
+          "first_50_loss": 3.110528073310852,
+          "last_50_loss": 2.168297004699707,
+          "warm_step_median_ms": 17.513645987492055,
+          "corpus_window_tokens": 819200
+        },
+        "heldout": [
+          {
+            "mask_rate": null,
+            "ce": 2.2544116497039797,
+            "accuracy": 0.3427734375,
+            "targets": 5120
+          }
+        ],
+        "continuations": [
+          {
+            "steps": null,
+            "first_byte_accuracy": 0.375,
+            "continuation_byte_accuracy": 0.1015625,
+            "repeated_trigram_fraction": 0.7937500000000001,
+            "samples": [
+              {
+                "prompt": "l be my hen.\n\nKATHARINA:\nNo cock of mine; you crow too like a craven.\n\nPETRUCHIO:\nNay, come, Kat",
+                "reference": "e, come; you must not look so so",
+                "generated": " the the the the the the the the"
+              },
+              {
+                "prompt": "IAN:\nLook he's winding up the watch of his wit;\nby and by it will strike.\n\nGONZALO:\nSir,--\n\nSEBA",
+                "reference": "STIAN:\nOne: tell.\n\nGONZALO:\nWhen",
+                "generated": "RT:\nAnd the the the the the the "
+              },
+              {
+                "prompt": " they are louder than\nthe weather or our office.\nYet again! what do you here? Shall we give o'er",
+                "reference": "\nand drown? Have you a mind to s",
+                "generated": "e the the the the the the the th"
+              }
+            ]
+          }
+        ],
+        "latency": [
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": null,
+            "median_seconds": 0.4355097080115229,
+            "all_seconds": [
+              0.4365623749908991,
+              0.4355097080115229,
+              0.4337827499839477
+            ],
+            "tokens_per_second": 293.9084884799246,
+            "peak_gib": 0.05822170153260231,
+            "denoise_forwards": null,
+            "commit_forwards": null
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": null,
+            "median_seconds": 0.44440020801266655,
+            "all_seconds": [
+              0.44440020801266655,
+              0.44302324997261167,
+              0.44740312499925494
+            ],
+            "tokens_per_second": 288.0286680611807,
+            "peak_gib": 0.07238245382905006,
+            "denoise_forwards": null,
+            "commit_forwards": null
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": null,
+            "median_seconds": 0.22739245899720117,
+            "all_seconds": [
+              0.22739245899720117,
+              0.23149308399297297,
+              0.19890474999556318
+            ],
+            "tokens_per_second": 562.903451435808,
+            "peak_gib": 0.02959693968296051,
+            "denoise_forwards": null,
+            "commit_forwards": null
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": null,
+            "median_seconds": 0.15610087499953806,
+            "all_seconds": [
+              0.12719962501432747,
+              0.15610087499953806,
+              0.19066629104781896
+            ],
+            "tokens_per_second": 819.9825913876446,
+            "peak_gib": 0.044492270797491074,
+            "denoise_forwards": null,
+            "commit_forwards": null
+          }
+        ],
+        "next_byte": {
+          "ce": 2.2493782369419932,
+          "accuracy": 0.3544921875,
+          "targets": 1024,
+          "conditioning": "clean prefix only; no future text"
+        }
+      },
+      {
+        "width": 256,
+        "seed": 1337,
+        "arm": "diffusion",
+        "training": {
+          "parameters": 2854400,
+          "seconds": 14.158583874988835,
+          "peak_gib": 0.3493500202894211,
+          "input_tokens": 819200,
+          "supervised_tokens": 112076,
+          "first_50_loss": 3.5692228412628175,
+          "last_50_loss": 3.2647310972213743,
+          "warm_step_median_ms": 17.183958494570106,
+          "corpus_window_tokens": 819200
+        },
+        "heldout": [
+          {
+            "mask_rate": 0.25,
+            "ce": 3.340094768874911,
+            "accuracy": 0.15541090317331163,
+            "targets": 1229
+          },
+          {
+            "mask_rate": 0.5,
+            "ce": 3.349305473707645,
+            "accuracy": 0.15440613026819924,
+            "targets": 2610
+          },
+          {
+            "mask_rate": 1.0,
+            "ce": 3.3573125123977663,
+            "accuracy": 0.1505859375,
+            "targets": 5120
+          }
+        ],
+        "continuations": [
+          {
+            "steps": 1,
+            "first_byte_accuracy": 0.0625,
+            "continuation_byte_accuracy": 0.1494140625,
+            "repeated_trigram_fraction": 0.9666666666666667,
+            "samples": [
+              {
+                "prompt": "l be my hen.\n\nKATHARINA:\nNo cock of mine; you crow too like a craven.\n\nPETRUCHIO:\nNay, come, Kat",
+                "reference": "e, come; you must not look so so",
+                "generated": "                                "
+              },
+              {
+                "prompt": "IAN:\nLook he's winding up the watch of his wit;\nby and by it will strike.\n\nGONZALO:\nSir,--\n\nSEBA",
+                "reference": "STIAN:\nOne: tell.\n\nGONZALO:\nWhen",
+                "generated": "                                "
+              },
+              {
+                "prompt": " they are louder than\nthe weather or our office.\nYet again! what do you here? Shall we give o'er",
+                "reference": "\nand drown? Have you a mind to s",
+                "generated": "                                "
+              }
+            ]
+          },
+          {
+            "steps": 2,
+            "first_byte_accuracy": 0.0625,
+            "continuation_byte_accuracy": 0.1494140625,
+            "repeated_trigram_fraction": 0.9666666666666667,
+            "samples": [
+              {
+                "prompt": "l be my hen.\n\nKATHARINA:\nNo cock of mine; you crow too like a craven.\n\nPETRUCHIO:\nNay, come, Kat",
+                "reference": "e, come; you must not look so so",
+                "generated": "                                "
+              },
+              {
+                "prompt": "IAN:\nLook he's winding up the watch of his wit;\nby and by it will strike.\n\nGONZALO:\nSir,--\n\nSEBA",
+                "reference": "STIAN:\nOne: tell.\n\nGONZALO:\nWhen",
+                "generated": "                                "
+              },
+              {
+                "prompt": " they are louder than\nthe weather or our office.\nYet again! what do you here? Shall we give o'er",
+                "reference": "\nand drown? Have you a mind to s",
+                "generated": "                                "
+              }
+            ]
+          },
+          {
+            "steps": 4,
+            "first_byte_accuracy": 0.0625,
+            "continuation_byte_accuracy": 0.1494140625,
+            "repeated_trigram_fraction": 0.9666666666666667,
+            "samples": [
+              {
+                "prompt": "l be my hen.\n\nKATHARINA:\nNo cock of mine; you crow too like a craven.\n\nPETRUCHIO:\nNay, come, Kat",
+                "reference": "e, come; you must not look so so",
+                "generated": "                                "
+              },
+              {
+                "prompt": "IAN:\nLook he's winding up the watch of his wit;\nby and by it will strike.\n\nGONZALO:\nSir,--\n\nSEBA",
+                "reference": "STIAN:\nOne: tell.\n\nGONZALO:\nWhen",
+                "generated": "                                "
+              },
+              {
+                "prompt": " they are louder than\nthe weather or our office.\nYet again! what do you here? Shall we give o'er",
+                "reference": "\nand drown? Have you a mind to s",
+                "generated": "                                "
+              }
+            ]
+          },
+          {
+            "steps": 8,
+            "first_byte_accuracy": 0.0625,
+            "continuation_byte_accuracy": 0.1494140625,
+            "repeated_trigram_fraction": 0.9666666666666667,
+            "samples": [
+              {
+                "prompt": "l be my hen.\n\nKATHARINA:\nNo cock of mine; you crow too like a craven.\n\nPETRUCHIO:\nNay, come, Kat",
+                "reference": "e, come; you must not look so so",
+                "generated": "                                "
+              },
+              {
+                "prompt": "IAN:\nLook he's winding up the watch of his wit;\nby and by it will strike.\n\nGONZALO:\nSir,--\n\nSEBA",
+                "reference": "STIAN:\nOne: tell.\n\nGONZALO:\nWhen",
+                "generated": "                                "
+              },
+              {
+                "prompt": " they are louder than\nthe weather or our office.\nYet again! what do you here? Shall we give o'er",
+                "reference": "\nand drown? Have you a mind to s",
+                "generated": "                                "
+              }
+            ]
+          },
+          {
+            "steps": 16,
+            "first_byte_accuracy": 0.0625,
+            "continuation_byte_accuracy": 0.1494140625,
+            "repeated_trigram_fraction": 0.9666666666666667,
+            "samples": [
+              {
+                "prompt": "l be my hen.\n\nKATHARINA:\nNo cock of mine; you crow too like a craven.\n\nPETRUCHIO:\nNay, come, Kat",
+                "reference": "e, come; you must not look so so",
+                "generated": "                                "
+              },
+              {
+                "prompt": "IAN:\nLook he's winding up the watch of his wit;\nby and by it will strike.\n\nGONZALO:\nSir,--\n\nSEBA",
+                "reference": "STIAN:\nOne: tell.\n\nGONZALO:\nWhen",
+                "generated": "                                "
+              },
+              {
+                "prompt": " they are louder than\nthe weather or our office.\nYet again! what do you here? Shall we give o'er",
+                "reference": "\nand drown? Have you a mind to s",
+                "generated": "                                "
+              }
+            ]
+          },
+          {
+            "steps": 32,
+            "first_byte_accuracy": 0.0625,
+            "continuation_byte_accuracy": 0.1494140625,
+            "repeated_trigram_fraction": 0.9666666666666667,
+            "samples": [
+              {
+                "prompt": "l be my hen.\n\nKATHARINA:\nNo cock of mine; you crow too like a craven.\n\nPETRUCHIO:\nNay, come, Kat",
+                "reference": "e, come; you must not look so so",
+                "generated": "                                "
+              },
+              {
+                "prompt": "IAN:\nLook he's winding up the watch of his wit;\nby and by it will strike.\n\nGONZALO:\nSir,--\n\nSEBA",
+                "reference": "STIAN:\nOne: tell.\n\nGONZALO:\nWhen",
+                "generated": "                                "
+              },
+              {
+                "prompt": " they are louder than\nthe weather or our office.\nYet again! what do you here? Shall we give o'er",
+                "reference": "\nand drown? Have you a mind to s",
+                "generated": "                                "
+              }
+            ]
+          }
+        ],
+        "latency": [
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 4,
+            "median_seconds": 0.1039643749827519,
+            "all_seconds": [
+              0.10039749997667968,
+              0.1039643749827519,
+              0.10558645898709074
+            ],
+            "tokens_per_second": 1231.1909730735715,
+            "peak_gib": 0.06634147465229034,
+            "denoise_forwards": 16,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 4,
+            "median_seconds": 0.10372104198904708,
+            "all_seconds": [
+              0.1011002499726601,
+              0.10372104198904708,
+              0.11219600000185892
+            ],
+            "tokens_per_second": 1234.0793878017228,
+            "peak_gib": 0.06080684810876846,
+            "denoise_forwards": 16,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 2,
+            "median_seconds": 0.05531041702488437,
+            "all_seconds": [
+              0.05662045901408419,
+              0.05531041702488437,
+              0.05456887499894947
+            ],
+            "tokens_per_second": 2314.211443070702,
+            "peak_gib": 0.05712413042783737,
+            "denoise_forwards": 8,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 16,
+            "median_seconds": 0.38415004103444517,
+            "all_seconds": [
+              0.3501587909995578,
+              0.38415004103444517,
+              0.3960173330269754
+            ],
+            "tokens_per_second": 333.20314025040744,
+            "peak_gib": 0.06634147465229034,
+            "denoise_forwards": 64,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 32,
+            "median_seconds": 0.6280206670053303,
+            "all_seconds": [
+              0.711842707998585,
+              0.5542145000072196,
+              0.6280206670053303
+            ],
+            "tokens_per_second": 203.81494865504737,
+            "peak_gib": 0.06634147465229034,
+            "denoise_forwards": 128,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 2,
+            "median_seconds": 0.046339332999195904,
+            "all_seconds": [
+              0.04338166699744761,
+              0.046339332999195904,
+              0.049709875020198524
+            ],
+            "tokens_per_second": 2762.2322488375285,
+            "peak_gib": 0.06634147465229034,
+            "denoise_forwards": 8,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 32,
+            "median_seconds": 0.6674224589951336,
+            "all_seconds": [
+              0.6674224589951336,
+              0.6753000829485245,
+              0.5012262500240467
+            ],
+            "tokens_per_second": 191.78257829788328,
+            "peak_gib": 0.06129512935876846,
+            "denoise_forwards": 128,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 16,
+            "median_seconds": 0.3441702079726383,
+            "all_seconds": [
+              0.2997176249627955,
+              0.34619574999669567,
+              0.3441702079726383
+            ],
+            "tokens_per_second": 371.9090061687619,
+            "peak_gib": 0.061295244842767715,
+            "denoise_forwards": 64,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 8,
+            "median_seconds": 0.19136408402118832,
+            "all_seconds": [
+              0.19170324999140576,
+              0.19073575001675636,
+              0.19136408402118832
+            ],
+            "tokens_per_second": 668.8820457334486,
+            "peak_gib": 0.06634147465229034,
+            "denoise_forwards": 32,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 1,
+            "median_seconds": 0.04042020800989121,
+            "all_seconds": [
+              0.04042020800989121,
+              0.041355458030011505,
+              0.0389685410191305
+            ],
+            "tokens_per_second": 3166.732837413335,
+            "peak_gib": 0.06634147465229034,
+            "denoise_forwards": 4,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 1,
+            "median_seconds": 0.0375995829817839,
+            "all_seconds": [
+              0.038552959042135626,
+              0.0375995829817839,
+              0.036111915949732065
+            ],
+            "tokens_per_second": 3404.2930758570633,
+            "peak_gib": 0.060759905725717545,
+            "denoise_forwards": 4,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 8,
+            "median_seconds": 0.17751362500712276,
+            "all_seconds": [
+              0.1766662079608068,
+              0.1784009580151178,
+              0.17751362500712276
+            ],
+            "tokens_per_second": 721.0714106867233,
+            "peak_gib": 0.06129423528909683,
+            "denoise_forwards": 32,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 8,
+            "median_seconds": 0.12941241601947695,
+            "all_seconds": [
+              0.12800650001736358,
+              0.1330731670022942,
+              0.12941241601947695
+            ],
+            "tokens_per_second": 989.0859311423072,
+            "peak_gib": 0.03977730870246887,
+            "denoise_forwards": 32,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 2,
+            "median_seconds": 0.037363915995229036,
+            "all_seconds": [
+              0.035735709010623395,
+              0.037363915995229036,
+              0.038756624970119447
+            ],
+            "tokens_per_second": 3425.7651156357433,
+            "peak_gib": 0.027720600366592407,
+            "denoise_forwards": 8,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 4,
+            "median_seconds": 0.06709349999437109,
+            "all_seconds": [
+              0.07403545797569677,
+              0.06709349999437109,
+              0.06525337503990158
+            ],
+            "tokens_per_second": 1907.7854041112591,
+            "peak_gib": 0.027720600366592407,
+            "denoise_forwards": 16,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 1,
+            "median_seconds": 0.0290222920011729,
+            "all_seconds": [
+              0.0254403330036439,
+              0.030732749961316586,
+              0.0290222920011729
+            ],
+            "tokens_per_second": 4410.40287220689,
+            "peak_gib": 0.027720600366592407,
+            "denoise_forwards": 4,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 8,
+            "median_seconds": 0.10418529197340831,
+            "all_seconds": [
+              0.08972820796770975,
+              0.10418529197340831,
+              0.11904037499334663
+            ],
+            "tokens_per_second": 1228.5803262198472,
+            "peak_gib": 0.027720600366592407,
+            "denoise_forwards": 32,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 16,
+            "median_seconds": 0.24835854198317975,
+            "all_seconds": [
+              0.24999525002203882,
+              0.24835854198317975,
+              0.2336353330174461
+            ],
+            "tokens_per_second": 515.3839242971111,
+            "peak_gib": 0.027720600366592407,
+            "denoise_forwards": 64,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 2,
+            "median_seconds": 0.04335420799907297,
+            "all_seconds": [
+              0.04817324999021366,
+              0.04335420799907297,
+              0.043101207993458956
+            ],
+            "tokens_per_second": 2952.423903182293,
+            "peak_gib": 0.03977730870246887,
+            "denoise_forwards": 8,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 32,
+            "median_seconds": 0.5305916659999639,
+            "all_seconds": [
+              0.5198270000400953,
+              0.5504682920291089,
+              0.5305916659999639
+            ],
+            "tokens_per_second": 241.2401253207937,
+            "peak_gib": 0.03977730870246887,
+            "denoise_forwards": 128,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 1,
+            "median_seconds": 0.030359250027686357,
+            "all_seconds": [
+              0.03878462495049462,
+              0.02834362501744181,
+              0.030359250027686357
+            ],
+            "tokens_per_second": 4216.1779320394735,
+            "peak_gib": 0.03977730870246887,
+            "denoise_forwards": 4,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 32,
+            "median_seconds": 0.4941168340155855,
+            "all_seconds": [
+              0.47588483296567574,
+              0.5068367079948075,
+              0.4941168340155855
+            ],
+            "tokens_per_second": 259.0480452968389,
+            "peak_gib": 0.027720604091882706,
+            "denoise_forwards": 128,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 4,
+            "median_seconds": 0.07600595895200968,
+            "all_seconds": [
+              0.07866845797980204,
+              0.07455787499202415,
+              0.07600595895200968
+            ],
+            "tokens_per_second": 1684.0784823308325,
+            "peak_gib": 0.03977730870246887,
+            "denoise_forwards": 16,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 16,
+            "median_seconds": 0.2881367920199409,
+            "all_seconds": [
+              0.2881367920199409,
+              0.3021727080340497,
+              0.26573158300016075
+            ],
+            "tokens_per_second": 444.2334458667173,
+            "peak_gib": 0.039777908474206924,
+            "denoise_forwards": 64,
+            "commit_forwards": 3
+          }
+        ],
+        "next_byte": {
+          "ce": 3.3609038926661015,
+          "accuracy": 0.14453125,
+          "targets": 1024,
+          "conditioning": "first prediction from a fully masked block; no future text"
+        }
+      }
+    ],
+    "next_byte_eval_batches": 128
+  },
+  "long-diffusion": {
+    "hardware": {
+      "device_name": "Apple M1 Max",
+      "max_recommended_working_set_size": 26800603136,
+      "memory_size": 34359738368,
+      "architecture": "applegpu_g13s",
+      "max_buffer_length": 20100448256,
+      "resource_limit": 499000
+    },
+    "mlx_version": "0.31.2.dev20260426+72ec298",
+    "platform": "macOS-26.1-arm64-arm-64bit-Mach-O",
+    "args": {
+      "text": "runs/token-diffusion-benchmark/shakespeare.txt",
+      "output_dir": "runs/token-diffusion-benchmark/long-diffusion",
+      "widths": [
+        256
+      ],
+      "seeds": [
+        1337
+      ],
+      "arms": [
+        "diffusion"
+      ],
+      "steps": 6400,
+      "num_layers": 4,
+      "batch_size": 8,
+      "seq_len": 128,
+      "block_size": 32,
+      "learning_rate": 0.001,
+      "denoise_steps": [
+        1,
+        2,
+        4,
+        8,
+        16,
+        32
+      ],
+      "prompt_lengths": [
+        96,
+        256
+      ],
+      "output_tokens": 128,
+      "repeats": 3,
+      "eval_batches": 20,
+      "quality_prompts": 16,
+      "inference_only": false
+    },
+    "corpus_sha256": "86c4e6aa9db7c042ec79f339dcb96d42b0075e16b8fc2e86bf0ca57e2dc565ed",
+    "train_bytes": 1003854,
+    "heldout_bytes": 111540,
+    "runs": [
+      {
+        "width": 256,
+        "seed": 1337,
+        "arm": "diffusion",
+        "training": {
+          "parameters": 2854400,
+          "seconds": 115.67670245899353,
+          "peak_gib": 0.3493347615003586,
+          "input_tokens": 6553600,
+          "supervised_tokens": 902865,
+          "first_50_loss": 3.5692417430877685,
+          "last_50_loss": 3.259317774772644,
+          "warm_step_median_ms": 17.985354003030807,
+          "corpus_window_tokens": 6553600
+        },
+        "heldout": [
+          {
+            "mask_rate": 0.25,
+            "ce": 3.256090367490242,
+            "accuracy": 0.15541090317331163,
+            "targets": 1229
+          },
+          {
+            "mask_rate": 0.5,
+            "ce": 3.271272084904813,
+            "accuracy": 0.15517241379310345,
+            "targets": 2610
+          },
+          {
+            "mask_rate": 1.0,
+            "ce": 3.340097761154175,
+            "accuracy": 0.1515625,
+            "targets": 5120
+          }
+        ],
+        "next_byte": {
+          "ce": 3.155654137954116,
+          "accuracy": 0.15234375,
+          "targets": 1024,
+          "conditioning": "first prediction from a fully masked block; no future text"
+        },
+        "continuations": [
+          {
+            "steps": 1,
+            "first_byte_accuracy": 0.0625,
+            "continuation_byte_accuracy": 0.140625,
+            "repeated_trigram_fraction": 0.9458333333333333,
+            "samples": [
+              {
+                "prompt": "l be my hen.\n\nKATHARINA:\nNo cock of mine; you crow too like a craven.\n\nPETRUCHIO:\nNay, come, Kat",
+                "reference": "e, come; you must not look so so",
+                "generated": "                                "
+              },
+              {
+                "prompt": "IAN:\nLook he's winding up the watch of his wit;\nby and by it will strike.\n\nGONZALO:\nSir,--\n\nSEBA",
+                "reference": "STIAN:\nOne: tell.\n\nGONZALO:\nWhen",
+                "generated": " \n                              "
+              },
+              {
+                "prompt": " they are louder than\nthe weather or our office.\nYet again! what do you here? Shall we give o'er",
+                "reference": "\nand drown? Have you a mind to s",
+                "generated": "                                "
+              }
+            ]
+          },
+          {
+            "steps": 2,
+            "first_byte_accuracy": 0.0625,
+            "continuation_byte_accuracy": 0.140625,
+            "repeated_trigram_fraction": 0.9458333333333333,
+            "samples": [
+              {
+                "prompt": "l be my hen.\n\nKATHARINA:\nNo cock of mine; you crow too like a craven.\n\nPETRUCHIO:\nNay, come, Kat",
+                "reference": "e, come; you must not look so so",
+                "generated": "                                "
+              },
+              {
+                "prompt": "IAN:\nLook he's winding up the watch of his wit;\nby and by it will strike.\n\nGONZALO:\nSir,--\n\nSEBA",
+                "reference": "STIAN:\nOne: tell.\n\nGONZALO:\nWhen",
+                "generated": " \n                              "
+              },
+              {
+                "prompt": " they are louder than\nthe weather or our office.\nYet again! what do you here? Shall we give o'er",
+                "reference": "\nand drown? Have you a mind to s",
+                "generated": "                                "
+              }
+            ]
+          },
+          {
+            "steps": 4,
+            "first_byte_accuracy": 0.0625,
+            "continuation_byte_accuracy": 0.140625,
+            "repeated_trigram_fraction": 0.95,
+            "samples": [
+              {
+                "prompt": "l be my hen.\n\nKATHARINA:\nNo cock of mine; you crow too like a craven.\n\nPETRUCHIO:\nNay, come, Kat",
+                "reference": "e, come; you must not look so so",
+                "generated": "                                "
+              },
+              {
+                "prompt": "IAN:\nLook he's winding up the watch of his wit;\nby and by it will strike.\n\nGONZALO:\nSir,--\n\nSEBA",
+                "reference": "STIAN:\nOne: tell.\n\nGONZALO:\nWhen",
+                "generated": "                                "
+              },
+              {
+                "prompt": " they are louder than\nthe weather or our office.\nYet again! what do you here? Shall we give o'er",
+                "reference": "\nand drown? Have you a mind to s",
+                "generated": "                                "
+              }
+            ]
+          },
+          {
+            "steps": 8,
+            "first_byte_accuracy": 0.0625,
+            "continuation_byte_accuracy": 0.140625,
+            "repeated_trigram_fraction": 0.95,
+            "samples": [
+              {
+                "prompt": "l be my hen.\n\nKATHARINA:\nNo cock of mine; you crow too like a craven.\n\nPETRUCHIO:\nNay, come, Kat",
+                "reference": "e, come; you must not look so so",
+                "generated": "                                "
+              },
+              {
+                "prompt": "IAN:\nLook he's winding up the watch of his wit;\nby and by it will strike.\n\nGONZALO:\nSir,--\n\nSEBA",
+                "reference": "STIAN:\nOne: tell.\n\nGONZALO:\nWhen",
+                "generated": "                                "
+              },
+              {
+                "prompt": " they are louder than\nthe weather or our office.\nYet again! what do you here? Shall we give o'er",
+                "reference": "\nand drown? Have you a mind to s",
+                "generated": "                                "
+              }
+            ]
+          },
+          {
+            "steps": 16,
+            "first_byte_accuracy": 0.0625,
+            "continuation_byte_accuracy": 0.140625,
+            "repeated_trigram_fraction": 0.9479166666666666,
+            "samples": [
+              {
+                "prompt": "l be my hen.\n\nKATHARINA:\nNo cock of mine; you crow too like a craven.\n\nPETRUCHIO:\nNay, come, Kat",
+                "reference": "e, come; you must not look so so",
+                "generated": "                                "
+              },
+              {
+                "prompt": "IAN:\nLook he's winding up the watch of his wit;\nby and by it will strike.\n\nGONZALO:\nSir,--\n\nSEBA",
+                "reference": "STIAN:\nOne: tell.\n\nGONZALO:\nWhen",
+                "generated": "                                "
+              },
+              {
+                "prompt": " they are louder than\nthe weather or our office.\nYet again! what do you here? Shall we give o'er",
+                "reference": "\nand drown? Have you a mind to s",
+                "generated": "                                "
+              }
+            ]
+          },
+          {
+            "steps": 32,
+            "first_byte_accuracy": 0.0625,
+            "continuation_byte_accuracy": 0.140625,
+            "repeated_trigram_fraction": 0.9479166666666666,
+            "samples": [
+              {
+                "prompt": "l be my hen.\n\nKATHARINA:\nNo cock of mine; you crow too like a craven.\n\nPETRUCHIO:\nNay, come, Kat",
+                "reference": "e, come; you must not look so so",
+                "generated": "                                "
+              },
+              {
+                "prompt": "IAN:\nLook he's winding up the watch of his wit;\nby and by it will strike.\n\nGONZALO:\nSir,--\n\nSEBA",
+                "reference": "STIAN:\nOne: tell.\n\nGONZALO:\nWhen",
+                "generated": "                                "
+              },
+              {
+                "prompt": " they are louder than\nthe weather or our office.\nYet again! what do you here? Shall we give o'er",
+                "reference": "\nand drown? Have you a mind to s",
+                "generated": "                                "
+              }
+            ]
+          }
+        ],
+        "latency": [
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 4,
+            "median_seconds": 0.0999937080196105,
+            "all_seconds": [
+              0.09785337501671165,
+              0.0999937080196105,
+              0.10040095902513713
+            ],
+            "tokens_per_second": 1280.0805424166988,
+            "peak_gib": 0.06560905277729034,
+            "denoise_forwards": 16,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 4,
+            "median_seconds": 0.09268837503623217,
+            "all_seconds": [
+              0.09268837503623217,
+              0.09218670899281278,
+              0.093040999956429
+            ],
+            "tokens_per_second": 1380.9714535395017,
+            "peak_gib": 0.05707835406064987,
+            "denoise_forwards": 16,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 2,
+            "median_seconds": 0.05611900001531467,
+            "all_seconds": [
+              0.055538374988827854,
+              0.05611900001531467,
+              0.057125457969959825
+            ],
+            "tokens_per_second": 2280.867441776747,
+            "peak_gib": 0.05707835406064987,
+            "denoise_forwards": 8,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 16,
+            "median_seconds": 0.36107458401238546,
+            "all_seconds": [
+              0.3903205840033479,
+              0.36107458401238546,
+              0.35471187497023493
+            ],
+            "tokens_per_second": 354.4973965700377,
+            "peak_gib": 0.06634147465229034,
+            "denoise_forwards": 64,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 32,
+            "median_seconds": 0.7622704580426216,
+            "all_seconds": [
+              0.7754598750034347,
+              0.7622704580426216,
+              0.7445200419751927
+            ],
+            "tokens_per_second": 167.91940268639271,
+            "peak_gib": 0.06634147465229034,
+            "denoise_forwards": 128,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 2,
+            "median_seconds": 0.061514959030319005,
+            "all_seconds": [
+              0.061514959030319005,
+              0.06375700002536178,
+              0.060416583030018955
+            ],
+            "tokens_per_second": 2080.7946882791935,
+            "peak_gib": 0.06634147465229034,
+            "denoise_forwards": 8,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 32,
+            "median_seconds": 0.6903737499960698,
+            "all_seconds": [
+              0.6800365839735605,
+              0.6903737499960698,
+              0.6937602499965578
+            ],
+            "tokens_per_second": 185.40681768495497,
+            "peak_gib": 0.05707824230194092,
+            "denoise_forwards": 128,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 16,
+            "median_seconds": 0.3540952500188723,
+            "all_seconds": [
+              0.3612582919886336,
+              0.3540952500188723,
+              0.35124229098437354
+            ],
+            "tokens_per_second": 361.4846570045149,
+            "peak_gib": 0.06076113134622574,
+            "denoise_forwards": 64,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 8,
+            "median_seconds": 0.19619533297372982,
+            "all_seconds": [
+              0.18778737500542775,
+              0.20863720797933638,
+              0.19619533297372982
+            ],
+            "tokens_per_second": 652.4110337381927,
+            "peak_gib": 0.06634147465229034,
+            "denoise_forwards": 32,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 1,
+            "median_seconds": 0.04486699996050447,
+            "all_seconds": [
+              0.04486699996050447,
+              0.04593941697385162,
+              0.04131720896111801
+            ],
+            "tokens_per_second": 2852.876281290834,
+            "peak_gib": 0.06634147465229034,
+            "denoise_forwards": 4,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 1,
+            "median_seconds": 0.039083875017240644,
+            "all_seconds": [
+              0.03790266695432365,
+              0.039083875017240644,
+              0.04118079197360203
+            ],
+            "tokens_per_second": 3275.007914223878,
+            "peak_gib": 0.05707757920026779,
+            "denoise_forwards": 4,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 8,
+            "median_seconds": 0.19336425000801682,
+            "all_seconds": [
+              0.19336425000801682,
+              0.18486487498739734,
+              0.19748466595774516
+            ],
+            "tokens_per_second": 661.963108458224,
+            "peak_gib": 0.05707835406064987,
+            "denoise_forwards": 32,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 8,
+            "median_seconds": 0.13682837499072775,
+            "all_seconds": [
+              0.13175129203591496,
+              0.13682837499072775,
+              0.15433716698316857
+            ],
+            "tokens_per_second": 935.478478120302,
+            "peak_gib": 0.03977730870246887,
+            "denoise_forwards": 32,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 2,
+            "median_seconds": 0.04391804203623906,
+            "all_seconds": [
+              0.044657958031166345,
+              0.03955320897512138,
+              0.04391804203623906
+            ],
+            "tokens_per_second": 2914.5197295995245,
+            "peak_gib": 0.027720600366592407,
+            "denoise_forwards": 8,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 4,
+            "median_seconds": 0.06609816598938778,
+            "all_seconds": [
+              0.06425620795926079,
+              0.06609816598938778,
+              0.06826820794958621
+            ],
+            "tokens_per_second": 1936.5136397362478,
+            "peak_gib": 0.027720600366592407,
+            "denoise_forwards": 16,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 1,
+            "median_seconds": 0.02869312500115484,
+            "all_seconds": [
+              0.028403582982718945,
+              0.03438995900796726,
+              0.02869312500115484
+            ],
+            "tokens_per_second": 4460.998932491608,
+            "peak_gib": 0.027720600366592407,
+            "denoise_forwards": 4,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 8,
+            "median_seconds": 0.13641070801531896,
+            "all_seconds": [
+              0.13641070801531896,
+              0.13987641595304012,
+              0.13400470901979133
+            ],
+            "tokens_per_second": 938.3427581478836,
+            "peak_gib": 0.027720600366592407,
+            "denoise_forwards": 32,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 16,
+            "median_seconds": 0.2780746250064112,
+            "all_seconds": [
+              0.26665075001074,
+              0.2780746250064112,
+              0.2933900410425849
+            ],
+            "tokens_per_second": 460.30809174713033,
+            "peak_gib": 0.02792634442448616,
+            "denoise_forwards": 64,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 2,
+            "median_seconds": 0.05291916697751731,
+            "all_seconds": [
+              0.052116582985036075,
+              0.05291916697751731,
+              0.053106541046872735
+            ],
+            "tokens_per_second": 2418.7833503573625,
+            "peak_gib": 0.03977730870246887,
+            "denoise_forwards": 8,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 32,
+            "median_seconds": 0.5374147089896724,
+            "all_seconds": [
+              0.5374147089896724,
+              0.5477065409650095,
+              0.5140905830194242
+            ],
+            "tokens_per_second": 238.17732908843738,
+            "peak_gib": 0.03977730870246887,
+            "denoise_forwards": 128,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 1,
+            "median_seconds": 0.02774137503001839,
+            "all_seconds": [
+              0.026612917019519955,
+              0.02774137503001839,
+              0.02995408297283575
+            ],
+            "tokens_per_second": 4614.046703218342,
+            "peak_gib": 0.03977730870246887,
+            "denoise_forwards": 4,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 32,
+            "median_seconds": 0.2778433340135962,
+            "all_seconds": [
+              0.4229861249914393,
+              0.2778433340135962,
+              0.2504274160019122
+            ],
+            "tokens_per_second": 460.6912757307194,
+            "peak_gib": 0.027720600366592407,
+            "denoise_forwards": 128,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 4,
+            "median_seconds": 0.07159216701984406,
+            "all_seconds": [
+              0.08688716596225277,
+              0.07159216701984406,
+              0.06969712499994785
+            ],
+            "tokens_per_second": 1787.9050925294762,
+            "peak_gib": 0.03977730870246887,
+            "denoise_forwards": 16,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 16,
+            "median_seconds": 0.26978791697183624,
+            "all_seconds": [
+              0.26363150001270697,
+              0.26978791697183624,
+              0.2794806250021793
+            ],
+            "tokens_per_second": 474.4467485301138,
+            "peak_gib": 0.03977730870246887,
+            "denoise_forwards": 64,
+            "commit_forwards": 3
+          }
+        ]
+      }
+    ],
+    "next_byte_eval_batches": 128
+  },
+  "scaling": {
+    "hardware": {
+      "device_name": "Apple M1 Max",
+      "max_recommended_working_set_size": 26800603136,
+      "memory_size": 34359738368,
+      "architecture": "applegpu_g13s",
+      "max_buffer_length": 20100448256,
+      "resource_limit": 499000
+    },
+    "mlx_version": "0.31.2.dev20260426+72ec298",
+    "platform": "macOS-26.1-arm64-arm-64bit-Mach-O",
+    "args": {
+      "text": "runs/token-diffusion-benchmark/shakespeare.txt",
+      "output_dir": "runs/token-diffusion-benchmark/scaling",
+      "widths": [
+        512,
+        1024
+      ],
+      "seeds": [
+        1337
+      ],
+      "arms": [
+        "diffusion",
+        "ar"
+      ],
+      "steps": 800,
+      "num_layers": 8,
+      "batch_size": 8,
+      "seq_len": 128,
+      "block_size": 32,
+      "learning_rate": 0.001,
+      "denoise_steps": [
+        1,
+        2,
+        4,
+        8,
+        16
+      ],
+      "prompt_lengths": [
+        96,
+        256
+      ],
+      "output_tokens": 128,
+      "repeats": 3,
+      "eval_batches": 20,
+      "quality_prompts": 32,
+      "inference_only": true
+    },
+    "corpus_sha256": "86c4e6aa9db7c042ec79f339dcb96d42b0075e16b8fc2e86bf0ca57e2dc565ed",
+    "train_bytes": 1003854,
+    "heldout_bytes": 111540,
+    "runs": [
+      {
+        "width": 512,
+        "seed": 1337,
+        "arm": "diffusion",
+        "training": {
+          "initialization_only": true,
+          "parameters": 21441536
+        },
+        "heldout": [],
+        "next_byte": null,
+        "continuations": [],
+        "latency": [
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 4,
+            "median_seconds": 0.2003241670317948,
+            "all_seconds": [
+              0.2003241670317948,
+              0.19383483298588544,
+              0.21355350001249462
+            ],
+            "tokens_per_second": 638.9643441257103,
+            "peak_gib": 0.3729724623262882,
+            "denoise_forwards": 16,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 2,
+            "median_seconds": 0.0978752079536207,
+            "all_seconds": [
+              0.12585512502118945,
+              0.09573920798720792,
+              0.0978752079536207
+            ],
+            "tokens_per_second": 1307.7877705317803,
+            "peak_gib": 0.3729724623262882,
+            "denoise_forwards": 8,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 8,
+            "median_seconds": 0.3971439170418307,
+            "all_seconds": [
+              0.44522749999305233,
+              0.3886385419755243,
+              0.3971439170418307
+            ],
+            "tokens_per_second": 322.3012981123362,
+            "peak_gib": 0.4186420179903507,
+            "denoise_forwards": 32,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 16,
+            "median_seconds": 0.7619086659979075,
+            "all_seconds": [
+              0.7619086659979075,
+              0.7545790829462931,
+              0.7656342079862952
+            ],
+            "tokens_per_second": 167.99913915187247,
+            "peak_gib": 0.4186420179903507,
+            "denoise_forwards": 64,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 4,
+            "median_seconds": 0.2269359999918379,
+            "all_seconds": [
+              0.231068667024374,
+              0.2269359999918379,
+              0.21797029103618115
+            ],
+            "tokens_per_second": 564.0356752767464,
+            "peak_gib": 0.4186420179903507,
+            "denoise_forwards": 16,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 16,
+            "median_seconds": 0.7807025840156712,
+            "all_seconds": [
+              0.6117795419995673,
+              0.7807025840156712,
+              0.8251986670074984
+            ],
+            "tokens_per_second": 163.95488194955254,
+            "peak_gib": 0.372969601303339,
+            "denoise_forwards": 64,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 2,
+            "median_seconds": 0.15298524999525398,
+            "all_seconds": [
+              0.14147291699191555,
+              0.15298524999525398,
+              0.1566297080134973
+            ],
+            "tokens_per_second": 836.6819677319932,
+            "peak_gib": 0.4186391569674015,
+            "denoise_forwards": 8,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 1,
+            "median_seconds": 0.09023645904380828,
+            "all_seconds": [
+              0.08629995898809284,
+              0.09023645904380828,
+              0.0928675839677453
+            ],
+            "tokens_per_second": 1418.4953771053688,
+            "peak_gib": 0.4186391569674015,
+            "denoise_forwards": 4,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 1,
+            "median_seconds": 0.09306258300784975,
+            "all_seconds": [
+              0.09075074997963384,
+              0.09306258300784975,
+              0.10017183399759233
+            ],
+            "tokens_per_second": 1375.4185179794902,
+            "peak_gib": 0.372969601303339,
+            "denoise_forwards": 4,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 8,
+            "median_seconds": 0.4293000829638913,
+            "all_seconds": [
+              0.4293000829638913,
+              0.4058382909861393,
+              0.47508400003425777
+            ],
+            "tokens_per_second": 298.15973739461435,
+            "peak_gib": 0.372969601303339,
+            "denoise_forwards": 32,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 8,
+            "median_seconds": 0.2377492919913493,
+            "all_seconds": [
+              0.2377492919913493,
+              0.23367074999259785,
+              0.24137050000717863
+            ],
+            "tokens_per_second": 538.3822552231086,
+            "peak_gib": 0.24225500226020813,
+            "denoise_forwards": 32,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 2,
+            "median_seconds": 0.0696376669802703,
+            "all_seconds": [
+              0.06400429201312363,
+              0.0696376669802703,
+              0.07608124997932464
+            ],
+            "tokens_per_second": 1838.0857020420412,
+            "peak_gib": 0.18962642550468445,
+            "denoise_forwards": 8,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 1,
+            "median_seconds": 0.05941545800305903,
+            "all_seconds": [
+              0.05826637498103082,
+              0.05941545800305903,
+              0.06814737501554191
+            ],
+            "tokens_per_second": 2154.321523422572,
+            "peak_gib": 0.18962642550468445,
+            "denoise_forwards": 4,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 8,
+            "median_seconds": 0.20712408400140703,
+            "all_seconds": [
+              0.20712408400140703,
+              0.24101091700140387,
+              0.18197500001406297
+            ],
+            "tokens_per_second": 617.9870420048809,
+            "peak_gib": 0.18962642550468445,
+            "denoise_forwards": 32,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 1,
+            "median_seconds": 0.0440976670361124,
+            "all_seconds": [
+              0.0440976670361124,
+              0.04356058401754126,
+              0.04717229102971032
+            ],
+            "tokens_per_second": 2902.6478860021875,
+            "peak_gib": 0.24225500226020813,
+            "denoise_forwards": 4,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 4,
+            "median_seconds": 0.15227962500648573,
+            "all_seconds": [
+              0.15386358404066414,
+              0.15227962500648573,
+              0.1255575409741141
+            ],
+            "tokens_per_second": 840.5589388242082,
+            "peak_gib": 0.24225500226020813,
+            "denoise_forwards": 16,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 2,
+            "median_seconds": 0.07062366598984227,
+            "all_seconds": [
+              0.09375991701381281,
+              0.0677328750025481,
+              0.07062366598984227
+            ],
+            "tokens_per_second": 1812.4236147470754,
+            "peak_gib": 0.24225500226020813,
+            "denoise_forwards": 8,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 16,
+            "median_seconds": 0.3908634170074947,
+            "all_seconds": [
+              0.41759254201315343,
+              0.3557861670269631,
+              0.3908634170074947
+            ],
+            "tokens_per_second": 327.48012331260367,
+            "peak_gib": 0.18962642550468445,
+            "denoise_forwards": 64,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 4,
+            "median_seconds": 0.11369058297714218,
+            "all_seconds": [
+              0.10535629198420793,
+              0.11369058297714218,
+              0.13942249998217449
+            ],
+            "tokens_per_second": 1125.862816850317,
+            "peak_gib": 0.18962642550468445,
+            "denoise_forwards": 16,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 16,
+            "median_seconds": 0.5045143750030547,
+            "all_seconds": [
+              0.47669699997641146,
+              0.5284480830305256,
+              0.5045143750030547
+            ],
+            "tokens_per_second": 253.70932195782328,
+            "peak_gib": 0.24225500226020813,
+            "denoise_forwards": 64,
+            "commit_forwards": 3
+          }
+        ]
+      },
+      {
+        "width": 512,
+        "seed": 1337,
+        "arm": "ar",
+        "training": {
+          "initialization_only": true,
+          "parameters": 21441536
+        },
+        "heldout": [],
+        "next_byte": null,
+        "continuations": [],
+        "latency": [
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": null,
+            "median_seconds": 1.028319583972916,
+            "all_seconds": [
+              1.0013368749641813,
+              1.028319583972916,
+              1.0353975420002826
+            ],
+            "tokens_per_second": 124.47492199406686,
+            "peak_gib": 0.37295470014214516,
+            "denoise_forwards": null,
+            "commit_forwards": null
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": null,
+            "median_seconds": 1.0377464999910444,
+            "all_seconds": [
+              1.0309333340264857,
+              1.0441874579992145,
+              1.0377464999910444
+            ],
+            "tokens_per_second": 123.34418858661978,
+            "peak_gib": 0.4186248518526554,
+            "denoise_forwards": null,
+            "commit_forwards": null
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": null,
+            "median_seconds": 0.4472284590010531,
+            "all_seconds": [
+              0.44108700001379475,
+              0.4472284590010531,
+              0.45018662500660866
+            ],
+            "tokens_per_second": 286.20718879542187,
+            "peak_gib": 0.19363949075341225,
+            "denoise_forwards": null,
+            "commit_forwards": null
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": null,
+            "median_seconds": 0.4673629999742843,
+            "all_seconds": [
+              0.46487629204057157,
+              0.46872495801653713,
+              0.4673629999742843
+            ],
+            "tokens_per_second": 273.8770506159943,
+            "peak_gib": 0.25192907825112343,
+            "denoise_forwards": null,
+            "commit_forwards": null
+          }
+        ]
+      },
+      {
+        "width": 1024,
+        "seed": 1337,
+        "arm": "diffusion",
+        "training": {
+          "initialization_only": true,
+          "parameters": 84826112
+        },
+        "heldout": [],
+        "next_byte": null,
+        "continuations": [],
+        "latency": [
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 4,
+            "median_seconds": 0.49970595800550655,
+            "all_seconds": [
+              0.5340818329714239,
+              0.49907866603462026,
+              0.49970595800550655
+            ],
+            "tokens_per_second": 256.1506380890289,
+            "peak_gib": 1.3917169012129307,
+            "denoise_forwards": 16,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 2,
+            "median_seconds": 0.2987751249456778,
+            "all_seconds": [
+              0.2987751249456778,
+              0.2944165419903584,
+              0.3043110000435263
+            ],
+            "tokens_per_second": 428.4158529705995,
+            "peak_gib": 1.3917169012129307,
+            "denoise_forwards": 8,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 8,
+            "median_seconds": 0.9214267079951242,
+            "all_seconds": [
+              0.933634708984755,
+              0.9214267079951242,
+              0.9164497500169091
+            ],
+            "tokens_per_second": 138.9150096142832,
+            "peak_gib": 1.4829645939171314,
+            "denoise_forwards": 32,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 16,
+            "median_seconds": 1.740186957991682,
+            "all_seconds": [
+              1.740186957991682,
+              1.7364508750033565,
+              1.7482327499892563
+            ],
+            "tokens_per_second": 73.55531508391631,
+            "peak_gib": 1.4829645939171314,
+            "denoise_forwards": 64,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 4,
+            "median_seconds": 0.5170742080081254,
+            "all_seconds": [
+              0.5123644159757532,
+              0.5175147919799201,
+              0.5170742080081254
+            ],
+            "tokens_per_second": 247.5466732194629,
+            "peak_gib": 1.4829645939171314,
+            "denoise_forwards": 16,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 16,
+            "median_seconds": 1.7373804170056246,
+            "all_seconds": [
+              1.7335141249932349,
+              1.7373804170056246,
+              1.7406716670375317
+            ],
+            "tokens_per_second": 73.67413535177748,
+            "peak_gib": 1.3917169012129307,
+            "denoise_forwards": 64,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 2,
+            "median_seconds": 0.31143112503923476,
+            "all_seconds": [
+              0.3144865410286002,
+              0.31143112503923476,
+              0.31044729199493304
+            ],
+            "tokens_per_second": 411.00580420108713,
+            "peak_gib": 1.4829645939171314,
+            "denoise_forwards": 8,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 1,
+            "median_seconds": 0.20664112496888265,
+            "all_seconds": [
+              0.20589508401462808,
+              0.20664112496888265,
+              0.20922174997394904
+            ],
+            "tokens_per_second": 619.4313935296038,
+            "peak_gib": 1.4829645939171314,
+            "denoise_forwards": 4,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 1,
+            "median_seconds": 0.20010883401846513,
+            "all_seconds": [
+              0.20010883401846513,
+              0.19968887499999255,
+              0.2014282500022091
+            ],
+            "tokens_per_second": 639.6519205553351,
+            "peak_gib": 1.3917169012129307,
+            "denoise_forwards": 4,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 8,
+            "median_seconds": 0.9210070419940166,
+            "all_seconds": [
+              0.905737541965209,
+              0.9210070419940166,
+              0.9263565419823863
+            ],
+            "tokens_per_second": 138.97830761736083,
+            "peak_gib": 1.3917169012129307,
+            "denoise_forwards": 32,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 8,
+            "median_seconds": 0.226195709023159,
+            "all_seconds": [
+              0.226195709023159,
+              0.2196670420235023,
+              0.23889237502589822
+            ],
+            "tokens_per_second": 565.8816453803496,
+            "peak_gib": 0.8171165585517883,
+            "denoise_forwards": 32,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 2,
+            "median_seconds": 0.08896616601850837,
+            "all_seconds": [
+              0.09850974997971207,
+              0.08589520899113268,
+              0.08896616601850837
+            ],
+            "tokens_per_second": 1438.7491979071133,
+            "peak_gib": 0.6976392269134521,
+            "denoise_forwards": 8,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 1,
+            "median_seconds": 0.07851754099829122,
+            "all_seconds": [
+              0.06992891599657014,
+              0.0838261250173673,
+              0.07851754099829122
+            ],
+            "tokens_per_second": 1630.2089746135282,
+            "peak_gib": 0.6976392269134521,
+            "denoise_forwards": 4,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 8,
+            "median_seconds": 0.3401550829876214,
+            "all_seconds": [
+              0.33317562501179054,
+              0.3401550829876214,
+              0.35365754197118804
+            ],
+            "tokens_per_second": 376.29894833780287,
+            "peak_gib": 0.6976392269134521,
+            "denoise_forwards": 32,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 1,
+            "median_seconds": 0.06828495796071365,
+            "all_seconds": [
+              0.08620937500381842,
+              0.06807124998886138,
+              0.06828495796071365
+            ],
+            "tokens_per_second": 1874.4977491769441,
+            "peak_gib": 0.8171165585517883,
+            "denoise_forwards": 4,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 4,
+            "median_seconds": 0.18210079200798646,
+            "all_seconds": [
+              0.18210079200798646,
+              0.17872045800322667,
+              0.18834070797311142
+            ],
+            "tokens_per_second": 702.9074315853951,
+            "peak_gib": 0.8171165585517883,
+            "denoise_forwards": 16,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 2,
+            "median_seconds": 0.1160180420265533,
+            "all_seconds": [
+              0.1239091670140624,
+              0.11372533300891519,
+              0.1160180420265533
+            ],
+            "tokens_per_second": 1103.2766780420613,
+            "peak_gib": 0.8171165585517883,
+            "denoise_forwards": 8,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 16,
+            "median_seconds": 0.6196918750065379,
+            "all_seconds": [
+              0.6579069580184296,
+              0.5417378750280477,
+              0.6196918750065379
+            ],
+            "tokens_per_second": 206.55426537365778,
+            "peak_gib": 0.6976392269134521,
+            "denoise_forwards": 64,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": 4,
+            "median_seconds": 0.1809023329988122,
+            "all_seconds": [
+              0.14757704100338742,
+              0.1809023329988122,
+              0.24305266700685024
+            ],
+            "tokens_per_second": 707.5641197001061,
+            "peak_gib": 0.6976392269134521,
+            "denoise_forwards": 16,
+            "commit_forwards": 3
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": 16,
+            "median_seconds": 0.6052816250012256,
+            "all_seconds": [
+              0.6499149590381421,
+              0.6052816250012256,
+              0.6001821249956265
+            ],
+            "tokens_per_second": 211.47180868036563,
+            "peak_gib": 0.8171165585517883,
+            "denoise_forwards": 64,
+            "commit_forwards": 3
+          }
+        ]
+      },
+      {
+        "width": 1024,
+        "seed": 1337,
+        "arm": "ar",
+        "training": {
+          "initialization_only": true,
+          "parameters": 84826112
+        },
+        "heldout": [],
+        "next_byte": null,
+        "continuations": [],
+        "latency": [
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": null,
+            "median_seconds": 2.6797449580044486,
+            "all_seconds": [
+              2.6544671659939922,
+              2.6797449580044486,
+              2.7430746250320226
+            ],
+            "tokens_per_second": 47.76573965282091,
+            "peak_gib": 1.3917172588407993,
+            "denoise_forwards": null,
+            "commit_forwards": null
+          },
+          {
+            "pinned_dense_ternary": false,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": null,
+            "median_seconds": 2.7102687080041505,
+            "all_seconds": [
+              2.7102687080041505,
+              2.7531276249792427,
+              2.681832584028598
+            ],
+            "tokens_per_second": 47.22778948890996,
+            "peak_gib": 1.4829655475914478,
+            "denoise_forwards": null,
+            "commit_forwards": null
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 96,
+            "output_tokens": 128,
+            "steps": null,
+            "median_seconds": 0.6442587500205263,
+            "all_seconds": [
+              0.8638712500105612,
+              0.6442587500205263,
+              0.5941567500121891
+            ],
+            "tokens_per_second": 198.67793801158598,
+            "peak_gib": 0.70598578825593,
+            "denoise_forwards": null,
+            "commit_forwards": null
+          },
+          {
+            "pinned_dense_ternary": true,
+            "prompt_tokens": 256,
+            "output_tokens": 128,
+            "steps": null,
+            "median_seconds": 0.654084249981679,
+            "all_seconds": [
+              0.7044489589752629,
+              0.654084249981679,
+              0.6321410000091419
+            ],
+            "tokens_per_second": 195.69344469551942,
+            "peak_gib": 0.8388755954802036,
+            "denoise_forwards": null,
+            "commit_forwards": null
+          }
+        ]
+      }
+    ]
+  },
+  "unigram_baseline": {
+    "heldout_ce": 3.3475225653861282,
+    "space_accuracy": 0.14897794513179127,
+    "smoothing": "add one across 258 classes"
+  }
+}

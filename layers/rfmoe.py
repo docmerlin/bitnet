@@ -13,6 +13,8 @@ Reference: RFMoE (arXiv 2604.00801), building on AoE (2501.13074) / ReMoE.
 """
 from __future__ import annotations
 
+import contextlib
+import contextvars
 from types import SimpleNamespace
 
 import torch
@@ -20,6 +22,20 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from layers.h_bitlinear import HBitLinear, grouped_weight_cache
+
+_rfmoe_recomputing: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_rfmoe_recomputing", default=False
+)
+
+
+@contextlib.contextmanager
+def rfmoe_recompute_context():
+    """Suppress RFMoE side-effect stat/EMA updates during checkpoint recompute."""
+    token = _rfmoe_recomputing.set(True)
+    try:
+        yield
+    finally:
+        _rfmoe_recomputing.reset(token)
 
 
 class RFMoEExpert(nn.Module):
@@ -41,17 +57,12 @@ class RFMoEExpert(nn.Module):
         self.b_gate = HBitLinear(rank, expert_dim, bias=False, config=config)         # r -> D_act
         self.w_up = HBitLinear(hidden_size, expert_dim, bias=False, config=config)    # D -> D_act
         self.w_mid = HBitLinear(expert_dim, expert_dim, bias=False, config=config)    # D_act -> D_act
-        # Cold start: identity mid ≈ classic 2-mat expert body.
-        #
-        # eye(D)*D, not eye(D): the per-output-channel scale is mean(|row|), so a
-        # plain identity row (one 1, D-1 zeros) has scale 1/D and quantises to
-        # eye(D)/D -- an attenuator, not a pass-through. Scaling by D makes
-        # mean(|row|) = 1 so the quantised weight is exactly eye(D).
-        with torch.no_grad():
-            self.w_mid.weight.copy_(
-                torch.eye(expert_dim, device=self.w_mid.weight.device, dtype=self.w_mid.weight.dtype)
-                * expert_dim
-            )
+        from training.arch_upgrade import copy_square_identity_
+
+        copy_square_identity_(
+            self.w_mid.weight,
+            hadamard=self.w_mid.hadamard_size is not None,
+        )
         self.w_down = HBitLinear(expert_dim, hidden_size, bias=False, config=config)  # D_act -> D
         # Per-expert fire bias. Warm-started ~0 so every expert fires early
         # (explore/specialize); a density loss ramps it up later to enforce
@@ -163,7 +174,7 @@ class RFMoE(nn.Module):
         scores = torch.linalg.vector_norm(z, dim=-1)
         biases = torch.stack([expert.bias for expert in self.experts])
         gate_stack = F.relu(scores - biases)
-        fire = gate_stack >= self.theta
+        fire = (gate_stack > 0) & (gate_stack >= self.theta)
         active = fire.nonzero()                       # (K, 2): expert, token
 
         self._last_padding_waste = 0.0
@@ -180,9 +191,7 @@ class RFMoE(nn.Module):
                 offsets, counts, output_size=active.size(0)
             )
 
-            padded_x = flat.new_zeros(len(self.experts), max_count, self.hidden_size)
             padded_z = z.new_zeros(len(self.experts), max_count, z.size(-1))
-            padded_x[expert_idx, positions] = flat[token_idx]
             padded_z[expert_idx, positions] = z[expert_idx, token_idx]
 
             b_gates = [expert.b_gate for expert in self.experts]
@@ -190,7 +199,15 @@ class RFMoE(nn.Module):
             w_mids = [expert.w_mid for expert in self.experts]
             w_downs = [expert.w_down for expert in self.experts]
             gate_input = self._grouped_linear_input(padded_z, b_gates)
-            up_input = self._grouped_linear_input(padded_x, w_ups)
+            # a_gate and w_up share the same input width and Hadamard config, so
+            # gathering score_input avoids recomputing the dense Hadamard GEMM.
+            if a_gates[0].hadamard_size == w_ups[0].hadamard_size:
+                up_input = score_input.new_zeros(len(self.experts), max_count, self.hidden_size)
+                up_input[expert_idx, positions] = score_input[token_idx]
+            else:
+                padded_x = flat.new_zeros(len(self.experts), max_count, self.hidden_size)
+                padded_x[expert_idx, positions] = flat[token_idx]
+                up_input = self._grouped_linear_input(padded_x, w_ups)
             b_gate = self._grouped_weight(b_gates, gate_input.dtype)
             w_up = self._grouped_weight(w_ups, up_input.dtype)
             gate = torch.sigmoid(torch.bmm(gate_input, b_gate.transpose(1, 2)))
@@ -207,8 +224,9 @@ class RFMoE(nn.Module):
                 gate_stack[expert_idx, token_idx, None] * contrib[expert_idx, positions],
             )
         # Aux stats feed the density/locality/diversity losses — training only.
-        # Inference (the theta compute knob) skips the (N, T) stack + EMA update.
-        if self.training:
+        # Skip during gradient-checkpoint recomputation so backward does not
+        # double-update usage_ema or leak unconsumed live autograd graphs.
+        if self.training and not _rfmoe_recomputing.get():
             num_experts = len(self.experts)
             self._last_gate = gate_stack                 # for the diversity loss
             usage = gate_stack.mean(dim=1)               # (N,) mean gate activity per expert

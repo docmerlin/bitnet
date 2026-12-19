@@ -21,6 +21,7 @@ import time
 from pathlib import Path
 
 import mlx.core as mx
+import mlx.nn as nn
 import mlx.optimizers as optim
 import numpy as np
 from mlx.utils import tree_flatten
@@ -47,7 +48,7 @@ def train_entropy_model(
 ) -> list[dict[str, float]]:
     """Next-byte cross-entropy training. Returns per-step metrics."""
     optimizer = optim.AdamW(learning_rate=learning_rate, weight_decay=weight_decay)
-    loss_and_grad = mx.value_and_grad(lambda m, tokens: m.loss(tokens))
+    loss_and_grad = nn.value_and_grad(model, lambda tokens: model.loss(tokens))
     rng = np.random.default_rng(seed)
     history: list[dict[str, float]] = []
     started = time.perf_counter()
@@ -61,7 +62,7 @@ def train_entropy_model(
         optimizer.learning_rate = rate
 
         tokens = mx.array(corpus.batch(rng.integers(0, len(corpus), size=batch_size))["tokens"])
-        loss, gradients = loss_and_grad(model, tokens)
+        loss, gradients = loss_and_grad(tokens)
         gradients, grad_norm = clip_gradients(gradients, grad_clip)
         optimizer.update(model, gradients)
         mx.eval(model.parameters(), optimizer.state, loss, grad_norm)

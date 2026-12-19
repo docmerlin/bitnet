@@ -1,0 +1,673 @@
+"""MLX end-to-end training for ternary H-Net from raw byte corpora.
+
+Drop-in replacement for :mod:`blt.mlx_train`:
+- Consumes :class:`blt.mlx_data.ByteCorpus` directly (no teacher cache or
+  separate entropy model required).
+- Compiles forward+backward and CMUD optimizer updates via ``mx.compile`` using
+  static chunk capacities (zero GPU->CPU syncs in the hot loop).
+- Optimizes ``L_CE + ratio_loss_weight * sum_s L_ratio^(s)`` (arXiv:2507.07955
+  Eq. 10) with ``HNetCMUD``.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import deque
+from dataclasses import asdict, dataclass
+import json
+import math
+from pathlib import Path
+import time
+
+import mlx.core as mx
+import mlx.nn as nn
+from mlx.utils import tree_flatten, tree_map, tree_unflatten
+import numpy as np
+
+from blt.mlx_data import ByteCorpus
+from blt.mlx_losses import masked_mean
+from blt.mlx_train import (
+    MUD_BLOCK_SIZE,
+    clip_gradients,
+    mtp_head_index,
+    shifted_labels,
+    shifted_mtp_labels,
+)
+from hnet.config import TernaryHNetConfig
+from hnet.mlx_model import MLXTernaryHNetModel
+from mlx_optim import CMUD
+from training.token_progress import scheduled_int
+
+
+class HNetCMUD(CMUD):
+    """CMUD optimizer configured for H-Net / BitLoom parameter geometry.
+
+    Routes:
+    - ``byte_embeddings.weight`` and ``output_head.weight`` -> embedding C-Lion
+    - ``conv_weight`` (2D depthwise ``[C, d_conv]``), ``q_proj``/``k_proj``
+      (identity-init cosine router), ``residual_proj`` (zero-init residual),
+      BitLoom's tiny ``loop_hc``/``span_cond``/``loop_gate`` projections, and
+      all 1D SSM/norm params -> fallback C-Lion (never MUD-whitened)
+    - 2D ternary projections in encoder/decoder/main network -> MUD
+    """
+
+    def __init__(self, *, block_size: int | None = MUD_BLOCK_SIZE, **kwargs) -> None:
+        super().__init__(block_size=block_size, **kwargs)
+
+    @staticmethod
+    def _is_embedding_parameter(path: str, parameter: mx.array) -> bool:
+        if path.endswith("byte_embeddings.weight") or path.endswith("output_head.weight"):
+            return True
+        return CMUD._is_embedding_parameter(path, parameter)
+
+    @classmethod
+    def _is_mud_parameter(cls, path: str, parameter: mx.array) -> bool:
+        if cls._is_embedding_parameter(path, parameter):
+            return False
+        if (
+            path.endswith(".conv_weight")
+            or path.endswith(".router.q_proj.weight")
+            or path.endswith(".router.k_proj.weight")
+            or path.endswith(".residual_proj.weight")
+            or path.endswith(".loop_hc.w_pre.weight")
+            or path.endswith(".loop_hc.w_post.weight")
+            or path.endswith(".loop_hc.w_res.weight")
+            or path.endswith(".span_cond_in.weight")
+            or path.endswith(".span_cond_out.weight")
+            or path.endswith(".loop_gate_proj.weight")
+        ):
+            return False
+        return CMUD._is_mud_parameter(path, parameter)
+
+
+@dataclass
+class HNetTrainingConfig:
+    steps: int = 1000
+    batch_size: int = 8
+    learning_rate: float = 2e-3
+    fallback_learning_rate: float = 3e-4
+    weight_decay: float = 0.01
+    warmup_steps: int = 50
+    grad_clip: float = 1.0
+    log_every: int = 10
+    seed: int = 0
+    mud_block_size: int = MUD_BLOCK_SIZE
+    mud_eight_bit: bool = False
+    mud_master_dtype: str = "float16"
+    mud_momentum_start: float = 0.85
+    mud_momentum_warmup: int = 0
+    clion_interval: int = 1
+    compile_step: bool = True
+    grad_accumulation_steps: int = 1
+    mtp_loss_coef: float = 0.3
+    ratio_loss_weight: float | None = None
+    loop_gate_coef: float = 0.0
+    loop_gate_warmup_steps: int = 0
+    min_loops: int | None = None
+    loop_curriculum_ratio: float = 0.0
+    capacity_anneal_factor: float | None = None
+    capacity_anneal_after: float = 0.25
+    capacity_buckets: tuple[float, ...] | None = None
+    capacity_overflow_tolerance: float = 0.02
+
+
+def learning_rate_at(step: int, config: HNetTrainingConfig) -> float:
+    """Linear warmup into cosine decay."""
+    if step < config.warmup_steps:
+        return config.learning_rate * (step + 1) / max(config.warmup_steps, 1)
+    span = max(config.steps - config.warmup_steps, 1)
+    progress = min((step - config.warmup_steps) / span, 1.0)
+    return config.learning_rate * 0.5 * (1.0 + math.cos(math.pi * progress))
+
+
+class MLXHNetTrainer:
+    """End-to-end compiled MLX trainer for :class:`MLXTernaryHNetModel`."""
+
+    def __init__(
+        self,
+        model: MLXTernaryHNetModel,
+        corpus: ByteCorpus,
+        config: HNetTrainingConfig | None = None,
+    ) -> None:
+        self.model = model
+        self.corpus = corpus
+        self.config = config or HNetTrainingConfig()
+        if self.config.grad_accumulation_steps < 1:
+            raise ValueError("grad_accumulation_steps must be >= 1")
+        if self.config.compile_step and model.config.capacity_factor is None:
+            raise ValueError(
+                "compile_step=True requires TernaryHNetConfig.capacity_factor to be set "
+                "for static chunk shapes (set capacity_factor=1.5 or compile_step=False)"
+            )
+
+        self.ratio_weight = (
+            model.config.ratio_loss_weight
+            if self.config.ratio_loss_weight is None
+            else self.config.ratio_loss_weight
+        )
+        self.optimizer = HNetCMUD(
+            mud_learning_rate=self.config.learning_rate,
+            fallback_learning_rate=self.config.fallback_learning_rate,
+            weight_decay=self.config.weight_decay,
+            block_size=self.config.mud_block_size,
+            mud_eight_bit=self.config.mud_eight_bit,
+            mud_master_dtype=self.config.mud_master_dtype,
+            mud_momentum_start=self.config.mud_momentum_start,
+            clion_interval=self.config.clion_interval,
+        )
+        self.optimizer.init(self.model.trainable_parameters())
+        self._rng = np.random.default_rng(self.config.seed)
+        self._recent_max_boundaries: deque[int] = deque(maxlen=16)
+        self._recent_overflows: deque[float] = deque(maxlen=8)
+        self._base_lrs = [
+            float(self.optimizer.mud_learning_rate),
+            float(self.optimizer.embedding_learning_rate),
+            float(self.optimizer.fallback_learning_rate),
+        ]
+        inner_main = self.model.inner_main_network
+        self._max_loops = (
+            int(inner_main.main_config.num_loops)
+            if hasattr(inner_main, "main_config")
+            else None
+        )
+
+        def loss_fn(
+            tokens: mx.array,
+            mask: mx.array,
+            gate_coef: mx.array,
+            mtp_index: int | None = None,
+            active_loops: int | None = None,
+            cap_factor: float | None = None,
+        ):
+            output = self.model(
+                tokens,
+                attention_mask=None,  # ByteCorpus is unpadded
+                use_static_capacity=self.config.compile_step,
+                num_loops=active_loops,
+                capacity_factor_override=cap_factor,
+            )
+            labels, loss_mask = shifted_labels(tokens, mask, pad_id=0)
+            ce_per_token = nn.losses.cross_entropy(
+                output.logits.astype(mx.float32), labels, reduction="none"
+            )
+            ce_loss = masked_mean(ce_per_token, loss_mask)
+            ratio_loss = output.total_ratio_loss
+            total = ce_loss + self.ratio_weight * ratio_loss
+
+            loop_gate_mean = (
+                output.loop_gate_mean
+                if output.loop_gate_mean is not None
+                else mx.array(1.0, dtype=mx.float32)
+            )
+            if output.loop_gate_mean is not None and self.config.loop_gate_coef > 0.0:
+                total = total + gate_coef * output.loop_gate_mean
+
+            mtp_loss = mx.array(0.0, dtype=mx.float32)
+            if mtp_index is not None and self.config.mtp_loss_coef > 0.0:
+                m_labels, m_mask = shifted_mtp_labels(labels, loss_mask, mtp_index)
+                m_logits = self.model.mtp_logits(output.decoder_hidden, mtp_index)
+                mtp_loss = masked_mean(
+                    nn.losses.cross_entropy(m_logits.astype(mx.float32), m_labels, reduction="none"),
+                    m_mask,
+                )
+                total = total + self.config.mtp_loss_coef * mtp_loss
+
+            stage0 = output.stage_metrics[0]
+            comp_ratio = stage0.compression_ratio
+            b_frac = stage0.boundary_fraction
+            overflow_frac = stage0.overflow_fraction
+            max_b_count = stage0.max_boundary_count
+            return total, (
+                ce_loss,
+                ratio_loss,
+                mtp_loss,
+                comp_ratio,
+                b_frac,
+                loop_gate_mean,
+                overflow_frac,
+                max_b_count,
+            )
+
+        self._raw_loss_and_grad = nn.value_and_grad(self.model, loss_fn)
+        self._compiled_steps: dict[tuple[int | None, int | None, float | None], object] = {}
+
+        if self.config.compile_step:
+            state = [self.model.state, self.optimizer.state]
+
+            def apply_fn(gradients, lr_scale, mud_mom):
+                self.optimizer.set_lr_multiplier(lr_scale)
+                self.optimizer.set_mud_momentum(mud_mom)
+                clipped, grad_norm = clip_gradients(gradients, self.config.grad_clip)
+                self.optimizer.update(self.model, clipped)
+                return grad_norm
+
+            def apply_mud_only_fn(gradients, lr_scale, mud_mom):
+                self.optimizer.set_lr_multiplier(lr_scale)
+                self.optimizer.set_mud_momentum(mud_mom)
+                clipped, grad_norm = clip_gradients(gradients, self.config.grad_clip)
+                self.optimizer.update_mud_only(self.model, clipped)
+                return grad_norm
+
+            self._apply_step = mx.compile(apply_fn, inputs=state, outputs=state)
+            self._apply_mud_only_step = (
+                mx.compile(apply_mud_only_fn, inputs=state, outputs=state)
+                if self.config.clion_interval > 1
+                else None
+            )
+        else:
+            self._apply_step = None
+            self._apply_mud_only_step = None
+
+    def active_loops_at(self, step_index: int) -> int | None:
+        if self._max_loops is None or self._max_loops <= 1:
+            return self._max_loops
+        if self.config.min_loops is None or self.config.loop_curriculum_ratio <= 0.0:
+            return self._max_loops
+        progress = step_index / max(self.config.steps, 1)
+        return min(
+            self._max_loops,
+            scheduled_int(
+                self.config.min_loops,
+                self._max_loops,
+                progress,
+                self.config.loop_curriculum_ratio,
+            ),
+        )
+
+    def loop_gate_coef_at(self, step_index: int) -> float:
+        if self.config.loop_gate_coef <= 0.0:
+            return 0.0
+        if self.config.loop_gate_warmup_steps <= 0:
+            return float(self.config.loop_gate_coef)
+        frac = min(step_index / max(self.config.loop_gate_warmup_steps, 1), 1.0)
+        return float(self.config.loop_gate_coef) * frac
+
+    def _capacity_for_factor(self, factor: float) -> int:
+        seq_len = self.corpus.seq_len
+        ratio = self.model.config.target_ratios[0]
+        raw = max(1, int((seq_len * factor + ratio - 1e-6) // ratio) + 1)
+        align = self.model.config.capacity_align
+        return min(seq_len, max(1, ((raw + align - 1) // align) * align))
+
+    def active_capacity_factor_at(self, step_index: int) -> float | None:
+        if not self.config.compile_step:
+            return None
+        if self.config.capacity_buckets:
+            buckets = tuple(sorted(float(b) for b in self.config.capacity_buckets))
+            threshold = int(self.config.steps * self.config.capacity_anneal_after)
+            if (
+                step_index < threshold
+                or not self._recent_max_boundaries
+                or (
+                    self._recent_overflows
+                    and max(self._recent_overflows) > self.config.capacity_overflow_tolerance
+                )
+            ):
+                return buckets[-1]
+            peak = max(self._recent_max_boundaries)
+            for factor in buckets:
+                if self._capacity_for_factor(factor) >= peak:
+                    return factor
+            return buckets[-1]
+
+        if self.config.capacity_anneal_factor is None:
+            return None
+        threshold = int(self.config.steps * self.config.capacity_anneal_after)
+        if step_index < threshold:
+            return None
+        # Overflow-aware guard: only anneal if observed boundary counts fit inside
+        # the tighter capacity and recent overflow stays within tolerance.
+        if self._recent_overflows and max(self._recent_overflows) > self.config.capacity_overflow_tolerance:
+            return None
+        if self._recent_max_boundaries:
+            annealed_cap = self._capacity_for_factor(self.config.capacity_anneal_factor)
+            if max(self._recent_max_boundaries) > annealed_cap:
+                return None
+        return float(self.config.capacity_anneal_factor)
+
+    def _get_grad_step(
+        self,
+        mtp_index: int | None,
+        active_loops: int | None,
+        cap_factor: float | None,
+    ):
+        if not self.config.compile_step:
+            return lambda tokens, mask, gate_coef: self._raw_loss_and_grad(
+                tokens, mask, gate_coef, mtp_index, active_loops, cap_factor
+            )
+        key = (mtp_index, active_loops, cap_factor)
+        fn = self._compiled_steps.get(key)
+        if fn is None:
+            def _step(tokens, mask, gate_coef):
+                return self._raw_loss_and_grad(tokens, mask, gate_coef, mtp_index, active_loops, cap_factor)
+
+            fn = mx.compile(_step, inputs=[self.model.state], outputs=[self.model.state])
+            self._compiled_steps[key] = fn
+        return fn
+
+    def sample_batch(self) -> tuple[mx.array, mx.array]:
+        indices = self._rng.integers(0, len(self.corpus), size=self.config.batch_size)
+        raw = self.corpus.batch(indices)
+        return mx.array(raw["tokens"], dtype=mx.int32), mx.array(raw["mask"], dtype=mx.bool_)
+
+    def step(self, step_index: int) -> dict[str, float]:
+        accum = self.config.grad_accumulation_steps
+        mtp_depth = self.model.config.mtp_depth
+        active_loops = self.active_loops_at(step_index)
+        cap_factor = self.active_capacity_factor_at(step_index)
+        gate_coef_val = self.loop_gate_coef_at(step_index)
+        gate_coef_arr = mx.array(gate_coef_val, dtype=mx.float32)
+
+        total_grad = None
+        loss_acc = mx.array(0.0, dtype=mx.float32)
+        ce_acc = mx.array(0.0, dtype=mx.float32)
+        ratio_acc = mx.array(0.0, dtype=mx.float32)
+        comp_acc = mx.array(0.0, dtype=mx.float32)
+        b_frac_acc = mx.array(0.0, dtype=mx.float32)
+        gate_acc = mx.array(0.0, dtype=mx.float32)
+        overflow_acc = mx.array(0.0, dtype=mx.float32)
+        max_b_acc = mx.array(0, dtype=mx.int32)
+
+        for micro in range(accum):
+            tokens, mask = self.sample_batch()
+            mtp_idx = (
+                mtp_head_index(step_index, micro, accum, mtp_depth)
+                if mtp_depth > 0 and self.config.mtp_loss_coef > 0.0
+                else None
+            )
+            (loss, aux), grads = self._get_grad_step(mtp_idx, active_loops, cap_factor)(
+                tokens, mask, gate_coef_arr
+            )
+            ce_loss, ratio_loss, _, comp_ratio, b_frac, loop_gate, overflow_frac, max_b_count = aux
+            if total_grad is None:
+                total_grad = grads
+            else:
+                total_grad = tree_map(lambda a, b: a + b, total_grad, grads)
+            loss_acc = loss_acc + loss
+            ce_acc = ce_acc + ce_loss
+            ratio_acc = ratio_acc + ratio_loss
+            comp_acc = comp_acc + comp_ratio
+            b_frac_acc = b_frac_acc + b_frac
+            gate_acc = gate_acc + loop_gate
+            overflow_acc = overflow_acc + overflow_frac
+            max_b_acc = mx.maximum(max_b_acc, max_b_count)
+            # Async launch across microbatches keeps peak memory bounded with zero CPU sync.
+            if accum > 1 and micro + 1 < accum:
+                mx.async_eval(total_grad)
+
+        if accum > 1:
+            inv_accum = 1.0 / accum
+            total_grad = tree_map(lambda g: g * inv_accum, total_grad)
+            loss_acc = loss_acc * inv_accum
+            ce_acc = ce_acc * inv_accum
+            ratio_acc = ratio_acc * inv_accum
+            comp_acc = comp_acc * inv_accum
+            b_frac_acc = b_frac_acc * inv_accum
+            gate_acc = gate_acc * inv_accum
+            overflow_acc = overflow_acc * inv_accum
+
+        lr = learning_rate_at(step_index, self.config)
+        lr_scale = lr / max(self.config.learning_rate, 1e-12)
+        mud_mom = self.optimizer.momentum_at(step_index, self.config.mud_momentum_warmup)
+        full_update = self.optimizer.should_update_clion(step_index)
+        if self._apply_step is not None:
+            lr_arr = mx.array(lr_scale, dtype=mx.float32)
+            mom_arr = mx.array(mud_mom, dtype=mx.float32)
+            if full_update or self._apply_mud_only_step is None:
+                grad_norm = self._apply_step(total_grad, lr_arr, mom_arr)
+            else:
+                grad_norm = self._apply_mud_only_step(total_grad, lr_arr, mom_arr)
+        else:
+            self.optimizer.set_lr_multiplier(lr_scale)
+            self.optimizer.set_mud_momentum(mud_mom)
+            clipped, grad_norm = clip_gradients(total_grad, self.config.grad_clip)
+            if full_update:
+                self.optimizer.update(self.model, clipped)
+            else:
+                self.optimizer.update_mud_only(self.model, clipped)
+
+        mx.eval(
+            self.model.parameters(),
+            self.optimizer.state,
+            grad_norm,
+            loss_acc,
+            ce_acc,
+            ratio_acc,
+            comp_acc,
+            b_frac_acc,
+            gate_acc,
+            overflow_acc,
+            max_b_acc,
+        )
+        overflow_val = float(overflow_acc.item())
+        max_b_val = int(max_b_acc.item())
+        self._recent_overflows.append(overflow_val)
+        self._recent_max_boundaries.append(max_b_val)
+
+        return {
+            "step": float(step_index),
+            "loss": float(loss_acc.item()),
+            "ce_loss": float(ce_acc.item()),
+            "ratio_loss": float(ratio_acc.item()),
+            "compression_ratio": float(comp_acc.item()),
+            "boundary_fraction": float(b_frac_acc.item()),
+            "overflow_fraction": overflow_val,
+            "max_boundary_count": float(max_b_val),
+            "loop_gate_mean": float(gate_acc.item()),
+            "active_loops": float(active_loops or 1),
+            "mud_momentum": float(mud_mom),
+            "grad_norm": float(grad_norm.item()),
+            "lr": lr,
+        }
+
+    def train(self, *, log_fn=print) -> list[dict[str, float]]:
+        history: list[dict[str, float]] = []
+        bytes_per_step = (
+            self.config.batch_size * self.corpus.seq_len * self.config.grad_accumulation_steps
+        )
+        for step_index in range(self.config.steps):
+            t0 = time.perf_counter()
+            metrics = self.step(step_index)
+            elapsed = time.perf_counter() - t0
+            metrics["bytes_per_second"] = bytes_per_step / max(elapsed, 1e-9)
+            history.append(metrics)
+            if (
+                step_index == 0
+                or (step_index + 1) % max(self.config.log_every, 1) == 0
+                or step_index + 1 == self.config.steps
+            ):
+                ovf_str = (
+                    f" ovf={metrics['overflow_fraction'] * 100:.1f}%"
+                    if metrics.get("overflow_fraction", 0.0) > 0.0
+                    else ""
+                )
+                log_fn(
+                    f"step {step_index + 1}/{self.config.steps} | "
+                    f"loss={metrics['loss']:.4f} (ce={metrics['ce_loss']:.4f}, "
+                    f"ratio={metrics['ratio_loss']:.4f}) | "
+                    f"comp={metrics['compression_ratio']:.2f}x{ovf_str} | "
+                    f"B/s={metrics['bytes_per_second']:.0f}"
+                )
+        return history
+
+    def save(self, directory: str | Path) -> Path:
+        out_dir = Path(directory)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        weights = {
+            k: v for k, v in tree_flatten(self.model.parameters())
+            if not _is_transient_memory_state(k)
+        }
+        mx.save_safetensors(str(out_dir / "model.safetensors"), weights)
+        (out_dir / "config.json").write_text(
+            json.dumps(asdict(self.model.config), indent=2) + "\n",
+            encoding="utf-8",
+        )
+        (out_dir / "training_config.json").write_text(
+            json.dumps(asdict(self.config), indent=2) + "\n",
+            encoding="utf-8",
+        )
+        inner_main = self.model.inner_main_network
+        if hasattr(inner_main, "main_config"):
+            (out_dir / "main_config.json").write_text(
+                json.dumps(asdict(inner_main.main_config), indent=2) + "\n",
+                encoding="utf-8",
+            )
+            if hasattr(inner_main, "adapter_config"):
+                (out_dir / "bitloom_adapter.json").write_text(
+                    json.dumps(inner_main.adapter_config(), indent=2) + "\n",
+                    encoding="utf-8",
+                )
+        return out_dir
+
+
+_MEMORY_STATE_NAMES = (".memory_m", ".memory_z", ".memory_initialized")
+
+
+def _is_transient_memory_state(name: str) -> bool:
+    return name.endswith(_MEMORY_STATE_NAMES)
+
+
+def load_hnet_model(directory: str | Path, *, dtype=mx.bfloat16) -> MLXTernaryHNetModel:
+    """Load an exported :class:`MLXTernaryHNetModel` from ``directory``."""
+    src = Path(directory)
+    raw_cfg = json.loads((src / "config.json").read_text(encoding="utf-8"))
+    for key in ("stage_dims", "encoder_layers", "decoder_layers", "target_ratios", "stage_heads"):
+        if raw_cfg.get(key) is not None:
+            raw_cfg[key] = tuple(raw_cfg[key])
+    cfg = TernaryHNetConfig(**raw_cfg)
+    main_network = None
+    main_cfg_path = src / "main_config.json"
+    if main_cfg_path.exists():
+        from hnet.mlx_main import MLXBitNetMainNetwork
+        from mlx_train import config_from_saved
+
+        raw_main = json.loads(main_cfg_path.read_text(encoding="utf-8"))
+        main_cfg = config_from_saved(raw_main)
+        adapter_path = src / "bitloom_adapter.json"
+        adapter_kwargs = (
+            json.loads(adapter_path.read_text(encoding="utf-8"))
+            if adapter_path.exists()
+            else {"span_conditioning": False, "adaptive_looping": False}
+        )
+        main_network = MLXBitNetMainNetwork(cfg, main_cfg, **adapter_kwargs)
+    model = MLXTernaryHNetModel(cfg, main_network=main_network)
+    model.set_dtype(dtype)
+    loaded = {
+        k: v for k, v in mx.load(str(src / "model.safetensors")).items()
+        if not _is_transient_memory_state(k)
+    }
+    expected = {
+        k for k, _ in tree_flatten(model.parameters())
+        if not _is_transient_memory_state(k)
+    }
+    if loaded.keys() != expected:
+        missing = sorted(expected - loaded.keys())
+        extra = sorted(loaded.keys() - expected)
+        raise ValueError(f"checkpoint weight mismatch (missing={missing[:5]}, extra={extra[:5]})")
+    model.load_weights(list(loaded.items()), strict=False)
+    mx.eval(model.parameters())
+    return model
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Train a ternary H-Net byte-level model on MLX.")
+    parser.add_argument("--corpus", type=str, nargs="+", required=True, help="Raw byte file(s)")
+    parser.add_argument("--seq-len", type=int, default=512)
+    parser.add_argument("--steps", type=int, default=200)
+    parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--stage-dims", type=int, nargs="+", default=[256, 512])
+    parser.add_argument("--encoder-layers", type=int, nargs="+", default=[4])
+    parser.add_argument("--decoder-layers", type=int, nargs="+", default=[4])
+    parser.add_argument("--target-ratios", type=float, nargs="+", default=[4.5])
+    parser.add_argument("--n-layers-main", type=int, default=8)
+    parser.add_argument("--n-heads-main", type=int, default=8)
+    parser.add_argument("--main-backend", choices=("transformer", "bitnet"), default="transformer")
+    parser.add_argument("--bitnet-loops", type=int, default=1)
+    parser.add_argument("--bitnet-min-loops", type=int, default=None)
+    parser.add_argument("--bitnet-loop-curriculum-ratio", type=float, default=0.0)
+    parser.add_argument("--bitnet-block-size", type=int, default=1)
+    parser.add_argument("--bitnet-path-window", type=int, default=256)
+    parser.add_argument("--bitnet-rfmoe", action="store_true")
+    parser.add_argument("--bitnet-checkpoint-recurrent", action="store_true")
+    parser.add_argument("--bitnet-recurrent-quantized-matmul", action="store_true")
+    parser.add_argument("--no-span-conditioning", action="store_true")
+    parser.add_argument("--no-adaptive-looping", action="store_true")
+    parser.add_argument("--loop-gate-coef", type=float, default=0.0)
+    parser.add_argument("--loop-gate-warmup-steps", type=int, default=0)
+    parser.add_argument("--capacity-factor", type=float, default=1.5)
+    parser.add_argument("--capacity-anneal-factor", type=float, default=None)
+    parser.add_argument("--capacity-anneal-after", type=float, default=0.25)
+    parser.add_argument("--capacity-buckets", type=float, nargs="+", default=None)
+    parser.add_argument("--mixer", choices=("mamba2", "transformer"), default="mamba2")
+    parser.add_argument("--dtype", choices=("bfloat16", "float16", "float32"), default="bfloat16")
+    parser.add_argument("--mud-eight-bit", action="store_true")
+    parser.add_argument("--mud-momentum-start", type=float, default=0.85)
+    parser.add_argument("--mud-momentum-warmup", type=int, default=0)
+    parser.add_argument("--clion-interval", type=int, default=1)
+    parser.add_argument("--mud-master-dtype", choices=("float32", "float16", "bfloat16"), default="float16")
+    parser.add_argument("--lr", type=float, default=2e-3)
+    parser.add_argument("--save-dir", type=str, default=None)
+    parser.add_argument("--no-compile", action="store_true")
+    args = parser.parse_args()
+
+    cfg = TernaryHNetConfig(
+        stage_dims=tuple(args.stage_dims),
+        encoder_layers=tuple(args.encoder_layers),
+        decoder_layers=tuple(args.decoder_layers),
+        target_ratios=tuple(args.target_ratios),
+        n_layers_main=args.n_layers_main,
+        n_heads_main=args.n_heads_main,
+        capacity_factor=args.capacity_factor,
+        mixer=args.mixer,
+    )
+    dtype = {"bfloat16": mx.bfloat16, "float16": mx.float16, "float32": mx.float32}[args.dtype]
+    main_network = None
+    if args.main_backend == "bitnet":
+        from hnet.mlx_main import MLXBitNetMainNetwork, main_config_for
+
+        main_cfg = main_config_for(
+            cfg,
+            num_loops=args.bitnet_loops,
+            block_size=args.bitnet_block_size,
+            path_window_size=args.bitnet_path_window,
+            use_rfmoe=args.bitnet_rfmoe,
+        )
+        main_network = MLXBitNetMainNetwork(
+            cfg,
+            main_cfg,
+            checkpoint_activations="recurrent" if args.bitnet_checkpoint_recurrent else False,
+            recurrent_quantized_matmul=args.bitnet_recurrent_quantized_matmul,
+            span_conditioning=not args.no_span_conditioning,
+            adaptive_looping=not args.no_adaptive_looping,
+        )
+    model = MLXTernaryHNetModel(cfg, main_network=main_network)
+    model.set_dtype(dtype)
+    mx.eval(model.parameters())
+
+    corpus = ByteCorpus(args.corpus, seq_len=args.seq_len, offset=cfg.offset)
+    train_cfg = HNetTrainingConfig(
+        steps=args.steps,
+        batch_size=args.batch_size,
+        learning_rate=args.lr,
+        mud_eight_bit=args.mud_eight_bit,
+        mud_momentum_start=args.mud_momentum_start,
+        mud_momentum_warmup=args.mud_momentum_warmup,
+        clion_interval=args.clion_interval,
+        mud_master_dtype=args.mud_master_dtype,
+        loop_gate_coef=args.loop_gate_coef,
+        loop_gate_warmup_steps=args.loop_gate_warmup_steps,
+        min_loops=args.bitnet_min_loops,
+        loop_curriculum_ratio=args.bitnet_loop_curriculum_ratio,
+        capacity_anneal_factor=args.capacity_anneal_factor,
+        capacity_anneal_after=args.capacity_anneal_after,
+        capacity_buckets=tuple(args.capacity_buckets) if args.capacity_buckets else None,
+        compile_step=not args.no_compile,
+    )
+    trainer = MLXHNetTrainer(model, corpus, train_cfg)
+    trainer.train()
+    if args.save_dir:
+        trainer.save(args.save_dir)
+
+
+if __name__ == "__main__":
+    main()

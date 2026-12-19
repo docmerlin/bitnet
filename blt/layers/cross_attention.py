@@ -56,10 +56,44 @@ class TernaryCrossAttention(nn.Module):
     def project_kv(self, key_value: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """K/V of frozen latents, reusable across draft queries."""
         batch_size, kv_len, _ = key_value.shape
-        normed = self.kv_norm(key_value)
-        k = self.k_proj(normed).view(batch_size, kv_len, self.num_heads, self.head_dim).transpose(1, 2)
-        v = self.v_proj(normed).view(batch_size, kv_len, self.num_heads, self.head_dim).transpose(1, 2)
+        prepared = self.k_proj.prepare_input(self.kv_norm(key_value))
+        k = self.k_proj.forward_prepared(prepared).view(batch_size, kv_len, self.num_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj.forward_prepared(prepared).view(batch_size, kv_len, self.num_heads, self.head_dim).transpose(1, 2)
         return k, v
+
+    def forward_patch_slots(
+        self,
+        query: torch.Tensor,
+        key_value: torch.Tensor,
+        patch_ids: torch.Tensor,
+        *,
+        num_patches: int,
+        k_slots: int,
+        valid: torch.Tensor | None = None,
+        projected_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        """O(B*L*k) exact decoder cross-attention over each byte's ``k_slots`` patch keys."""
+        batch_size, query_len, _ = query.shape
+        q = self.q_proj(self.query_norm(query)).view(batch_size, query_len, self.num_heads, self.head_dim).transpose(1, 2)
+        k, v = self.project_kv(key_value) if projected_kv is None else projected_kv
+        k = k.view(batch_size, self.num_heads, num_patches, k_slots, self.head_dim)
+        v = v.view(batch_size, self.num_heads, num_patches, k_slots, self.head_dim)
+        safe_ids = patch_ids.clamp(0, max(num_patches - 1, 0))
+        gather_idx = safe_ids[:, None, :, None, None].expand(
+            batch_size, self.num_heads, query_len, k_slots, self.head_dim
+        )
+        k_sel = k.gather(2, gather_idx)
+        v_sel = v.gather(2, gather_idx)
+        scores = (q.unsqueeze(-2) * k_sel).sum(dim=-1) * (self.head_dim ** -0.5)
+        weights = torch.softmax(scores.float(), dim=-1).to(v_sel.dtype)
+        if self.training and self.dropout > 0.0:
+            weights = F.dropout(weights, p=self.dropout, training=True)
+        context = (weights.unsqueeze(-1) * v_sel).sum(dim=-2)
+        if valid is not None:
+            context = context.masked_fill(~valid[:, None, :, None], 0.0)
+        context = context.transpose(1, 2).contiguous().view(batch_size, query_len, self.hidden_dim)
+        residual = self.residual_proj(query) if self.residual_proj is not None else query
+        return residual + self.out_proj(context)
 
     def forward(
         self,

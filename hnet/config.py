@@ -1,0 +1,209 @@
+"""Configuration for the ternary H-Net (Dynamic Chunking) stack.
+
+Implements the multi-stage recursive H-Net architecture from:
+  "Dynamic Chunking for End-to-End Hierarchical Sequence Modeling"
+  (Hwang, Wang, Gu — arXiv:2507.07955, July 2025; ICLR 2026).
+
+Vocabulary layout matches :class:`blt.config.TernaryBLTConfig` (offset=4,
+256 raw bytes + BOE/BOS/EOS/BPE) so :class:`blt.mlx_data.ByteCorpus` and raw
+byte pipelines work as drop-in data sources.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(slots=True)
+class TernaryHNetConfig:
+    """Configuration for a 1-stage or multi-stage ternary H-Net model.
+
+    For an ``S``-stage H-Net (``S = len(target_ratios) >= 1``):
+    - ``stage_dims`` has length ``S + 1``: ``(d_0, d_1, ..., d_S)`` where
+      ``d_0`` is the byte-level width and ``d_S`` is the innermost main
+      network width (with ``d_0 <= d_1 <= ... <= d_S``).
+    - ``encoder_layers`` and ``decoder_layers`` each have length ``S``, giving
+      the isotropic layer depth of stage ``s``'s encoder and decoder.
+    - ``target_ratios`` has length ``S``, giving each stage's target
+      downsampling factor ``N_s > 1`` for the auxiliary ratio loss.
+    """
+
+    # Byte vocabulary layout (matches BLT so ByteCorpus is drop-in compatible).
+    byte_vocab_size: int = 256
+    offset: int = 4
+    boe_id: int = 0
+    bos_id: int = 1
+    eos_id: int = 2
+    bpe_id: int = 3
+    pad_id: int = -1
+
+    # Hierarchical stage dimensions: (d_stage_0, ..., d_main).
+    stage_dims: tuple[int, ...] = (256, 512)
+    encoder_layers: tuple[int, ...] = (4,)
+    decoder_layers: tuple[int, ...] = (4,)
+    target_ratios: tuple[float, ...] = (4.5,)
+
+    # Isotropic encoder/decoder mixer type:
+    # - "mamba2": O(L) chunked State Space Duality (SSD) + causal depthwise conv
+    #   (faithful to arXiv:2507.07955; O(1) constant-memory streaming decode).
+    # - "transformer": local-window ternary RoPE + SwiGLU transformer blocks.
+    mixer: str = "mamba2"
+    mamba_d_state: int = 32
+    mamba_d_conv: int = 4
+    mamba_expand: int = 2
+    mamba_head_dim: int = 64
+    mamba_chunk_size: int = 64
+
+    # Stage attention settings (used when mixer == "transformer").
+    stage_heads: tuple[int, ...] | None = None
+    local_window: int | None = 128
+
+    # Innermost main network (Global Transformer over compressed chunks).
+    n_layers_main: int = 8
+    n_heads_main: int = 8
+    ffn_multiplier_main: float = 4.0
+    ffn_multiplier_stage: float = 2.0
+
+    dropout: float = 0.0
+    rope_theta: float = 10000.0
+
+    # Dynamic Chunking (DC) hyperparameters.
+    ratio_loss_weight: float = 0.03
+    # Static chunk capacity multiplier for mx.compile-friendly fixed-shape
+    # chunking: M_max = min(L, align(ceil(L * capacity_factor / N), align_to)).
+    # Set to None to use exact dynamic chunk counts (eager mode).
+    capacity_factor: float | None = 1.5
+    capacity_align: int = 16
+    router_eps: float = 1e-6
+
+    # Ternary quantization (matches BLT/BitNet conventions).
+    use_hadamard: bool = True
+    mid_fixed_scale: float | None = None
+
+    # Optional byte-level Multi-Token Prediction heads.
+    mtp_depth: int = 0
+
+    def __post_init__(self) -> None:
+        if self.byte_vocab_size <= 0:
+            raise ValueError("byte_vocab_size must be positive")
+        if self.offset <= 0:
+            raise ValueError("offset must be positive")
+        if self.pad_id < -1:
+            raise ValueError("pad_id must be -1 or a non-negative token id")
+        if 0 <= self.pad_id < self.offset + self.byte_vocab_size:
+            raise ValueError("pad_id must be -1 or outside the base byte vocabulary")
+
+        stage_dims = tuple(int(d) for d in self.stage_dims)
+        encoder_layers = tuple(int(n) for n in self.encoder_layers)
+        decoder_layers = tuple(int(n) for n in self.decoder_layers)
+        target_ratios = tuple(float(r) for r in self.target_ratios)
+        object.__setattr__(self, "stage_dims", stage_dims)
+        object.__setattr__(self, "encoder_layers", encoder_layers)
+        object.__setattr__(self, "decoder_layers", decoder_layers)
+        object.__setattr__(self, "target_ratios", target_ratios)
+
+        num_stages = len(target_ratios)
+        if num_stages < 1:
+            raise ValueError("H-Net requires at least one dynamic chunking stage")
+        if len(stage_dims) != num_stages + 1:
+            raise ValueError(
+                f"stage_dims length ({len(stage_dims)}) must equal len(target_ratios) + 1 ({num_stages + 1})"
+            )
+        if len(encoder_layers) != num_stages or len(decoder_layers) != num_stages:
+            raise ValueError("encoder_layers and decoder_layers must match len(target_ratios)")
+        for idx, dim in enumerate(stage_dims):
+            if dim <= 0:
+                raise ValueError(f"stage_dims[{idx}] must be positive")
+            if idx > 0 and dim < stage_dims[idx - 1]:
+                raise ValueError(
+                    f"stage_dims must be non-decreasing for pad_dimension expansion: {stage_dims}"
+                )
+        for idx, ratio in enumerate(target_ratios):
+            if ratio <= 1.0:
+                raise ValueError(f"target_ratios[{idx}] must be > 1.0, got {ratio}")
+        for idx, (enc, dec) in enumerate(zip(encoder_layers, decoder_layers)):
+            if enc < 0 or dec < 0:
+                raise ValueError(f"stage {idx} encoder/decoder layer counts must be non-negative")
+
+        if self.mixer not in ("mamba2", "transformer"):
+            raise ValueError(f"unsupported mixer: {self.mixer!r} (expected 'mamba2' or 'transformer')")
+        if self.mamba_d_state <= 0 or self.mamba_d_conv < 1 or self.mamba_expand < 1:
+            raise ValueError("mamba_d_state, mamba_d_conv, and mamba_expand must be positive")
+        if self.mamba_head_dim <= 0 or self.mamba_chunk_size <= 0:
+            raise ValueError("mamba_head_dim and mamba_chunk_size must be positive")
+        if self.mixer == "mamba2":
+            for idx, dim in enumerate(stage_dims[:-1]):
+                d_inner = dim * self.mamba_expand
+                if d_inner % self.mamba_head_dim != 0:
+                    raise ValueError(
+                        f"stage {idx} d_inner ({d_inner}) must be divisible by mamba_head_dim ({self.mamba_head_dim})"
+                    )
+        if self.stage_heads is None:
+            resolved_heads = tuple(max(d // 64, 1) for d in stage_dims[:-1])
+            object.__setattr__(self, "stage_heads", resolved_heads)
+        else:
+            resolved_heads = tuple(int(h) for h in self.stage_heads)
+            if len(resolved_heads) != num_stages:
+                raise ValueError("stage_heads length must match len(target_ratios)")
+            object.__setattr__(self, "stage_heads", resolved_heads)
+        if self.mixer == "transformer":
+            for idx, (dim, heads) in enumerate(zip(stage_dims[:-1], self.stage_heads)):
+                self._validate_attn_dim(dim, heads, f"stage_{idx}")
+        if self.local_window is not None and self.local_window <= 0:
+            raise ValueError("local_window must be positive or None")
+
+        if self.n_layers_main < 0:
+            raise ValueError("n_layers_main must be non-negative")
+        self._validate_attn_dim(stage_dims[-1], self.n_heads_main, "main")
+
+        if self.ratio_loss_weight < 0.0:
+            raise ValueError("ratio_loss_weight must be non-negative")
+        if self.capacity_factor is not None and self.capacity_factor < 1.0:
+            raise ValueError("capacity_factor must be >= 1.0 or None")
+        if self.capacity_align <= 0:
+            raise ValueError("capacity_align must be positive")
+        if self.mid_fixed_scale is not None and self.mid_fixed_scale <= 0:
+            raise ValueError("mid_fixed_scale must be positive")
+        if self.mtp_depth < 0:
+            raise ValueError("mtp_depth must be non-negative")
+
+    @staticmethod
+    def _validate_attn_dim(dim: int, num_heads: int, name: str) -> None:
+        if num_heads <= 0 or dim % num_heads != 0:
+            raise ValueError(f"{name} dim ({dim}) must be divisible by num_heads ({num_heads})")
+        if (dim // num_heads) % 2 != 0:
+            raise ValueError(f"{name} head_dim ({dim // num_heads}) must be even for RoPE")
+
+    @property
+    def num_stages(self) -> int:
+        return len(self.target_ratios)
+
+    @property
+    def byte_dim(self) -> int:
+        return self.stage_dims[0]
+
+    @property
+    def main_dim(self) -> int:
+        return self.stage_dims[-1]
+
+    @property
+    def vocab_size(self) -> int:
+        base_vocab_size = self.offset + self.byte_vocab_size
+        if self.pad_id >= 0:
+            return max(base_vocab_size, self.pad_id + 1)
+        return base_vocab_size
+
+    def chunk_capacity(self, seq_len: int, stage_idx: int) -> int | None:
+        """Static chunk capacity for ``mx.compile`` at ``stage_idx``, or None for dynamic."""
+        if self.capacity_factor is None:
+            return None
+        ratio = self.target_ratios[stage_idx]
+        raw = max(1, int((seq_len * self.capacity_factor + ratio - 1e-6) // ratio) + 1)
+        align = self.capacity_align
+        aligned = ((raw + align - 1) // align) * align
+        return min(seq_len, max(1, aligned))
+
+    def byte_to_token_id(self, value: int) -> int:
+        if value < 0 or value >= self.byte_vocab_size:
+            raise ValueError(f"byte value out of range: {value}")
+        return value + self.offset

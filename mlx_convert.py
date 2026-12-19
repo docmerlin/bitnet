@@ -68,6 +68,10 @@ def mlx_config_from_pytorch(values: dict) -> MLXBitNetConfig:
         mtp_depth=source.mtp_depth,
         attn_res_mode=getattr(source, "attn_res_mode", "kimi"),
         attn_res_group_size=getattr(source, "attn_res_group_size", None),
+        norm_type=getattr(source, "norm_type", "rms"),
+        dyt_alpha_init=float(getattr(source, "dyt_alpha_init", 0.5)),
+        skip_first_prelude_mlp=bool(getattr(source, "skip_first_prelude_mlp", False)),
+        skip_first_prelude_attn=bool(getattr(source, "skip_first_prelude_attn", False)),
     )
 
 
@@ -75,7 +79,11 @@ def map_pytorch_key(key: str) -> tuple[str | None, bool]:
     top_level = {
         "embed_tokens.weight": "embedding.weight",
         "subln.weight": "subln.weight",
+        "subln.alpha": "subln.alpha",
+        "subln.bias": "subln.bias",
         "norm.weight": "norm.weight",
+        "norm.alpha": "norm.alpha",
+        "norm.bias": "norm.bias",
     }
     if key in top_level:
         return top_level[key], False
@@ -87,9 +95,9 @@ def map_pytorch_key(key: str) -> tuple[str | None, bool]:
     if key.startswith("loop_hc."):
         return key, False
 
-    mtp = re.fullmatch(r"mtp_transforms\.(\d+)\.(\d+)\.weight", key)
+    mtp = re.fullmatch(r"mtp_transforms\.(\d+)\.(\d+)\.(weight|alpha|bias)", key)
     if mtp:
-        return f"mtp_transforms.{mtp.group(1)}.layers.{mtp.group(2)}.weight", False
+        return f"mtp_transforms.{mtp.group(1)}.layers.{mtp.group(2)}.{mtp.group(3)}", False
 
     layer = re.fullmatch(r"layers\.(\d+)\.(.+)", key)
     if not layer:
@@ -99,15 +107,27 @@ def map_pytorch_key(key: str) -> tuple[str | None, bool]:
     direct = {
         "gate": "attn_gate",
         "attn_norm.weight": "attn_norm.weight",
+        "attn_norm.alpha": "attn_norm.alpha",
+        "attn_norm.bias": "attn_norm.bias",
         "mlp_norm.weight": "mlp_norm.weight",
+        "mlp_norm.alpha": "mlp_norm.alpha",
+        "mlp_norm.bias": "mlp_norm.bias",
         "attn_res.scale": "attn_scale",
         "attn_res.norm.weight": "attn_post.weight",
+        "attn_res.norm.alpha": "attn_post.alpha",
+        "attn_res.norm.bias": "attn_post.bias",
         "mlp_res.scale": "mlp_scale",
         "mlp_res.norm.weight": "mlp_post.weight",
+        "mlp_res.norm.alpha": "mlp_post.alpha",
+        "mlp_res.norm.bias": "mlp_post.bias",
         "attn_res_mix.proj.weight": "attn_res_mix.proj.weight",
         "attn_res_mix.norm.weight": "attn_res_mix.norm.weight",
+        "attn_res_mix.norm.alpha": "attn_res_mix.norm.alpha",
+        "attn_res_mix.norm.bias": "attn_res_mix.norm.bias",
         "mlp_res_mix.proj.weight": "mlp_res_mix.proj.weight",
         "mlp_res_mix.norm.weight": "mlp_res_mix.norm.weight",
+        "mlp_res_mix.norm.alpha": "mlp_res_mix.norm.alpha",
+        "mlp_res_mix.norm.bias": "mlp_res_mix.norm.bias",
         "ffn_up.weight": "up.weight",
         "ffn_mid.weight": "mid.weight",
         "ffn_down.weight": "down.weight",
@@ -191,6 +211,11 @@ def _pytorch_parameter_groups(
         ".engram.embedding.weight",
         "loop_hc.loop_embed.weight",
     )
+    non_mud = (
+        ".path_conv_weight",
+        ".attn_res_mix.proj.weight",
+        ".mlp_res_mix.proj.weight",
+    )
     tied_head = "lm_head.weight" in model_state and torch.equal(
         model_state["lm_head.weight"], model_state["embed_tokens.weight"]
     )
@@ -202,7 +227,9 @@ def _pytorch_parameter_groups(
     mud = [
         name
         for name in names
-        if model_state[name].ndim == 2 and not any(name == item or name.endswith(item) for item in embeddings)
+        if model_state[name].ndim == 2
+        and not any(name == item or name.endswith(item) for item in embeddings)
+        and not any(name == item.lstrip(".") or name.endswith(item) for item in non_mud)
     ]
     fallback = [name for name in names if name not in mud]
     return mud, fallback
@@ -234,6 +261,7 @@ def _optimizer_from_pytorch(
         weight_decay=mud_group["weight_decay"],
         momentum=mud_group["momentum"],
         passes=mud_group["passes"],
+        block_size=mud_group.get("block_size"),
         betas=tuple(lion_group["betas"]),
         eight_bit=lion_group["eight_bit"],
     )

@@ -75,15 +75,18 @@ class LoopHyperConnection(nn.Module):
         n = self.num_streams
         # σ(b) ≈ 1/n  ⇒  b = log((1/n) / (1 - 1/n)) = -log(n - 1)
         pre_bias = float(-torch.log(torch.tensor(float(n - 1))))
+        # Tiny deterministic per-stream offsets break exact 4-stream gradient
+        # symmetry at step 0 while staying firmly in the identity-friendly regime.
+        symmetry_break = torch.linspace(-0.015, 0.015, steps=n)
         with torch.no_grad():
             self.w_pre.weight.zero_()
-            self.w_pre.bias.fill_(pre_bias)
+            self.w_pre.bias.copy_(pre_bias + symmetry_break)
             # H_post = 2·σ(·): bias so σ≈0 → post≈0 (no write at init).
             self.w_post.weight.zero_()
-            self.w_post.bias.fill_(-3.0)
+            self.w_post.bias.copy_(-3.0 + symmetry_break)
             # H_res diagonal ≈ 1: σ large → identity residual on each stream.
             self.w_res.weight.zero_()
-            self.w_res.bias.fill_(3.0)
+            self.w_res.bias.copy_(3.0 + symmetry_break)
             self.loop_embed.weight.zero_()
 
     def expand(self, x: torch.Tensor) -> torch.Tensor:
@@ -111,9 +114,10 @@ class LoopHyperConnection(nn.Module):
             raise ValueError(f"bad stream tensor shape {tuple(y.shape)}")
 
         z = self.norm(y.reshape(bsz, seq_len, n * width))
-        h_pre = torch.sigmoid(self.alpha_pre * self.w_pre(z))
-        h_post = 2.0 * torch.sigmoid(self.alpha_post * self.w_post(z))
-        h_res = torch.sigmoid(self.alpha_res * self.w_res(z))  # diagonal entries
+        # Hyperloop: alpha scales the linear projection W z, not the static bias b.
+        h_pre = torch.sigmoid(self.alpha_pre * (z @ self.w_pre.weight.t()) + self.w_pre.bias)
+        h_post = 2.0 * torch.sigmoid(self.alpha_post * (z @ self.w_post.weight.t()) + self.w_post.bias)
+        h_res = torch.sigmoid(self.alpha_res * (z @ self.w_res.weight.t()) + self.w_res.bias)  # diagonal entries
 
         # H_pre · Y : weighted sum over streams.
         x_in = (h_pre.unsqueeze(-1) * y).sum(dim=2)

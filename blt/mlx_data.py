@@ -57,9 +57,9 @@ class ByteCorpus:
             path = Path(path)
             if not path.is_file():
                 raise FileNotFoundError(f"corpus file not found: {path}")
+            if path.stat().st_size < seq_len:
+                continue  # too short (or empty) to yield even one sequence
             data = np.memmap(path, dtype=np.uint8, mode="r")
-            if data.size < seq_len:
-                continue  # too short to yield even one sequence
             # Index into self._files, which skips files that were too short.
             nseq = (data.size - seq_len) // self.stride + 1
             self._files.append(data)

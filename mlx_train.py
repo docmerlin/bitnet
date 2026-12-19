@@ -36,6 +36,7 @@ from utils import replace_with_symlink
 
 
 _MEMORY_STATE_NAMES = (".memory_m", ".memory_z", ".memory_initialized")
+_RFMOE_RUNTIME_STATE_NAMES = (".last_gate", ".last_usage", ".last_density")
 # Retired mix/level arrays from the old activation-quant ramp. New models do
 # not store them; skip the names so old checkpoints still load and new files
 # do not keep leftover keys.
@@ -45,7 +46,17 @@ _RUNTIME_QUANT_NAMES = (
     ".weight_mix_value",
     ".activation_mix_value",
 )
-_EXCLUDED_STATE_NAMES = _MEMORY_STATE_NAMES + _RUNTIME_QUANT_NAMES
+_KIMI_LEGACY_SANDWICH_NAMES = (
+    ".attn_post.weight",
+    ".attn_post.alpha",
+    ".attn_post.bias",
+    ".attn_scale",
+    ".mlp_post.weight",
+    ".mlp_post.alpha",
+    ".mlp_post.bias",
+    ".mlp_scale",
+)
+_EXCLUDED_STATE_NAMES = _MEMORY_STATE_NAMES + _RFMOE_RUNTIME_STATE_NAMES + _RUNTIME_QUANT_NAMES
 
 
 #: Config fields this repo has removed. A checkpoint written before the removal
@@ -321,7 +332,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--lion-beta2", type=float, default=0.98)
     parser.add_argument("--no-optimizer-8bit", action="store_true")
     parser.add_argument("--cmud-momentum-8bit", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--cmud-master-dtype", choices=("float32", "bfloat16"), default="bfloat16")
+    parser.add_argument("--cmud-master-dtype", choices=("float32", "float16", "bfloat16"), default="float16")
     parser.add_argument("--weight-decay", type=float, default=0.01)
     parser.add_argument(
         "--cautious-weight-decay",
@@ -664,7 +675,10 @@ def create_dblock_gradient_step(
             log_z = mx.logsumexp(train_logits.astype(mx.float32), axis=-1)
             loss = loss + z_loss_coef * mx.sum(mx.square(log_z) * valid) / mx.maximum(mx.sum(valid), 1)
         if model.config.use_rfmoe:
-            density, locality, diversity, _ = model.rfmoe_aux_losses(rfmoe_s, rfmoe_alpha)
+            layer_range = model.config.dblock_layer_ranges()[block_id]
+            density, locality, diversity, _ = model.rfmoe_aux_losses(
+                rfmoe_s, rfmoe_alpha, layer_range=layer_range
+            )
             loss = loss + density_lam * density
             loss = loss + locality_coef * locality + diversity_coef * diversity
         return loss
@@ -777,6 +791,7 @@ def save_checkpoint(
     name: str,
     training_args: dict | None = None,
     stream_state: dict | None = None,
+    dblock_rng_state: list | None = None,
 ) -> Path:
     checkpoint_dir = output_dir / "checkpoints"
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
@@ -793,6 +808,7 @@ def save_checkpoint(
         "optimizer_config": optimizer.checkpoint_config() if isinstance(optimizer, CMUD) else None,
         "training_args": training_args,
         "stream_state": stream_state,
+        "dblock_rng_state": dblock_rng_state,
         "mlx_random_state": [value.tolist() for value in mx.random.state],
     }
     # Serialize each artifact once and never write through an existing alias.
@@ -874,10 +890,12 @@ def load_checkpoint(path: Path, model: MLXBitNet, optimizer: optim.Optimizer) ->
     path = path.resolve()
     parameters = dict(tree_flatten(model.parameters()))
     expected = {key for key in parameters if not key.endswith(_EXCLUDED_STATE_NAMES)}
+    is_kimi = model.config.attn_res_mode == "kimi"
     loaded = {
         key: value
         for key, value in mx.load(str(path)).items()
         if not key.endswith(_EXCLUDED_STATE_NAMES)
+        and not (is_kimi and key.endswith(_KIMI_LEGACY_SANDWICH_NAMES))
     }
     missing = expected - loaded.keys()
     unexpected = loaded.keys() - expected
@@ -984,7 +1002,7 @@ def build_validation_batches(tokenizer, args) -> list[tuple[mx.array, mx.array, 
         return []
 
 
-def evaluate(model: MLXBitNet, batches) -> dict[str, float]:
+def evaluate(model: MLXBitNet, batches, *, num_loops: int | None = None) -> dict[str, float]:
     if not batches:
         return {}
     model.eval()
@@ -994,7 +1012,7 @@ def evaluate(model: MLXBitNet, batches) -> dict[str, float]:
     mtp_agreement = [0.0] * model.config.mtp_depth
     mtp_counts = [0.0] * model.config.mtp_depth
     for inputs, targets, segments, label_segments in batches:
-        output = model(inputs, segments, return_mtp=model.config.mtp_depth > 0)
+        output = model(inputs, segments, return_mtp=model.config.mtp_depth > 0, num_loops=num_loops)
         logits, depth_logits = output if model.config.mtp_depth > 0 else (output, [])
         loss = _masked_ce(logits, targets, segments == label_segments)
         depth_metrics = []
@@ -1032,7 +1050,8 @@ def evaluate(model: MLXBitNet, batches) -> dict[str, float]:
 
 def evaluate_dblock(model: MLXBitNet, batches) -> dict[str, float]:
     """Unweighted next-token denoise-CE, each block at its own interval's
-    geometric-mid σ. Not AR perplexity (paper §5.4: not ELBO-derived)."""
+    equi-probability median σ using deterministic per-block RNG keys so eval
+    neither adds noise nor perturbs the global training RNG state."""
     if not batches:
         return {}
     model.eval()
@@ -1041,15 +1060,18 @@ def evaluate_dblock(model: MLXBitNet, batches) -> dict[str, float]:
     per_block = []
     for block_id in range(model.config.dblock_blocks):
         lo, hi = schedule.interval(block_id)
-        sigma = math.sqrt(lo * hi)
+        q_lo = schedule._q_of_log_sigma(math.log(lo))
+        q_hi = schedule._q_of_log_sigma(math.log(hi))
+        sigma = float(min(max(schedule._sigma_of_q(0.5 * (q_lo + q_hi)), lo), hi))
         losses = []
-        for inputs, targets, segments, label_segments in batches:
+        for batch_index, (inputs, targets, segments, label_segments) in enumerate(batches):
+            key = mx.random.key(block_id * 100_003 + batch_index)
             logits = model.dblock_logits(
                 inputs,
                 targets,
                 segments,
                 mx.full((inputs.shape[0],), sigma),
-                mx.random.normal((*inputs.shape, hidden)),
+                mx.random.normal((*inputs.shape, hidden), key=key),
                 block_id=block_id,
             )
             loss = _masked_ce(logits, targets, segments == label_segments)
@@ -1267,6 +1289,9 @@ def main() -> None:
     print(f"Model parameters: {parameters / 1e6:.2f}M")
     print(f"Effective depth: {config.effective_depth}")
     dblock_rng = random.Random(args.seed)
+    if args.resume_from and saved and saved.get("dblock_rng_state") is not None:
+        raw = saved["dblock_rng_state"]
+        dblock_rng.setstate((raw[0], tuple(raw[1]), raw[2]))
     dblock_schedule = config.noise_schedule() if config.train_mode == "dblock" else None
     if config.train_mode == "dblock":
         print(
@@ -1318,22 +1343,41 @@ def main() -> None:
     checkpoint_scope = args.gradient_checkpoint_scope if args.gradient_checkpointing else False
     profile_totals = {"data": 0.0, "forward_backward": 0.0, "mud": 0.0, "sync_wait": 0.0}
     profile_steps = 0
-    apply_full, apply_mud_only, state = create_apply_step(
-        model,
-        optimizer,
-        grad_clip=args.grad_clip,
-        compile_step=args.compile,
-    )
+    # Key compiled apply closures by dblock block_id so mx.compile does not
+    # re-trace the optimizer graph on 75% of steps when pruned blocks change.
+    if config.train_mode == "dblock" and config.dblock_blocks > 1:
+        apply_by_block = {
+            block_id: create_apply_step(
+                model,
+                optimizer,
+                grad_clip=args.grad_clip,
+                compile_step=args.compile,
+            )[:2]
+            for block_id in range(config.dblock_blocks)
+        }
+        apply_full = apply_mud_only = None
+    else:
+        apply_by_block = None
+        apply_full, apply_mud_only, _ = create_apply_step(
+            model,
+            optimizer,
+            grad_clip=args.grad_clip,
+            compile_step=args.compile,
+        )
+    active_shape_key = None
     for step in range(trainer_state["step"] + 1, total_steps + 1):
         progress = trainer_state["tokens_processed"] / max(args.total_tokens, 1)
-        loop_fraction = min(max(
-            (progress - args.loop_curriculum_start_ratio)
-            / max(args.loop_curriculum_ratio - args.loop_curriculum_start_ratio, 1e-8),
-            0.0,
-        ), 1.0)
-        active_loops = config.num_loops if args.loop_curriculum_ratio <= 0 else round(
-            args.min_num_loops + loop_fraction * (config.num_loops - args.min_num_loops)
-        )
+        if args.loop_curriculum_ratio <= 0 or progress >= args.loop_curriculum_ratio:
+            active_loops = config.num_loops
+        else:
+            loop_fraction = min(max(
+                (progress - args.loop_curriculum_start_ratio)
+                / max(args.loop_curriculum_ratio - args.loop_curriculum_start_ratio, 1e-8),
+                0.0,
+            ), 1.0)
+            active_loops = round(
+                args.min_num_loops + loop_fraction * (config.num_loops - args.min_num_loops)
+            )
         if config.train_mode == "dblock":
             active_loops = 1
         active_blocks = round(scheduled_value(
@@ -1370,6 +1414,17 @@ def main() -> None:
             active_seq,
             active_blocks,
         )
+        shape_key = (
+            active_loops,
+            active_blocks,
+            active_batch,
+            active_seq,
+            model.recurrent_quantized_matmul,
+        )
+        if shape_key != active_shape_key:
+            # Evict superseded curriculum shapes so stale compiled graphs do not accumulate.
+            gradient_steps.clear()
+            active_shape_key = shape_key
         if config.train_mode == "dblock":
             for block_id in range(config.dblock_blocks):
                 key = (
@@ -1456,7 +1511,7 @@ def main() -> None:
                     [
                         mx.array(sigmas, dtype=mx.float32),
                         eps,
-                        mx.array([dblock_schedule.weight(sigma) for sigma in sigmas], dtype=mx.float32),
+                        mx.array([dblock_schedule.ce_weight(sigma) for sigma in sigmas], dtype=mx.float32),
                     ]
                 )
             elif config.mtp_depth > 0 and args.mtp_loss_coef > 0:
@@ -1465,12 +1520,25 @@ def main() -> None:
             if args.profile_phases:
                 phase_started = time.perf_counter()
             loss, gradients = gradient_step(*gradient_args)
-            hard_density = model.rfmoe_aux_losses(rf_s, rf_alpha)[3]
+            hard_density = None
+            if config.use_rfmoe:
+                active_blocks_slice = (
+                    model.blocks[slice(*config.dblock_layer_ranges()[dblock_block_id])]
+                    if config.train_mode == "dblock"
+                    else model.blocks
+                )
+                densities = [b.moe.last_density for b in active_blocks_slice if b.moe is not None]
+                hard_density = mx.mean(mx.stack(densities)) if densities else mx.array(0.0)
             next_accumulated_gradients = accumulate_gradients(accumulated_gradients, gradients)
             if args.profile_phases:
                 sync_started = time.perf_counter()
+            eval_targets = (
+                (loss, next_accumulated_gradients, hard_density, model.state)
+                if hard_density is not None
+                else (loss, next_accumulated_gradients, model.state)
+            )
             try:
-                mx.eval(loss, next_accumulated_gradients, hard_density, model.state)
+                mx.eval(*eval_targets)
             except RuntimeError as error:
                 if not gradient_is_compiled or "exhausted the available argument buffers" not in str(error):
                     raise
@@ -1505,14 +1573,27 @@ def main() -> None:
                 gradient_steps[key] = (gradient_step, False)
                 gradient_is_compiled = False
                 loss, gradients = gradient_step(*gradient_args)
-                hard_density = model.rfmoe_aux_losses(rf_s, rf_alpha)[3]
+                if config.use_rfmoe:
+                    active_blocks_slice = (
+                        model.blocks[slice(*config.dblock_layer_ranges()[dblock_block_id])]
+                        if config.train_mode == "dblock"
+                        else model.blocks
+                    )
+                    densities = [b.moe.last_density for b in active_blocks_slice if b.moe is not None]
+                    hard_density = mx.mean(mx.stack(densities)) if densities else mx.array(0.0)
                 next_accumulated_gradients = accumulate_gradients(accumulated_gradients, gradients)
-                mx.eval(loss, next_accumulated_gradients, hard_density, model.state)
+                eval_targets = (
+                    (loss, next_accumulated_gradients, hard_density, model.state)
+                    if hard_density is not None
+                    else (loss, next_accumulated_gradients, model.state)
+                )
+                mx.eval(*eval_targets)
             if args.profile_phases:
                 profile_totals["forward_backward"] += time.perf_counter() - phase_started
                 profile_totals["sync_wait"] += time.perf_counter() - sync_started
             losses.append(float(loss.item()))
-            hard_densities.append(float(hard_density.item()))
+            if hard_density is not None:
+                hard_densities.append(float(hard_density.item()))
             accumulated_gradients = next_accumulated_gradients
         if args.profile_phases:
             phase_started = time.perf_counter()
@@ -1533,10 +1614,13 @@ def main() -> None:
             mud_mom = args.mud_momentum
         # R39: C-Lion every N steps (interval 1 = always). MUD always applies.
         apply_args = (accumulated_gradients, mx.array(multiplier), mx.array(mud_mom))
+        step_apply_full, step_apply_mud_only = (
+            apply_by_block[dblock_block_id] if apply_by_block is not None else (apply_full, apply_mud_only)
+        )
         if isinstance(optimizer, CMUD) and not optimizer.should_update_clion(step - 1):
-            grad_norm = apply_mud_only(*apply_args)
+            grad_norm = step_apply_mud_only(*apply_args)
         else:
-            grad_norm = apply_full(*apply_args)
+            grad_norm = step_apply_full(*apply_args)
         if args.profile_phases:
             sync_started = time.perf_counter()
         mx.eval(model.state, optimizer.state, grad_norm)
@@ -1592,7 +1676,7 @@ def main() -> None:
             validation = (
                 evaluate_dblock(model, validation_batches)
                 if config.train_mode == "dblock"
-                else evaluate(model, validation_batches)
+                else evaluate(model, validation_batches, num_loops=active_loops)
             )
             if args.profile_phases and validation:
                 validation["profile_validation_seconds"] = time.perf_counter() - validation_started
@@ -1610,6 +1694,7 @@ def main() -> None:
             print(" | ".join(f"{key}={value}" for key, value in validation.items()))
             if validation and validation["val_loss"] < trainer_state["best_val_loss"]:
                 trainer_state["best_val_loss"] = validation["val_loss"]
+                rng_state = dblock_rng.getstate()
                 save_checkpoint(
                     output_dir,
                     model,
@@ -1619,9 +1704,11 @@ def main() -> None:
                     "best",
                     vars(args),
                     current_stream_state(),
+                    dblock_rng_state=[rng_state[0], list(rng_state[1]), rng_state[2]],
                 )
         if args.save_interval > 0 and step % args.save_interval == 0:
             stream_state = current_stream_state()
+            rng_state = dblock_rng.getstate()
             path = save_checkpoint(
                 output_dir,
                 model,
@@ -1631,10 +1718,12 @@ def main() -> None:
                 f"step_{step:07d}",
                 vars(args),
                 stream_state,
+                dblock_rng_state=[rng_state[0], list(rng_state[1]), rng_state[2]],
             )
             alias_checkpoint(output_dir, f"step_{step:07d}", "last")
             print(f"Saved checkpoint to {path}")
 
+    rng_state = dblock_rng.getstate()
     final_path = save_checkpoint(
         output_dir,
         model,
@@ -1644,6 +1733,7 @@ def main() -> None:
         "final",
         vars(args),
         current_stream_state(),
+        dblock_rng_state=[rng_state[0], list(rng_state[1]), rng_state[2]],
     )
     wall_time = time.perf_counter() - started
     print(f"Training complete in {wall_time:.1f}s. Final checkpoint: {final_path}")

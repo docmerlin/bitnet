@@ -1,0 +1,431 @@
+"""BitLoom adapter: the looped MLXBitNet stack wired as H-Net's main network.
+
+H-Net's innermost main network is a causal sequence model over dynamically
+chunked latents, which is exactly what :class:`mlx_model.MLXBitNet` is once
+driven via ``inputs_embeds`` instead of token ids. This adapter mirrors
+:mod:`blt.mlx_global` and exposes :class:`mlx_model.MLXBitNet` under the
+interface :class:`hnet.mlx_model.MLXHNetStage` expects:
+
+- ``__call__(chunk_states, attention_mask=..., chunk_probs=..., prev_spans=...)``
+  for compiled training
+- ``prefill(chunk_states, chunk_probs=..., prev_spans=...) -> (latents, cache)``
+  and ``step(chunk_step, cache, chunk_probs=..., prev_spans=...) -> (latents, cache)``
+  for O(1) streaming decode
+
+BitLoom synergies (both strictly causal and streaming-exact):
+- **Span-aware chunk conditioning** (``span_conditioning=True``): injects a
+  zero-initialized residual MLP over ``(log1p(prev_span), surprise)`` where
+  ``prev_span`` is the elapsed bytes since the previous boundary and
+  ``surprise = clip(2 * (p_t - 0.5), 0, 1)``.
+- **Surprise-gated adaptive looping** (``adaptive_looping=True``): uses the
+  router's causal surprise + span features to gate each recurrent Hyperloop
+  iteration ``r >= 1`` per chunk, letting predictable chunks attenuate extra
+  recurrent updates while sharp semantic boundaries open full loop depth.
+
+Key invariants:
+- *Engram is off.* Engram hashes discrete token n-grams; chunk latents have no
+  token ids.
+- *Chunk-level MTP is off.* Configure byte-level ``mtp_depth`` on
+  :class:`hnet.config.TernaryHNetConfig` instead.
+- *Dead token embeddings / lm_head are frozen* so they never waste optimizer
+  state in ``HNetCMUD``.
+- *Trailing static-capacity pad chunks are segment-isolated.* Real chunks get
+  segment id ``0`` and trailing pad chunks get segment id ``1``, and
+  :func:`main_config_for` defaults ``block_size=1`` so PaTH local attention
+  boundaries do not shift with static chunk capacity.
+"""
+
+from __future__ import annotations
+
+import mlx.core as mx
+import mlx.nn as nn
+
+from hnet.config import TernaryHNetConfig
+from mlx_model import MLXBitNet, MLXBitNetConfig, MLXInferenceCache
+
+_TORCH_FLOAT32_EPS = 1.1920928955078125e-07
+
+
+def main_config_for(
+    config: TernaryHNetConfig,
+    *,
+    num_layers: int | None = None,
+    num_heads: int | None = None,
+    **overrides,
+) -> MLXBitNetConfig:
+    """Return an :class:`MLXBitNetConfig` sized to slot into ``config`` as the main network.
+
+    ``vocab_size`` is set to ``config.vocab_size`` but unused: the adapter never
+    embeds or unembeds, and H-Net's byte embeddings / output head own the
+    vocabulary. ``use_engram`` and ``mtp_depth`` default off because chunk
+    latents have no discrete token ids.
+    """
+    total_layers = config.n_layers_main if num_layers is None else int(num_layers)
+    if total_layers < 1:
+        raise ValueError(f"num_layers must be >= 1, got {total_layers}")
+    if total_layers == 1:
+        prelude, recurrent, coda = 1, 0, 0
+    elif total_layers == 2:
+        prelude, recurrent, coda = 1, 0, 1
+    else:
+        prelude, recurrent, coda = 1, total_layers - 2, 1
+
+    default_intermediate = max(int(round(config.main_dim * config.ffn_multiplier_main)), config.main_dim)
+    settings = dict(
+        hidden_size=config.main_dim,
+        num_attention_heads=num_heads if num_heads is not None else config.n_heads_main,
+        intermediate_size=default_intermediate,
+        vocab_size=config.vocab_size,
+        num_prelude_layers=prelude,
+        num_recurrent_layers=recurrent,
+        num_coda_layers=coda,
+        num_loops=1,
+        block_size=1,
+        use_engram=False,
+        mtp_depth=0,
+    )
+    settings.update(overrides)
+    return MLXBitNetConfig(**settings)
+
+
+class MLXBitNetMainNetwork(nn.Module):
+    """Drop-in replacement for :class:`hnet.mlx_model.MLXHNetMainTransformer`.
+
+    Wraps :class:`mlx_model.MLXBitNet` so H-Net's dynamic chunking stages can
+    drive it during both compiled training and streaming byte generation,
+    optionally enriched with BitLoom's span-aware chunk conditioning and
+    surprise-gated adaptive looping.
+    """
+
+    accepts_chunk_meta = True
+
+    def __init__(
+        self,
+        config: TernaryHNetConfig,
+        main_config: MLXBitNetConfig | None = None,
+        *,
+        backbone: MLXBitNet | None = None,
+        checkpoint_activations: bool | str = False,
+        recurrent_quantized_matmul: bool = False,
+        span_conditioning: bool = True,
+        adaptive_looping: bool = True,
+        loop_skip_threshold: float = 0.0,
+    ) -> None:
+        super().__init__()
+        if backbone is not None:
+            resolved_cfg = backbone.config
+            if main_config is not None and main_config != resolved_cfg:
+                raise ValueError("pass either backbone or main_config, not mismatched values for both")
+            self.main_config = resolved_cfg
+        else:
+            self.main_config = main_config or main_config_for(config)
+
+        if self.main_config.hidden_size != config.main_dim:
+            raise ValueError(
+                f"main model width {self.main_config.hidden_size} != H-Net main_dim {config.main_dim}"
+            )
+        if self.main_config.block_size != 1:
+            raise ValueError(
+                "MLXBitNetMainNetwork requires block_size=1 so Infini/PaTH partitions stay "
+                f"strictly causal and invariant to static chunk capacity (got block_size={self.main_config.block_size})"
+            )
+        if self.main_config.use_engram:
+            raise ValueError(
+                "Engram needs token ids and H-Net chunks have none; build the main "
+                "config with use_engram=False"
+            )
+        if self.main_config.mtp_depth:
+            raise ValueError(
+                "chunk latents have no discrete future-token targets; configure "
+                "byte-level mtp_depth on TernaryHNetConfig instead"
+            )
+
+        self.checkpoint_activations = checkpoint_activations
+        self.span_conditioning = bool(span_conditioning)
+        self.adaptive_looping = bool(adaptive_looping)
+        if not 0.0 <= float(loop_skip_threshold) <= 1.0:
+            raise ValueError(f"loop_skip_threshold must be in [0, 1], got {loop_skip_threshold}")
+        self.loop_skip_threshold = float(loop_skip_threshold)
+        self.last_executed_loops = 0
+        self.last_skipped_loops = 0
+        self.backbone = (
+            backbone
+            if backbone is not None
+            else MLXBitNet(
+                self.main_config,
+                recurrent_quantized_matmul=recurrent_quantized_matmul,
+            )
+        )
+        # H-Net owns byte embedding/unembedding; freeze unused token tables so
+        # HNetCMUD never allocates optimizer state or runs dead updates for them.
+        freeze_keys = ["embedding"]
+        if getattr(self.backbone, "lm_head", None) is not None:
+            freeze_keys.append("lm_head")
+        self.backbone.freeze(keys=freeze_keys, recurse=True)
+
+        if self.span_conditioning:
+            self.span_cond_in = nn.Linear(2, 32, bias=True)
+            self.span_cond_out = nn.Linear(32, config.main_dim, bias=False)
+            self.span_cond_out.weight = mx.zeros((config.main_dim, 32), dtype=mx.float32)
+        else:
+            self.span_cond_in = None
+            self.span_cond_out = None
+
+        extra_loops = (
+            max(self.main_config.num_loops - 1, 0)
+            if self.main_config.num_recurrent_layers > 0
+            else 0
+        )
+        if self.adaptive_looping and extra_loops > 0:
+            self.loop_gate_proj = nn.Linear(2, extra_loops, bias=True)
+            # Positive initial slope on surprise (col 1) and positive bias (+1.5)
+            # so extra loops start open (~0.82-0.92) with strong gradients and
+            # naturally favor higher-surprise boundaries from step 0.
+            init_w = mx.concatenate(
+                [
+                    mx.zeros((extra_loops, 1), dtype=mx.float32),
+                    mx.ones((extra_loops, 1), dtype=mx.float32),
+                ],
+                axis=1,
+            )
+            self.loop_gate_proj.weight = init_w
+            self.loop_gate_proj.bias = mx.full((extra_loops,), 1.5, dtype=mx.float32)
+        else:
+            self.loop_gate_proj = None
+
+        self.output_norm = nn.RMSNorm(config.main_dim, eps=_TORCH_FLOAT32_EPS)
+
+    def adapter_config(self) -> dict[str, bool]:
+        """Serializable BitLoom adapter settings persisted alongside ``main_config.json``."""
+        return {
+            "span_conditioning": self.span_conditioning,
+            "adaptive_looping": self.adaptive_looping,
+        }
+
+    @staticmethod
+    def _chunk_features(
+        chunk_states: mx.array,
+        chunk_probs: mx.array | None,
+        prev_spans: mx.array | None,
+    ) -> mx.array:
+        batch_size, num_chunks, _ = chunk_states.shape
+        if prev_spans is None:
+            f_span = mx.zeros((batch_size, num_chunks), dtype=mx.float32)
+        else:
+            f_span = mx.log1p(mx.maximum(prev_spans.astype(mx.float32), 0.0)) * 0.25
+        if chunk_probs is None:
+            f_surprise = mx.ones((batch_size, num_chunks), dtype=mx.float32)
+        else:
+            f_surprise = mx.clip((chunk_probs.astype(mx.float32) - 0.5) * 2.0, 0.0, 1.0)
+        return mx.stack([f_span, f_surprise], axis=-1)
+
+    def _apply_synergies(
+        self,
+        chunk_states: mx.array,
+        *,
+        chunk_probs: mx.array | None,
+        prev_spans: mx.array | None,
+        mask: mx.array | None,
+        num_loops: int | None,
+    ) -> tuple[mx.array, mx.array | None, mx.array | None]:
+        active_loops = self.main_config.num_loops if num_loops is None else int(num_loops)
+        need_features = (
+            self.span_cond_in is not None
+            or (self.loop_gate_proj is not None and active_loops > 1)
+        )
+        if not need_features:
+            return chunk_states, None, None
+
+        feat = self._chunk_features(chunk_states, chunk_probs, prev_spans)
+        conditioned = chunk_states
+        if self.span_cond_in is not None and self.span_cond_out is not None:
+            w_dtype = self.span_cond_in.weight.dtype
+            cond_delta = self.span_cond_out(nn.silu(self.span_cond_in(feat.astype(w_dtype))))
+            cond_delta = cond_delta.astype(chunk_states.dtype)
+            if mask is not None:
+                cond_delta = mx.where(mask[..., None], cond_delta, 0.0)
+            conditioned = chunk_states + cond_delta
+
+        loop_gate = None
+        loop_gate_mean = None
+        if self.loop_gate_proj is not None and active_loops > 1:
+            g_dtype = self.loop_gate_proj.weight.dtype
+            logits = self.loop_gate_proj(feat.astype(g_dtype)).astype(mx.float32)
+            extra_needed = active_loops - 1
+            if logits.shape[-1] >= extra_needed:
+                gate_rest = mx.sigmoid(logits[..., :extra_needed])
+            else:
+                pad_cols = extra_needed - logits.shape[-1]
+                gate_rest = mx.concatenate(
+                    [mx.sigmoid(logits), mx.ones((*logits.shape[:-1], pad_cols), dtype=mx.float32)],
+                    axis=-1,
+                )
+            if mask is not None:
+                valid = mask.astype(mx.float32)
+                denom = mx.maximum(mx.sum(valid) * float(gate_rest.shape[-1]), mx.array(1.0, dtype=mx.float32))
+                loop_gate_mean = mx.sum(gate_rest * valid[..., None]) / denom
+                gate_rest = mx.where(mask[..., None], gate_rest, 0.0)
+            else:
+                loop_gate_mean = mx.mean(gate_rest)
+            ones_first = mx.ones((chunk_states.shape[0], chunk_states.shape[1], 1), dtype=mx.float32)
+            loop_gate = mx.concatenate([ones_first, gate_rest], axis=-1)
+
+        return conditioned, loop_gate, loop_gate_mean
+
+    def __call__(
+        self,
+        chunk_states: mx.array,
+        *,
+        attention_mask: mx.array | None = None,
+        chunk_probs: mx.array | None = None,
+        prev_spans: mx.array | None = None,
+        num_loops: int | None = None,
+        return_aux: bool = False,
+    ) -> mx.array | tuple[mx.array, mx.array | None]:
+        segment_ids = None
+        mask = None
+        if attention_mask is not None:
+            mask = attention_mask.astype(mx.bool_)
+            # Isolate trailing static-capacity pad chunks in segment 1 so they
+            # never leak into real chunks (segment 0) via PaTH conv or attention.
+            segment_ids = mx.where(
+                mask,
+                mx.zeros(mask.shape, dtype=mx.int32),
+                mx.ones(mask.shape, dtype=mx.int32),
+            )
+        conditioned, loop_gate, loop_gate_mean = self._apply_synergies(
+            chunk_states,
+            chunk_probs=chunk_probs,
+            prev_spans=prev_spans,
+            mask=mask,
+            num_loops=num_loops,
+        )
+        hidden = self.backbone.hidden_states(
+            inputs_embeds=conditioned,
+            segment_ids=segment_ids,
+            num_loops=num_loops,
+            checkpoint_activations=self.checkpoint_activations,
+            loop_gate=loop_gate,
+        )
+        out = self.output_norm(hidden)
+        if mask is not None:
+            out = mx.where(mask[..., None], out, 0.0)
+        if return_aux:
+            return out, loop_gate_mean
+        return out
+
+    def prefill(
+        self,
+        chunk_states: mx.array,
+        *,
+        chunk_probs: mx.array | None = None,
+        prev_spans: mx.array | None = None,
+        num_loops: int | None = None,
+    ) -> tuple[mx.array, MLXInferenceCache]:
+        conditioned, loop_gate, _ = self._apply_synergies(
+            chunk_states,
+            chunk_probs=chunk_probs,
+            prev_spans=prev_spans,
+            mask=None,
+            num_loops=num_loops,
+        )
+        cache = self.backbone.new_inference_cache(num_loops=num_loops)
+        hidden = self.backbone.prefill(
+            None,
+            cache,
+            inputs_embeds=conditioned,
+            loop_gate=loop_gate,
+            loop_skip_threshold=self.loop_skip_threshold,
+        )
+        return self.output_norm(hidden), cache
+
+    def step(
+        self,
+        chunk_step: mx.array,
+        cache: MLXInferenceCache,
+        *,
+        chunk_probs: mx.array | None = None,
+        prev_spans: mx.array | None = None,
+    ) -> tuple[mx.array, MLXInferenceCache]:
+        conditioned, loop_gate, _ = self._apply_synergies(
+            chunk_step,
+            chunk_probs=chunk_probs,
+            prev_spans=prev_spans,
+            mask=None,
+            num_loops=cache.num_loops,
+        )
+        exec_loops: int | None = None
+        total_loops = cache.num_loops if self.main_config.num_recurrent_layers > 0 else 0
+        if self.loop_skip_threshold > 0.0 and loop_gate is not None and total_loops > 1:
+            mx.eval(loop_gate)
+            gates = loop_gate[0, 0].tolist()
+            run_loops = 1
+            while run_loops < total_loops and float(gates[run_loops]) >= self.loop_skip_threshold:
+                run_loops += 1
+            exec_loops = run_loops
+            self.last_executed_loops += run_loops
+            self.last_skipped_loops += total_loops - run_loops
+        else:
+            self.last_executed_loops += total_loops
+        hidden = self.backbone.inference_step(
+            None,
+            cache,
+            inputs_embeds=conditioned,
+            loop_gate=loop_gate,
+            exec_loops=exec_loops,
+        )
+        return self.output_norm(hidden), cache
+
+    def pin_inference_weights(self) -> None:
+        if hasattr(self.backbone, "pin_inference_weights"):
+            self.backbone.pin_inference_weights()
+
+    def clear_pinned_inference_weights(self) -> None:
+        if hasattr(self.backbone, "clear_pinned_inference_weights"):
+            self.backbone.clear_pinned_inference_weights()
+        else:
+            def _clear(_, module):
+                if hasattr(module, "clear_pinned_inference_weight"):
+                    module.clear_pinned_inference_weight()
+
+            self.backbone.apply_to_modules(_clear)
+
+    def enable_compiled_decode(self) -> bool:
+        if hasattr(self.backbone, "enable_compiled_inference"):
+            return bool(self.backbone.enable_compiled_inference())
+        return False
+
+    def disable_compiled_decode(self) -> None:
+        if hasattr(self.backbone, "disable_compiled_inference"):
+            self.backbone.disable_compiled_inference()
+
+
+def build_bitloom(
+    hnet_config: TernaryHNetConfig,
+    main_config: MLXBitNetConfig | None = None,
+    *,
+    backbone: MLXBitNet | None = None,
+    checkpoint_activations: bool | str = False,
+    recurrent_quantized_matmul: bool = False,
+    span_conditioning: bool = True,
+    adaptive_looping: bool = True,
+    loop_skip_threshold: float = 0.0,
+):
+    """Build a BitLoom model: H-Net dynamic chunking wrapping looped :class:`MLXBitNet`."""
+    from hnet.mlx_model import MLXTernaryHNetModel
+
+    main_network = MLXBitNetMainNetwork(
+        hnet_config,
+        main_config,
+        backbone=backbone,
+        checkpoint_activations=checkpoint_activations,
+        recurrent_quantized_matmul=recurrent_quantized_matmul,
+        span_conditioning=span_conditioning,
+        adaptive_looping=adaptive_looping,
+        loop_skip_threshold=loop_skip_threshold,
+    )
+    return MLXTernaryHNetModel(hnet_config, main_network=main_network)
+
+
+# Alias kept for backwards compatibility with existing callers/tests.
+build_hnet_bitnet = build_bitloom

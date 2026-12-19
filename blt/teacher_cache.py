@@ -125,8 +125,10 @@ class TeacherCacheWriter:
         if self._written + batch > self.meta.num_sequences:
             raise ValueError("teacher cache is full; declared num_sequences is too small")
         logits = np.asarray(logits, dtype=np.float32)
-        if logits.shape[:2] != (batch, self.meta.seq_len):
-            raise ValueError("logits must be shaped [batch, seq_len, vocab]")
+        if logits.shape != (batch, self.meta.seq_len, self.meta.vocab_size):
+            raise ValueError(
+                f"logits must be shaped [batch, {self.meta.seq_len}, {self.meta.vocab_size}], got {tuple(logits.shape)}"
+            )
 
         # Store everything shifted by the row maximum. Raw logits reach +-16 here,
         # where fp16 resolves to ~0.016 and costs over a percent of probability
@@ -171,18 +173,37 @@ class TeacherCacheWriter:
         self._arrays.clear()
         if self._written < self.meta.num_sequences:
             # A short dump leaves zero-filled tails that would train on garbage.
+            # Stream-copy in chunks via open_memmap to avoid materializing the full array in RAM.
             for name in _ARRAYS:
                 path = _path(self.directory, name)
-                trimmed = np.array(np.load(path, mmap_mode="r")[: self._written])
-                np.save(path, trimmed)
+                src = np.load(path, mmap_mode="r")
+                tmp = path.with_suffix(".tmp.npy")
+                dst = np.lib.format.open_memmap(
+                    tmp,
+                    mode="w+",
+                    dtype=src.dtype,
+                    shape=(self._written, *src.shape[1:]),
+                )
+                chunk = 256
+                for start in range(0, self._written, chunk):
+                    end = min(start + chunk, self._written)
+                    dst[start:end] = src[start:end]
+                dst.flush()
+                del dst, src
+                tmp.replace(path)
             self.meta.num_sequences = self._written
         (self.directory / "meta.json").write_text(json.dumps(asdict(self.meta), indent=2))
 
     def __enter__(self) -> TeacherCacheWriter:
         return self
 
-    def __exit__(self, *_exc) -> None:
-        self.close()
+    def __exit__(self, exc_type, _exc, _tb) -> None:
+        if exc_type is None:
+            self.close()
+        else:
+            for array in self._arrays.values():
+                array.flush()
+            self._arrays.clear()
 
 
 class TeacherCache:

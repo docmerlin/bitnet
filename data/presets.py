@@ -65,8 +65,8 @@ def parse_mixture_entry(entry: str) -> List[Tuple[DatasetSource, float]]:
 
     source_name, weight_text = entry.rsplit("=", 1)
     weight = float(weight_text)
-    if weight <= 0:
-        raise ValueError(f"Mixture weight must be positive: {entry}")
+    if not (weight > 0.0 and weight != float("inf")):
+        raise ValueError(f"Mixture weight must be positive and finite: {entry}")
 
     source_name = source_name.strip()
     if source_name in DATASET_PRESETS:
@@ -78,7 +78,7 @@ def parse_mixture_entry(entry: str) -> List[Tuple[DatasetSource, float]]:
             for member_name, member_weight in MIXTURE_GROUP_PRESETS[source_name]
         ]
 
-    parts = source_name.split("|")
+    parts = [part.strip() for part in source_name.split("|")]
     if len(parts) != 4:
         raise ValueError(
             "Custom mixture entries must use 'path|config|split|text_field=weight'"
@@ -102,4 +102,6 @@ def parse_mixture(spec: str) -> List[Tuple[DatasetSource, float]]:
     for entry in spec.split(","):
         if entry.strip():
             expanded.extend(parse_mixture_entry(entry))
+    if not expanded:
+        raise ValueError("Mixture specification must contain at least one entry")
     return expanded

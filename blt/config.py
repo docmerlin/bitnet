@@ -98,6 +98,11 @@ class TernaryBLTConfig:
     max_patch_length: int = 32
 
     use_hadamard: bool = True
+    # Experimental, MLX only: FFN mid_proj ternarises against a fixed threshold
+    # unit c (|w| > c/2 -> +-1) with output gain 1, instead of per-row absmean.
+    # Masters start at c*(I + 0.1*noise), so every entry, diagonal included, sits
+    # c/2 from its flip point. None keeps absmean with the eye(N)*N init.
+    mid_fixed_scale: float | None = None
 
     # Auxiliary byte-level future heads. These operate after the causal local
     # decoder; patch-level MTP is undefined because patches have variable widths.
@@ -120,6 +125,10 @@ class TernaryBLTConfig:
             raise ValueError("cross_attn_k must be positive")
         if self.mtp_depth < 0:
             raise ValueError("mtp_depth must be non-negative")
+        if self.local_window is not None and self.local_window <= 0:
+            raise ValueError("local_window must be positive or None")
+        if self.mid_fixed_scale is not None and self.mid_fixed_scale <= 0:
+            raise ValueError("mid_fixed_scale must be positive")
         if self.use_ngram_embeddings:
             sizes = tuple(int(size) for size in self.ngram_sizes)
             if not sizes or min(sizes) < 1:

@@ -251,7 +251,10 @@ _TERNARY_FUSED_M1 = mx.fast.metal_kernel(
                 }
                 if (XGROUPS > 1) {
                     for (uint k = 0; k < EPT; ++k) {
-                        xs[tid * EPT + k] = v[k];
+                        uint i = tid * EPT + k;
+                        if (i < IN_DIM) {
+                            xs[i] = v[k];
+                        }
                     }
                 }
             }

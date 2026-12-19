@@ -160,15 +160,21 @@ class HierarchicalTokenizer:
     def encode(
         self,
         text: str,
-        max_length: int = 8192,
+        max_length: int | None = 8192,
         add_special_tokens: bool = False,
     ) -> List[int]:
         """Encode text to a flat token stream for the main transformer."""
+        if max_length is not None and max_length < 0:
+            raise ValueError(f"max_length must be non-negative or None, got {max_length}")
         flat_ids = [
             token
             for patch in self.encode_patches(text, add_special_tokens=add_special_tokens)
             for token in patch
         ]
+        if max_length is None or len(flat_ids) <= max_length:
+            return flat_ids
+        if add_special_tokens and max_length >= 2:
+            return [*flat_ids[: max_length - 1], self.eos_id]
         return flat_ids[:max_length]
 
     def encode_fixed_patches(self, text: str, add_special_tokens: bool = False) -> List[List[int]]:
@@ -185,12 +191,24 @@ class HierarchicalTokenizer:
         return padded_patches
 
     def _expand_token(self, token_id: int) -> List[int]:
+        cache = getattr(self, "_expand_cache", None)
+        if cache is None:
+            cache = {}
+            self._expand_cache = cache
+        cached = cache.get(token_id)
+        if cached is not None:
+            return cached
         if token_id in self.reverse_merges:
             left, right = self.reverse_merges[token_id]
-            return [*self._expand_token(left), *self._expand_token(right)]
-        if token_id in {self.eop_id, self.pad_id, self.bos_id, self.eos_id}:
-            return []
-        return [token_id]
+            result = [*self._expand_token(left), *self._expand_token(right)]
+        elif token_id in {self.eop_id, self.pad_id, self.bos_id, self.eos_id}:
+            result = []
+        elif 0 <= token_id < 256:
+            result = [token_id]
+        else:
+            result = []
+        cache[token_id] = result
+        return result
 
     def decode(self, ids: List[int]) -> str:
         """Decode a flat hierarchical token stream back to text."""

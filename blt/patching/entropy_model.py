@@ -141,7 +141,7 @@ class _EntropyBlock(nn.Module):
         self.up_proj = nn.Linear(dim, dim * 4)
         self.down_proj = nn.Linear(dim * 4, dim)
 
-    def forward(self, x: torch.Tensor, causal_bias: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, causal_bias: torch.Tensor | None = None) -> torch.Tensor:
         batch, seq_len, dim = x.shape
         normed = self.attn_norm(x)
 
@@ -153,6 +153,7 @@ class _EntropyBlock(nn.Module):
             heads(self.k_proj(normed)),
             heads(self.v_proj(normed)),
             attn_mask=causal_bias,
+            is_causal=causal_bias is None,
         )
         x = x + self.o_proj(context.transpose(1, 2).reshape(batch, seq_len, dim))
         return x + self.down_proj(F.gelu(self.up_proj(self.mlp_norm(x))))
@@ -200,12 +201,8 @@ class ByteEntropyModel(nn.Module):
             raise ValueError(f"sequence of {seq_len} exceeds max_seq_len {self.max_seq_len}")
         positions = torch.arange(seq_len, device=input_ids.device)
         hidden = self.embedding(input_ids) + self.position(positions).unsqueeze(0)
-        causal_bias = torch.triu(
-            torch.full((seq_len, seq_len), torch.finfo(hidden.dtype).min, device=input_ids.device),
-            diagonal=1,
-        )
         for block in self.blocks:
-            hidden = block(hidden, causal_bias)
+            hidden = block(hidden)
         return self.output_head(self.norm(hidden))
 
     def loss(self, input_ids: torch.Tensor) -> torch.Tensor:

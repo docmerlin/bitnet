@@ -195,12 +195,8 @@ class MLXByteEntropyModel(nn.Module):
         if seq_len > self.max_seq_len:
             raise ValueError(f"sequence of {seq_len} exceeds max_seq_len {self.max_seq_len}")
         hidden = self.embedding(input_ids) + self.position(mx.arange(seq_len))[None]
-        rows = mx.arange(seq_len).reshape(-1, 1)
-        causal_bias = mx.where(
-            mx.arange(seq_len).reshape(1, -1) > rows, mx.array(_MASK_FLOOR), mx.array(0.0)
-        )
         for block in self.blocks:
-            hidden = block(hidden, causal_bias)
+            hidden = block(hidden, "causal")
         return self.output_head(self.norm(hidden))
 
     def loss(self, input_ids: mx.array) -> mx.array:

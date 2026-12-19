@@ -103,13 +103,16 @@ def cautious_mask(update: torch.Tensor, grad: torch.Tensor) -> torch.Tensor:
     """Apply the cautious-optimizer mask to a proposed (pre-``lr``) update.
 
     Coordinates where the update and gradient share a sign are kept; the rest are
-    zeroed. Survivors are rescaled by ``numel / kept`` so the mean step magnitude is
-    preserved. The descent step is ``param -= lr * update``, so sign agreement means
-    the step moves against the gradient.
+    zeroed. Survivors are rescaled by ``active / kept`` (counting only coordinates
+    with a non-zero gradient, so sparse lookup tables are not inflated by unseen
+    rows) so the mean step magnitude on active coordinates is preserved. The
+    descent step is ``param -= lr * update``, so sign agreement means the step
+    moves against the gradient.
     """
-    mask = (update * grad > 0).to(update.dtype)
-    scale = mask.numel() / mask.sum().clamp_min(1.0)
-    return update.mul(mask).mul_(scale)
+    mask = update * grad > 0
+    active = grad != 0
+    scale = active.sum(dtype=torch.float32) / mask.sum(dtype=torch.float32).clamp_min(1.0)
+    return update.mul(mask.to(update.dtype)).mul_(scale.to(update.dtype))
 
 
 def _quantize_blockwise(tensor: torch.Tensor, block_size: int = _QUANT_BLOCK_SIZE) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -149,18 +152,25 @@ def split_parameters_for_cmud(model: nn.Module) -> Tuple[List[nn.Parameter], Lis
     # An untied output head is a token-indexed table too, so it belongs with the
     # embeddings rather than in MUD's whitening -- the split modded-nanogpt uses.
     # When tied it is the same tensor and the id is already in the set.
-    head = getattr(model, "lm_head", None)
-    if head is not None and getattr(head, "weight", None) is not None:
-        embedding_param_ids.add(id(head.weight))
+    for head_name in ("lm_head", "output_head"):
+        head = getattr(model, head_name, None)
+        if head is not None and getattr(head, "weight", None) is not None:
+            embedding_param_ids.add(id(head.weight))
 
     mud_params: List[nn.Parameter] = []
     fallback_params: List[nn.Parameter] = []
     seen: set[int] = set()
-    for parameter in model.parameters():
+    non_mud_suffixes = (
+        "path_conv_weight",
+        "attn_res_mix.proj.weight",
+        "mlp_res_mix.proj.weight",
+    )
+    for name, parameter in model.named_parameters():
         if not parameter.requires_grad or id(parameter) in seen:
             continue
         seen.add(id(parameter))
-        if parameter.ndim == 2 and id(parameter) not in embedding_param_ids:
+        is_non_mud = any(name == suffix or name.endswith("." + suffix) for suffix in non_mud_suffixes)
+        if parameter.ndim == 2 and id(parameter) not in embedding_param_ids and not is_non_mud:
             mud_params.append(parameter)
         else:
             fallback_params.append(parameter)

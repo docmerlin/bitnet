@@ -96,6 +96,9 @@ __all__ = [
 ]
 
 
+_PREFETCH_EOF = object()
+
+
 class PrefetchStream:
     """Background-thread prefetcher that overlaps CPU work with GPU compute.
 
@@ -114,8 +117,9 @@ class PrefetchStream:
     ) -> None:
         self.stream = stream
         self.pin_memory = pin_memory
-        self.queue: "queue.Queue[Optional[Any]]" = queue.Queue(maxsize=max(1, buffer_size))
+        self.queue: "queue.Queue[Any]" = queue.Queue(maxsize=max(1, buffer_size))
         self._error: Optional[BaseException] = None
+        self._stop_event = threading.Event()
         self._thread = threading.Thread(target=self._worker, daemon=True)
         self._started = False
         self._exhausted = False
@@ -135,11 +139,37 @@ class PrefetchStream:
     def _worker(self) -> None:
         try:
             for item in self.stream:
-                self.queue.put(self._maybe_pin(item))
+                if self._stop_event.is_set():
+                    break
+                pinned = self._maybe_pin(item)
+                while not self._stop_event.is_set():
+                    try:
+                        self.queue.put(pinned, timeout=0.1)
+                        break
+                    except queue.Full:
+                        continue
         except BaseException as exc:
             self._error = exc
         finally:
-            self.queue.put(None)
+            while True:
+                try:
+                    self.queue.put(_PREFETCH_EOF, timeout=0.1)
+                    break
+                except queue.Full:
+                    if self._stop_event.is_set():
+                        try:
+                            self.queue.get_nowait()
+                        except queue.Empty:
+                            pass
+
+    def close(self) -> None:
+        self._stop_event.set()
+        self._exhausted = True
+        while True:
+            try:
+                self.queue.get_nowait()
+            except queue.Empty:
+                break
 
     def __iter__(self) -> "PrefetchStream":
         return self
@@ -151,7 +181,7 @@ class PrefetchStream:
         if self._exhausted:
             raise self._error if self._error is not None else StopIteration
         item = self.queue.get()
-        if item is None:
+        if item is _PREFETCH_EOF:
             self._exhausted = True
             raise self._error if self._error is not None else StopIteration
         return item
@@ -280,13 +310,15 @@ class TextDatasetStream:
                 index = self.shuffle_rng.randrange(len(self.shuffle_buffer))
                 value = self.shuffle_buffer[index]
                 if self.source_exhausted:
-                    self.shuffle_buffer.pop(index)
+                    self.shuffle_buffer[index] = self.shuffle_buffer[-1]
+                    self.shuffle_buffer.pop()
                 else:
                     try:
                         self.shuffle_buffer[index] = self._next_source_text()
                     except StopIteration:
                         self.source_exhausted = True
-                        self.shuffle_buffer.pop(index)
+                        self.shuffle_buffer[index] = self.shuffle_buffer[-1]
+                        self.shuffle_buffer.pop()
                 return value
             self._restart()
 
@@ -299,7 +331,7 @@ class TextDatasetStream:
             "yielded_this_pass": self.yielded_this_pass,
             "source_exhausted": self.source_exhausted,
             "shuffle_rng": self.shuffle_rng.getstate(),
-            "shuffle_buffer": self.shuffle_buffer,
+            "shuffle_buffer": list(self.shuffle_buffer),
             "dataset": self.dataset.state_dict(),
         }
 
@@ -410,8 +442,8 @@ class PackedSequenceStream:
     def state_dict(self) -> Dict[str, Any]:
         return {
             "text_stream": self.text_stream.state_dict(),
-            "buffer": self.buffer,
-            "segment_buffer": self.segment_buffer,
+            "buffer": list(self.buffer),
+            "segment_buffer": list(self.segment_buffer),
             "next_segment_id": self.next_segment_id,
         }
 

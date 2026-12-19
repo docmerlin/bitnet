@@ -132,7 +132,7 @@ def _causal_window_bias_cached(
     q_pos = torch.arange(seq_len, device=device).view(seq_len, 1)
     k_pos = torch.arange(seq_len, device=device).view(1, seq_len)
     invalid = k_pos > q_pos
-    if window >= 0:
+    if window > 0:
         invalid = invalid | ((q_pos - k_pos) >= window)
     bias = torch.zeros(seq_len, seq_len, dtype=dtype, device=device).masked_fill(invalid, torch.finfo(dtype).min)
     return bias.view(1, 1, seq_len, seq_len)
@@ -182,9 +182,14 @@ def combine_attention_bias(
         if attention_mask.ndim == 2:
             keep = attention_mask[:, None, None, :k_len].to(torch.bool)
             query_valid = attention_mask[:, None, :q_len, None].to(torch.bool)
-        else:
+        elif attention_mask.ndim == 3:
             keep = attention_mask[:, None, :q_len, :k_len]
             query_valid = keep.any(dim=-1, keepdim=True)
+        elif attention_mask.ndim == 4:
+            keep = attention_mask[:, :, :q_len, :k_len]
+            query_valid = keep.any(dim=-1, keepdim=True)
+        else:
+            raise ValueError("attention_mask must be a bool, 2D, 3D, or 4D tensor")
         if base_bias is None:
             attn_bias = torch.zeros(batch_size, 1, q_len, k_len, dtype=dtype, device=device)
         else:
@@ -192,11 +197,11 @@ def combine_attention_bias(
         attn_bias.masked_fill_(~keep, mask_floor)
     elif attention_mask.ndim == 3:
         additive = attention_mask[:, None, :q_len, :k_len].to(dtype=dtype)
-        attn_bias = additive if base_bias is None else base_bias + additive
+        attn_bias = additive if base_bias is None else torch.clamp(base_bias + additive, min=mask_floor)
         query_valid = additive.amax(dim=-1, keepdim=True) >= 0
     elif attention_mask.ndim == 4:
         additive = attention_mask[:, :, :q_len, :k_len].to(dtype=dtype)
-        attn_bias = additive if base_bias is None else base_bias + additive
+        attn_bias = additive if base_bias is None else torch.clamp(base_bias + additive, min=mask_floor)
         query_valid = additive.amax(dim=-1, keepdim=True) >= 0
     else:
         raise ValueError("attention_mask must be a bool, 2D, 3D, or 4D tensor")

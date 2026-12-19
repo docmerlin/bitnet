@@ -239,9 +239,31 @@ def _ensure_draft_prefill(
         and draft_cache.decoder is not None
         and draft_cache.last_hidden is not None
         and draft_cache.prepared_latents is not None
-        and draft_cache.length == length
     ):
-        return
+        if draft_cache.length == length:
+            return
+        if draft_cache.length == length - 1:
+            decoder_patches = _decoder_patches(latents)
+            offset = length - 1
+            new_hidden, enc_caches = model.local_encoder.encode_bytes_extend(
+                _embed_last_byte(model, tokens), draft_cache.encoder, offset=offset
+            )
+            stats.draft_encoder += 1
+            decoded, dec_caches = model.local_decoder.extend(
+                new_hidden,
+                decoder_patches,
+                patch_ids[:, -1:],
+                draft_cache.decoder,
+                offset=offset,
+                latent=draft_cache.prepared_latents,
+                cross_projected=draft_cache.cross_projected,
+            )
+            stats.decoder += 1
+            draft_cache.encoder = enc_caches
+            draft_cache.decoder = dec_caches
+            draft_cache.length = length
+            draft_cache.last_hidden = decoded
+            return
     attention_mask = _ones_mask(tokens)
     hidden, enc_caches = model.local_encoder.encode_bytes_prefill(
         model.embed_bytes(tokens, attention_mask)
@@ -282,12 +304,14 @@ def _draft(
         draft_cache = _DraftCache()
     decoder_patches = _decoder_patches(latents)
 
-    for _ in range(count):
+    for step in range(count):
         _ensure_draft_prefill(model, tokens, latents, patch_ids, stats, draft_cache)
         assert draft_cache.last_hidden is not None
         byte = model.output_head(draft_cache.last_hidden).argmax(dim=-1)
         tokens = torch.cat([tokens, byte], dim=1)
         patch_ids = torch.cat([patch_ids, patch_ids.new_full((1, 1), next_id)], dim=1)
+        if step + 1 == count:
+            break
         offset = tokens.size(1) - 1
         new_hidden, enc_caches = model.local_encoder.encode_bytes_extend(
             _embed_last_byte(model, tokens), draft_cache.encoder, offset=offset
@@ -367,11 +391,16 @@ def _verify(
     # the global model this whole routine exists to avoid.
     next_id = int(patch_ids_from_lengths(patching.patch_lengths(tokens), tokens.size(1))[0, -1].item())
 
-    # A patch id of i reads latents[i-1], so next_id patches must survive. They
-    # do: patch next_id - 1 lies wholly inside the unchanged prefix, and every
-    # component is causal. patch_ids are non-decreasing, so the accepted bytes
-    # all sit at or below next_id and stay indexable too.
-    latents = output.global_hidden[:, :next_id]
+    # A patch id of i reads latents[i-1], so next_id patches must survive. When
+    # a non-prefix patcher (e.g., StudentEntropyModel) placed the rejected byte
+    # candidate[0, cut] inside patch next_id - 1 while the replacement byte
+    # opened patch next_id, output.global_hidden[:, next_id - 1] pooled rejected
+    # bytes and must be recomputed cleanly over the accepted prefix.
+    if accepted < drafted and next_id > 0 and int(output.patch_ids[0, cut].item()) < next_id:
+        clean_latents, _ = _run_global(model, tokens[:, :cut], patching, stats)
+        latents = clean_latents[:, :next_id]
+    else:
+        latents = output.global_hidden[:, :next_id]
     patch_ids = torch.cat(
         [output.patch_ids[:, :cut], output.patch_ids.new_full((1, 1), next_id)],
         dim=1,

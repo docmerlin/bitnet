@@ -80,7 +80,7 @@ def test_mlx_clion_block_quantization_and_routing() -> None:
     assert lion_state["embedding.weight.exp_avg_q"].dtype == mx.int8
     assert optimizer.checkpoint_config()["block_size"] == 4
     assert not optimizer.checkpoint_config()["mud_eight_bit"]
-    assert optimizer.checkpoint_config()["mud_master_dtype"] == "float32"
+    assert optimizer.checkpoint_config()["mud_master_dtype"] == "float16"
 
 
 def test_mlx_mud_block_quantization() -> None:
@@ -148,7 +148,7 @@ def test_mlx_optimizer_state_stays_float32_for_bfloat16_parameters() -> None:
     parameter = mx.ones((64, 64), dtype=mx.bfloat16)
     gradient = mx.ones_like(parameter)
 
-    mud = MUD(learning_rate=0.1, weight_decay=0.1)
+    mud = MUD(learning_rate=0.1, weight_decay=0.1, master_dtype="float32")
     mud_state = {}
     mud.init_single(parameter, mud_state)
     updated = mud.apply_single(gradient, parameter, mud_state)
@@ -209,3 +209,44 @@ def test_mlx_optimizer_can_store_bfloat16_mud_master_parameters() -> None:
     assert mud_masters[0].dtype == mx.bfloat16
     assert clion_masters[0].dtype == mx.float32
     assert optimizer.checkpoint_config()["mud_master_dtype"] == "bfloat16"
+
+
+def test_mlx_optimizer_defaults_to_float16_mud_master_parameters_and_clamps() -> None:
+    model = nn.Linear(64, 64)
+    model.set_dtype(mx.bfloat16)
+    optimizer = CMUD(
+        mud_learning_rate=0.05,
+        fallback_learning_rate=0.05,
+        weight_decay=0.0,
+        eight_bit=True,
+    )
+    parameters = model.trainable_parameters()
+    optimizer.init(parameters)
+    optimizer.update(model, {key: mx.ones_like(value) for key, value in parameters.items()})
+    mx.eval(optimizer.state)
+
+    state = dict(tree_flatten(optimizer.state))
+    mud_masters = [
+        value for key, value in state.items()
+        if key.startswith("states.0") and key.endswith("master_parameter")
+    ]
+    clion_masters = [
+        value for key, value in state.items()
+        if key.startswith("states.2") and key.endswith("master_parameter")
+    ]
+    assert len(mud_masters) == len(clion_masters) == 1
+    assert mud_masters[0].dtype == mx.float16
+    assert clion_masters[0].dtype == mx.float32
+    assert optimizer.checkpoint_config()["mud_master_dtype"] == "float16"
+
+    # Huge step must clamp safely to finite float16 max rather than overflowing to inf.
+    mud = MUD(learning_rate=1e6, weight_decay=0.0, master_dtype="float16")
+    p = mx.ones((8, 8), dtype=mx.bfloat16)
+    g = mx.ones((8, 8), dtype=mx.bfloat16)
+    st = {}
+    mud.init_single(p, st)
+    out = mud.apply_single(g, p, st)
+    mx.eval(out, st["master_parameter"])
+    assert st["master_parameter"].dtype == mx.float16
+    assert bool(mx.all(mx.isfinite(st["master_parameter"])).item())
+    assert bool(mx.all(mx.isfinite(out)).item())

@@ -1,0 +1,644 @@
+{
+  "checkpoint_inspected": "runs/token-diffusion-benchmark/long-diffusion/w256-seed1337-diffusion",
+  "precision_controls_steps": 800,
+  "loss_controls_steps": 1600,
+  "model": {
+    "hidden_size": 128,
+    "num_heads": 4,
+    "num_layers": 4,
+    "intermediate_size": 256,
+    "block_length": 32,
+    "training_length": 128,
+    "max_seq_len": 384
+  },
+  "seed": 1337,
+  "batch_size": 8,
+  "learning_rate": 0.001,
+  "next_byte_heldout_examples": 1024,
+  "ablations": [
+    {
+      "variant": "qk_norm",
+      "training": {
+        "parameters": 771840,
+        "seconds": 13.859794541960582,
+        "peak_gib": 0.1761283427476883,
+        "corpus_window_tokens": 819200,
+        "input_tokens": 819200,
+        "supervised_tokens": 112076,
+        "first_50_loss": 3.5984514713287354,
+        "last_50_loss": 3.2647936058044436,
+        "warm_step_median_ms": 17.350249516312033
+      },
+      "heldout": [
+        {
+          "mask_rate": 0.25,
+          "ce": 3.337657323205636,
+          "accuracy": 0.15541090317331163,
+          "targets": 1229
+        },
+        {
+          "mask_rate": 0.5,
+          "ce": 3.346997046927383,
+          "accuracy": 0.15440613026819924,
+          "targets": 2610
+        },
+        {
+          "mask_rate": 1.0,
+          "ce": 3.3554338574409486,
+          "accuracy": 0.1505859375,
+          "targets": 5120
+        }
+      ],
+      "next_byte": {
+        "ce": 3.3600914031267166,
+        "accuracy": 0.14453125,
+        "targets": 1024,
+        "conditioning": "first prediction from a fully masked block; no future text"
+      },
+      "continuations": [
+        {
+          "steps": 1,
+          "first_byte_accuracy": 0.0,
+          "continuation_byte_accuracy": 0.15625,
+          "repeated_trigram_fraction": 0.9666666666666667,
+          "samples": [
+            {
+              "prompt": "l be my hen.\n\nKATHARINA:\nNo cock of mine; you crow too like a craven.\n\nPETRUCHIO:\nNay, come, Kat",
+              "reference": "e, come; you must not look so so",
+              "generated": "                                "
+            },
+            {
+              "prompt": "IAN:\nLook he's winding up the watch of his wit;\nby and by it will strike.\n\nGONZALO:\nSir,--\n\nSEBA",
+              "reference": "STIAN:\nOne: tell.\n\nGONZALO:\nWhen",
+              "generated": "                                "
+            },
+            {
+              "prompt": " they are louder than\nthe weather or our office.\nYet again! what do you here? Shall we give o'er",
+              "reference": "\nand drown? Have you a mind to s",
+              "generated": "                                "
+            }
+          ]
+        },
+        {
+          "steps": 4,
+          "first_byte_accuracy": 0.0,
+          "continuation_byte_accuracy": 0.15625,
+          "repeated_trigram_fraction": 0.9666666666666667,
+          "samples": [
+            {
+              "prompt": "l be my hen.\n\nKATHARINA:\nNo cock of mine; you crow too like a craven.\n\nPETRUCHIO:\nNay, come, Kat",
+              "reference": "e, come; you must not look so so",
+              "generated": "                                "
+            },
+            {
+              "prompt": "IAN:\nLook he's winding up the watch of his wit;\nby and by it will strike.\n\nGONZALO:\nSir,--\n\nSEBA",
+              "reference": "STIAN:\nOne: tell.\n\nGONZALO:\nWhen",
+              "generated": "                                "
+            },
+            {
+              "prompt": " they are louder than\nthe weather or our office.\nYet again! what do you here? Shall we give o'er",
+              "reference": "\nand drown? Have you a mind to s",
+              "generated": "                                "
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "variant": "lower_lr",
+      "training": {
+        "parameters": 771840,
+        "seconds": 12.679206333006732,
+        "peak_gib": 0.16320757567882538,
+        "corpus_window_tokens": 819200,
+        "input_tokens": 819200,
+        "supervised_tokens": 112076,
+        "first_50_loss": 3.695114941596985,
+        "last_50_loss": 3.2659644937515258,
+        "warm_step_median_ms": 15.820041997358203
+      },
+      "heldout": [
+        {
+          "mask_rate": 0.25,
+          "ce": 3.336756446285884,
+          "accuracy": 0.15541090317331163,
+          "targets": 1229
+        },
+        {
+          "mask_rate": 0.5,
+          "ce": 3.3470903769306752,
+          "accuracy": 0.15440613026819924,
+          "targets": 2610
+        },
+        {
+          "mask_rate": 1.0,
+          "ce": 3.355414295196533,
+          "accuracy": 0.1505859375,
+          "targets": 5120
+        }
+      ],
+      "next_byte": {
+        "ce": 3.3604156598448753,
+        "accuracy": 0.14453125,
+        "targets": 1024,
+        "conditioning": "first prediction from a fully masked block; no future text"
+      },
+      "continuations": [
+        {
+          "steps": 1,
+          "first_byte_accuracy": 0.0,
+          "continuation_byte_accuracy": 0.15625,
+          "repeated_trigram_fraction": 0.9666666666666667,
+          "samples": [
+            {
+              "prompt": "l be my hen.\n\nKATHARINA:\nNo cock of mine; you crow too like a craven.\n\nPETRUCHIO:\nNay, come, Kat",
+              "reference": "e, come; you must not look so so",
+              "generated": "                                "
+            },
+            {
+              "prompt": "IAN:\nLook he's winding up the watch of his wit;\nby and by it will strike.\n\nGONZALO:\nSir,--\n\nSEBA",
+              "reference": "STIAN:\nOne: tell.\n\nGONZALO:\nWhen",
+              "generated": "                                "
+            },
+            {
+              "prompt": " they are louder than\nthe weather or our office.\nYet again! what do you here? Shall we give o'er",
+              "reference": "\nand drown? Have you a mind to s",
+              "generated": "                                "
+            }
+          ]
+        },
+        {
+          "steps": 4,
+          "first_byte_accuracy": 0.0,
+          "continuation_byte_accuracy": 0.15625,
+          "repeated_trigram_fraction": 0.9666666666666667,
+          "samples": [
+            {
+              "prompt": "l be my hen.\n\nKATHARINA:\nNo cock of mine; you crow too like a craven.\n\nPETRUCHIO:\nNay, come, Kat",
+              "reference": "e, come; you must not look so so",
+              "generated": "                                "
+            },
+            {
+              "prompt": "IAN:\nLook he's winding up the watch of his wit;\nby and by it will strike.\n\nGONZALO:\nSir,--\n\nSEBA",
+              "reference": "STIAN:\nOne: tell.\n\nGONZALO:\nWhen",
+              "generated": "                                "
+            },
+            {
+              "prompt": " they are louder than\nthe weather or our office.\nYet again! what do you here? Shall we give o'er",
+              "reference": "\nand drown? Have you a mind to s",
+              "generated": "                                "
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "variant": "no_fp8",
+      "training": {
+        "parameters": 771840,
+        "seconds": 9.86720812501153,
+        "peak_gib": 0.15684594586491585,
+        "corpus_window_tokens": 819200,
+        "input_tokens": 819200,
+        "supervised_tokens": 112076,
+        "first_50_loss": 3.598280124664307,
+        "last_50_loss": 3.2647734975814817,
+        "warm_step_median_ms": 11.611312511377037
+      },
+      "heldout": [
+        {
+          "mask_rate": 0.25,
+          "ce": 3.337816280306016,
+          "accuracy": 0.15541090317331163,
+          "targets": 1229
+        },
+        {
+          "mask_rate": 0.5,
+          "ce": 3.347164472674958,
+          "accuracy": 0.15440613026819924,
+          "targets": 2610
+        },
+        {
+          "mask_rate": 1.0,
+          "ce": 3.3555667638778686,
+          "accuracy": 0.1505859375,
+          "targets": 5120
+        }
+      ],
+      "next_byte": {
+        "ce": 3.359984192997217,
+        "accuracy": 0.14453125,
+        "targets": 1024,
+        "conditioning": "first prediction from a fully masked block; no future text"
+      },
+      "continuations": [
+        {
+          "steps": 1,
+          "first_byte_accuracy": 0.0,
+          "continuation_byte_accuracy": 0.15625,
+          "repeated_trigram_fraction": 0.9666666666666667,
+          "samples": [
+            {
+              "prompt": "l be my hen.\n\nKATHARINA:\nNo cock of mine; you crow too like a craven.\n\nPETRUCHIO:\nNay, come, Kat",
+              "reference": "e, come; you must not look so so",
+              "generated": "                                "
+            },
+            {
+              "prompt": "IAN:\nLook he's winding up the watch of his wit;\nby and by it will strike.\n\nGONZALO:\nSir,--\n\nSEBA",
+              "reference": "STIAN:\nOne: tell.\n\nGONZALO:\nWhen",
+              "generated": "                                "
+            },
+            {
+              "prompt": " they are louder than\nthe weather or our office.\nYet again! what do you here? Shall we give o'er",
+              "reference": "\nand drown? Have you a mind to s",
+              "generated": "                                "
+            }
+          ]
+        },
+        {
+          "steps": 4,
+          "first_byte_accuracy": 0.0,
+          "continuation_byte_accuracy": 0.15625,
+          "repeated_trigram_fraction": 0.9666666666666667,
+          "samples": [
+            {
+              "prompt": "l be my hen.\n\nKATHARINA:\nNo cock of mine; you crow too like a craven.\n\nPETRUCHIO:\nNay, come, Kat",
+              "reference": "e, come; you must not look so so",
+              "generated": "                                "
+            },
+            {
+              "prompt": "IAN:\nLook he's winding up the watch of his wit;\nby and by it will strike.\n\nGONZALO:\nSir,--\n\nSEBA",
+              "reference": "STIAN:\nOne: tell.\n\nGONZALO:\nWhen",
+              "generated": "                                "
+            },
+            {
+              "prompt": " they are louder than\nthe weather or our office.\nYet again! what do you here? Shall we give o'er",
+              "reference": "\nand drown? Have you a mind to s",
+              "generated": "                                "
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "variant": "full_precision",
+      "training": {
+        "parameters": 771840,
+        "seconds": 8.319661292014644,
+        "peak_gib": 0.15719353035092354,
+        "corpus_window_tokens": 819200,
+        "input_tokens": 819200,
+        "supervised_tokens": 112076,
+        "first_50_loss": 3.5774020290374757,
+        "last_50_loss": 3.2648011827468872,
+        "warm_step_median_ms": 9.69770850497298
+      },
+      "heldout": [
+        {
+          "mask_rate": 0.25,
+          "ce": 3.3377155648488355,
+          "accuracy": 0.15541090317331163,
+          "targets": 1229
+        },
+        {
+          "mask_rate": 0.5,
+          "ce": 3.347396511501736,
+          "accuracy": 0.15440613026819924,
+          "targets": 2610
+        },
+        {
+          "mask_rate": 1.0,
+          "ce": 3.355730652809143,
+          "accuracy": 0.1505859375,
+          "targets": 5120
+        }
+      ],
+      "next_byte": {
+        "ce": 3.3603133652359247,
+        "accuracy": 0.14453125,
+        "targets": 1024,
+        "conditioning": "first prediction from a fully masked block; no future text"
+      },
+      "continuations": [
+        {
+          "steps": 1,
+          "first_byte_accuracy": 0.0,
+          "continuation_byte_accuracy": 0.15625,
+          "repeated_trigram_fraction": 0.9666666666666667,
+          "samples": [
+            {
+              "prompt": "l be my hen.\n\nKATHARINA:\nNo cock of mine; you crow too like a craven.\n\nPETRUCHIO:\nNay, come, Kat",
+              "reference": "e, come; you must not look so so",
+              "generated": "                                "
+            },
+            {
+              "prompt": "IAN:\nLook he's winding up the watch of his wit;\nby and by it will strike.\n\nGONZALO:\nSir,--\n\nSEBA",
+              "reference": "STIAN:\nOne: tell.\n\nGONZALO:\nWhen",
+              "generated": "                                "
+            },
+            {
+              "prompt": " they are louder than\nthe weather or our office.\nYet again! what do you here? Shall we give o'er",
+              "reference": "\nand drown? Have you a mind to s",
+              "generated": "                                "
+            }
+          ]
+        },
+        {
+          "steps": 4,
+          "first_byte_accuracy": 0.0,
+          "continuation_byte_accuracy": 0.15625,
+          "repeated_trigram_fraction": 0.9666666666666667,
+          "samples": [
+            {
+              "prompt": "l be my hen.\n\nKATHARINA:\nNo cock of mine; you crow too like a craven.\n\nPETRUCHIO:\nNay, come, Kat",
+              "reference": "e, come; you must not look so so",
+              "generated": "                                "
+            },
+            {
+              "prompt": "IAN:\nLook he's winding up the watch of his wit;\nby and by it will strike.\n\nGONZALO:\nSir,--\n\nSEBA",
+              "reference": "STIAN:\nOne: tell.\n\nGONZALO:\nWhen",
+              "generated": "                                "
+            },
+            {
+              "prompt": " they are louder than\nthe weather or our office.\nYet again! what do you here? Shall we give o'er",
+              "reference": "\nand drown? Have you a mind to s",
+              "generated": "                                "
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "variant": "equal_sequence",
+      "training": {
+        "parameters": 771840,
+        "seconds": 24.13644083298277,
+        "peak_gib": 0.16265836358070374,
+        "corpus_window_tokens": 1638400,
+        "input_tokens": 1638400,
+        "supervised_tokens": 225675,
+        "first_50_loss": 3.6090330123901366,
+        "last_50_loss": 3.2952964162826537,
+        "warm_step_median_ms": 15.938562486553565
+      },
+      "heldout": [
+        {
+          "mask_rate": 0.25,
+          "ce": 3.305401273623436,
+          "accuracy": 0.15541090317331163,
+          "targets": 1229
+        },
+        {
+          "mask_rate": 0.5,
+          "ce": 3.32389153374566,
+          "accuracy": 0.15440613026819924,
+          "targets": 2610
+        },
+        {
+          "mask_rate": 1.0,
+          "ce": 3.3464234828948975,
+          "accuracy": 0.1505859375,
+          "targets": 5120
+        }
+      ],
+      "next_byte": {
+        "ce": 3.344876855611801,
+        "accuracy": 0.14453125,
+        "targets": 1024,
+        "conditioning": "first prediction from a fully masked block; no future text"
+      },
+      "continuations": [
+        {
+          "steps": 1,
+          "first_byte_accuracy": 0.0,
+          "continuation_byte_accuracy": 0.15625,
+          "repeated_trigram_fraction": 0.9666666666666667,
+          "samples": [
+            {
+              "prompt": "l be my hen.\n\nKATHARINA:\nNo cock of mine; you crow too like a craven.\n\nPETRUCHIO:\nNay, come, Kat",
+              "reference": "e, come; you must not look so so",
+              "generated": "                                "
+            },
+            {
+              "prompt": "IAN:\nLook he's winding up the watch of his wit;\nby and by it will strike.\n\nGONZALO:\nSir,--\n\nSEBA",
+              "reference": "STIAN:\nOne: tell.\n\nGONZALO:\nWhen",
+              "generated": "                                "
+            },
+            {
+              "prompt": " they are louder than\nthe weather or our office.\nYet again! what do you here? Shall we give o'er",
+              "reference": "\nand drown? Have you a mind to s",
+              "generated": "                                "
+            }
+          ]
+        },
+        {
+          "steps": 4,
+          "first_byte_accuracy": 0.0,
+          "continuation_byte_accuracy": 0.15625,
+          "repeated_trigram_fraction": 0.9666666666666667,
+          "samples": [
+            {
+              "prompt": "l be my hen.\n\nKATHARINA:\nNo cock of mine; you crow too like a craven.\n\nPETRUCHIO:\nNay, come, Kat",
+              "reference": "e, come; you must not look so so",
+              "generated": "                                "
+            },
+            {
+              "prompt": "IAN:\nLook he's winding up the watch of his wit;\nby and by it will strike.\n\nGONZALO:\nSir,--\n\nSEBA",
+              "reference": "STIAN:\nOne: tell.\n\nGONZALO:\nWhen",
+              "generated": "                                "
+            },
+            {
+              "prompt": " they are louder than\nthe weather or our office.\nYet again! what do you here? Shall we give o'er",
+              "reference": "\nand drown? Have you a mind to s",
+              "generated": "                                "
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "variant": "low_mask",
+      "training": {
+        "parameters": 771840,
+        "seconds": 21.49118041602196,
+        "peak_gib": 0.16322283446788788,
+        "corpus_window_tokens": 1638400,
+        "input_tokens": 1638400,
+        "supervised_tokens": 102878,
+        "first_50_loss": 3.6110610961914062,
+        "last_50_loss": 3.1771867895126342,
+        "warm_step_median_ms": 13.72831201297231
+      },
+      "heldout": [
+        {
+          "mask_rate": 0.25,
+          "ce": 3.1129548807664067,
+          "accuracy": 0.1757526444263629,
+          "targets": 1229
+        },
+        {
+          "mask_rate": 0.5,
+          "ce": 3.168071200199054,
+          "accuracy": 0.16551724137931034,
+          "targets": 2610
+        },
+        {
+          "mask_rate": 1.0,
+          "ce": 3.3543371081352236,
+          "accuracy": 0.15,
+          "targets": 5120
+        }
+      ],
+      "next_byte": {
+        "ce": 3.225817449390888,
+        "accuracy": 0.150390625,
+        "targets": 1024,
+        "conditioning": "first prediction from a fully masked block; no future text"
+      },
+      "continuations": [
+        {
+          "steps": 1,
+          "first_byte_accuracy": 0.0,
+          "continuation_byte_accuracy": 0.15234375,
+          "repeated_trigram_fraction": 0.95,
+          "samples": [
+            {
+              "prompt": "l be my hen.\n\nKATHARINA:\nNo cock of mine; you crow too like a craven.\n\nPETRUCHIO:\nNay, come, Kat",
+              "reference": "e, come; you must not look so so",
+              "generated": "                                "
+            },
+            {
+              "prompt": "IAN:\nLook he's winding up the watch of his wit;\nby and by it will strike.\n\nGONZALO:\nSir,--\n\nSEBA",
+              "reference": "STIAN:\nOne: tell.\n\nGONZALO:\nWhen",
+              "generated": "\n                               "
+            },
+            {
+              "prompt": " they are louder than\nthe weather or our office.\nYet again! what do you here? Shall we give o'er",
+              "reference": "\nand drown? Have you a mind to s",
+              "generated": "                                "
+            }
+          ]
+        },
+        {
+          "steps": 4,
+          "first_byte_accuracy": 0.0,
+          "continuation_byte_accuracy": 0.15625,
+          "repeated_trigram_fraction": 0.9666666666666667,
+          "samples": [
+            {
+              "prompt": "l be my hen.\n\nKATHARINA:\nNo cock of mine; you crow too like a craven.\n\nPETRUCHIO:\nNay, come, Kat",
+              "reference": "e, come; you must not look so so",
+              "generated": "                                "
+            },
+            {
+              "prompt": "IAN:\nLook he's winding up the watch of his wit;\nby and by it will strike.\n\nGONZALO:\nSir,--\n\nSEBA",
+              "reference": "STIAN:\nOne: tell.\n\nGONZALO:\nWhen",
+              "generated": "                                "
+            },
+            {
+              "prompt": " they are louder than\nthe weather or our office.\nYet again! what do you here? Shall we give o'er",
+              "reference": "\nand drown? Have you a mind to s",
+              "generated": "                                "
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "variant": "ar_auxiliary",
+      "training": {
+        "parameters": 771840,
+        "seconds": 28.697612209012732,
+        "peak_gib": 0.2796277888119221,
+        "corpus_window_tokens": 1638400,
+        "input_tokens": 1638400,
+        "supervised_tokens": 225675,
+        "first_50_loss": 7.039572973251342,
+        "last_50_loss": 5.004002370834351,
+        "warm_step_median_ms": 16.99852049932815
+      },
+      "heldout": [
+        {
+          "mask_rate": 0.25,
+          "ce": 2.8589103208313733,
+          "accuracy": 0.2229454841334418,
+          "targets": 1229
+        },
+        {
+          "mask_rate": 0.5,
+          "ce": 2.9844015070305017,
+          "accuracy": 0.19846743295019156,
+          "targets": 2610
+        },
+        {
+          "mask_rate": 1.0,
+          "ce": 3.305482733249664,
+          "accuracy": 0.1552734375,
+          "targets": 5120
+        }
+      ],
+      "next_byte": {
+        "ce": 2.5399272721260786,
+        "accuracy": 0.279296875,
+        "targets": 1024,
+        "conditioning": "first prediction from a fully masked block; no future text"
+      },
+      "continuations": [
+        {
+          "steps": 1,
+          "first_byte_accuracy": 0.25,
+          "continuation_byte_accuracy": 0.1640625,
+          "repeated_trigram_fraction": 0.9375,
+          "samples": [
+            {
+              "prompt": "l be my hen.\n\nKATHARINA:\nNo cock of mine; you crow too like a craven.\n\nPETRUCHIO:\nNay, come, Kat",
+              "reference": "e, come; you must not look so so",
+              "generated": "                                "
+            },
+            {
+              "prompt": "IAN:\nLook he's winding up the watch of his wit;\nby and by it will strike.\n\nGONZALO:\nSir,--\n\nSEBA",
+              "reference": "STIAN:\nOne: tell.\n\nGONZALO:\nWhen",
+              "generated": "EE                              "
+            },
+            {
+              "prompt": " they are louder than\nthe weather or our office.\nYet again! what do you here? Shall we give o'er",
+              "reference": "\nand drown? Have you a mind to s",
+              "generated": "                                "
+            }
+          ]
+        },
+        {
+          "steps": 4,
+          "first_byte_accuracy": 0.25,
+          "continuation_byte_accuracy": 0.07421875,
+          "repeated_trigram_fraction": 0.33333333333333337,
+          "samples": [
+            {
+              "prompt": "l be my hen.\n\nKATHARINA:\nNo cock of mine; you crow too like a craven.\n\nPETRUCHIO:\nNay, come, Kat",
+              "reference": "e, come; you must not look so so",
+              "generated": "      tttt t     tt hohhho n   t"
+            },
+            {
+              "prompt": "IAN:\nLook he's winding up the watch of his wit;\nby and by it will strike.\n\nGONZALO:\nSir,--\n\nSEBA",
+              "reference": "STIAN:\nOne: tell.\n\nGONZALO:\nWhen",
+              "generated": "Io oooot  tt       tto t t    tt"
+            },
+            {
+              "prompt": " they are louder than\nthe weather or our office.\nYet again! what do you here? Shall we give o'er",
+              "reference": "\nand drown? Have you a mind to s",
+              "generated": "      t ttoo  thhon notttt      "
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "ordered_context_test": {
+    "seed": 1337,
+    "steps": 601,
+    "prefix_length": 24,
+    "block_length": 8,
+    "heldout_sequences": 256,
+    "heldout_last_token_copy_accuracy": 1.0
+  }
+}

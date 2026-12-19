@@ -111,6 +111,8 @@ BLT code isolated from `train.py` path so BLT experiments don't entangle origina
   (DiffusionBlocks default; `--train-mode ar` for end-to-end next-token CE)
 - `mlx_generate.py`: AR (+ MTP speculative) generate; dblock checkpoints decode token
   by token, B denoiser evals per token
+- `mlx_block_diffusion.py`: separate experimental ternary token-block diffusion
+  model with local-corpus training, held-out evaluation, and parallel generation
 - `mlx_convert.py`: warm-convert PyTorch C-MUD checkpoints to MLX
 - `mlx_path_kernel.py`: trainable custom Metal solve for PaTH-FoX
 - `mlx_rfmoe_kernel.py`: differentiable conditional Metal expert projections
@@ -295,6 +297,101 @@ python3 mlx_train.py                       # DiffusionBlocks, B=4
 python3 mlx_train.py --dblock-blocks 1     # Huginn single-pass
 python3 mlx_train.py --train-mode ar       # end-to-end AR
 ```
+
+### Experimental token-block diffusion (parallel token generation)
+
+`mlx_block_diffusion.py` implements **blocks of tokens**, unlike DiffusionBlocks'
+groups of layers. A completed prefix is cached with causal attention; every
+position in the active block can attend to that prefix and the entire active
+block. The sampler starts with mask tokens and greedily reveals the most
+confident positions over `--denoise-steps` passes. Accepted positions stay fixed.
+For example, a 32-token block and 4 steps reveals 8 positions per pass.
+
+This is a new model/checkpoint format, trained from scratch. It reuses
+`MLXHBitLinear` (ternary STE weights and fp8 activation simulation), with standard
+scaled dot-product attention, RoPE positions, and dense embeddings/output head.
+It does not include PaTH, Infini, recurrent loops, Engram, MTP, or layer-wise
+DiffusionBlocks training.
+
+**Why RoPE here and PaTH-FoX in the main model:** PaTH as implemented is causal.
+A backward (j > i) direction is mathematically definable, since each Householder
+factor is symmetric and the reversed product needs no inverse, but it would need a
+non-causal kernel, transforms that cross from the clean stream into the noisy one for
+`all_blocks_loss`, and validation with [MASK]-derived transforms. RoPE is relative,
+works in both directions, and needs none of that. Planned hybrid if token diffusion becomes the main path: PaTH on
+the clean causal prefix, the active block placed at the prefix-end PaTH position, and
+RoPE for order inside the block. `positions="learned"` keeps the original absolute
+embeddings; checkpoints saved before RoPE load as learned. The 29 October pilot
+results used learned positions. Existing AR/dblock checkpoints cannot be loaded into it.
+The prototype currently uses dense effective ternary weights, not packed inference
+kernels; reduced sequential passes are not a guarantee of lower wall-clock latency.
+
+Train on a local UTF-8 corpus (the corpus is tokenized into memory):
+
+```bash
+.venv/bin/python mlx_block_diffusion.py train \
+  --text /path/to/train.txt --output-dir runs/token_diffusion \
+  --token-block-size 32 --max-seq-len 512 --steps 1000
+
+.venv/bin/python mlx_block_diffusion.py evaluate \
+  --checkpoint runs/token_diffusion --text /path/to/heldout.txt
+
+.venv/bin/python mlx_block_diffusion.py generate \
+  --checkpoint runs/token_diffusion --prompt 'Once upon a time' \
+  --max-new-tokens 128 --denoise-steps 4
+```
+
+The default tokenizer is the existing hierarchical tokenizer. `--tokenizer byte`
+uses UTF-8 bytes plus BOS/EOS for a small, self-contained smoke experiment; byte
+throughput should not be compared directly to hierarchical-token throughput.
+Training samples varying prefix/block lengths and mask rates, with 10% fully
+masked examples. Its loss is masked reconstruction CE, not an ELBO or AR
+perplexity. Evaluation reports masked CE and accuracy at 25%, 50%, and 100%
+corruption on a separate held-out file. These metrics alone do not establish
+multi-step generation quality.
+
+After each completed block the sampler recomputes its clean causal K/V before
+extending the cache. No noisy-block cache is reused across denoising passes. The
+final block needs no cache commit. Generation reports denoising and commit forward
+counts, elapsed time (including prompt prefill, excluding checkpoint loading), and
+tokens/second. Output length includes EOS if generated. Requests exceeding the
+configured context are rejected rather than silently truncating the prefix.
+
+Before scaling up, compare held-out reconstruction and generated samples across
+step counts (for example 1/2/4/8), then measure end-to-end latency against a matched
+AR baseline on the same hardware, tokenizer, and output lengths. The
+[initial benchmark](benchmarks/2026-10-29-token-diffusion.md) measures faster
+generation against a matched dense AR baseline, with poor diffusion text quality.
+A quality-preserving advantage over packed AR remains unproven. Checkpoints save
+model weights/configuration only; optimizer resume is not implemented.
+
+`benchmark_block_diffusion.py` trains matched byte-level AR and diffusion arms
+from identical initial weights, using identical corpus windows, AdamW, fp32, and
+optimizer-step budgets. It splits the corpus contiguously 90/10 before sampling.
+AR supervises every next byte; diffusion supervises only masked positions in the
+last token block, so supervised-target counts are reported separately. This is a
+pilot of the standard-attention backbone, not a comparison against the optimized
+PaTH AR decoder or a chatbot quality evaluation.
+
+```bash
+mkdir -p runs/token-diffusion-benchmark
+curl -fsSL https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt \
+  -o runs/token-diffusion-benchmark/shakespeare.txt
+.venv/bin/python benchmark_block_diffusion.py \
+  --text runs/token-diffusion-benchmark/shakespeare.txt \
+  --output-dir runs/token-diffusion-benchmark/pilot
+```
+
+Results include training logs/checkpoints, held-out reconstruction metrics,
+next-byte predictions with no future text visible, held-out continuation samples,
+and warm fixed-length generation timings (including prefill/cache commits).
+The timing sweep runs both ordinary effective ternary weights and precomputed
+dense ternary weights (`pinned_dense_ternary`), with warmup and repeated trials.
+Both use fp8 activation simulation and dense matmuls, not packed kernels.
+Use `--arms diffusion --steps 6400` for a longer diffusion diagnostic, or
+`--inference-only --widths 512 1024 --num-layers 8` to test latency scaling without
+training/quality claims. Prompts longer than the training sequence are timing
+tests only, since their learned position embeddings have not been trained.
 
 ### MLX activation checkpointing
 

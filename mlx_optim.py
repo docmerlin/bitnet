@@ -12,7 +12,7 @@ from training.token_progress import momentum_warmup
 
 
 QUANT_BLOCK_SIZE = 2048
-MASTER_DTYPES = {"float32": mx.float32, "bfloat16": mx.bfloat16}
+MASTER_DTYPES = {"float32": mx.float32, "float16": mx.float16, "bfloat16": mx.bfloat16}
 
 _RECTANGULAR_LOWER_SOLVE = mx.fast.metal_kernel(
     name="mud_rectangular_lower_solve",
@@ -183,9 +183,13 @@ def mud_decorrelate(
 
 
 def cautious_mask(update: mx.array, gradient: mx.array) -> mx.array:
-    mask = (update * gradient > 0).astype(update.dtype)
-    scale = update.size / mx.maximum(mx.sum(mask), 1.0)
-    return update * mask * scale
+    mask = update * gradient > 0
+    active = gradient != 0
+    scale = (
+        mx.sum(active.astype(mx.float32))
+        / mx.maximum(mx.sum(mask.astype(mx.float32)), 1.0)
+    ).astype(update.dtype)
+    return update * mask.astype(update.dtype) * scale
 
 
 def cautious_decay(update: mx.array, parameter: mx.array) -> mx.array:
@@ -252,7 +256,7 @@ class MUD(optim.Optimizer):
         weight_decay: float = 0.0,
         block_size: int | None = None,
         eight_bit: bool = False,
-        master_dtype: str = "float32",
+        master_dtype: str = "float16",
         cautious_weight_decay: bool = True,
     ):
         super().__init__()
@@ -319,12 +323,14 @@ class MUD(optim.Optimizer):
             state.pop("momentum_buffer_scale", None)
         learning_rate = self.learning_rate.astype(mx.float32)
         master_parameter = state.get("master_parameter", parameter.astype(MASTER_DTYPES[self.master_dtype]))
+        master_f32 = master_parameter.astype(mx.float32)
         decay = learning_rate * self.weight_decay
         if self.cautious_weight_decay:
-            decay = decay * cautious_decay(update, master_parameter.astype(mx.float32))
-        master_parameter = (
-            master_parameter * (1.0 - decay) - learning_rate * update
-        ).astype(MASTER_DTYPES[self.master_dtype])
+            decay = decay * cautious_decay(update, master_f32)
+        next_master_f32 = master_f32 * (1.0 - decay) - learning_rate * update
+        if self.master_dtype == "float16":
+            next_master_f32 = mx.clip(next_master_f32, -65504.0, 65504.0)
+        master_parameter = next_master_f32.astype(MASTER_DTYPES[self.master_dtype])
         state["master_parameter"] = master_parameter
         return master_parameter.astype(parameter_dtype)
 
@@ -408,7 +414,7 @@ class CMUD(optim.MultiOptimizer):
         eight_bit: bool = True,
         mud_eight_bit: bool = False,
         block_size: int | None = None,
-        mud_master_dtype: str = "float32",
+        mud_master_dtype: str = "float16",
         embedding_learning_rate: float | None = None,
         cautious_weight_decay: bool = True,
         clion_interval: int = 1,
@@ -472,11 +478,13 @@ class CMUD(optim.MultiOptimizer):
 
     @classmethod
     def _is_mud_parameter(cls, path: str, parameter: mx.array) -> bool:
-        depthwise_conv = path.endswith("short_conv_weight")
+        depthwise_conv = path.endswith("short_conv_weight") or path.endswith("path_conv_weight")
+        depth_query = path.endswith("attn_res_mix.proj.weight") or path.endswith("mlp_res_mix.proj.weight")
         return (
             parameter.ndim == 2
             and not cls._is_embedding_parameter(path, parameter)
             and not depthwise_conv
+            and not depth_query
         )
 
     def should_update_clion(self, optimizer_step_index: int) -> bool:

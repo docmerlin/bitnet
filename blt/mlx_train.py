@@ -61,8 +61,14 @@ class BLTCMUD(CMUD):
         super().__init__(block_size=block_size, **kwargs)
 
     @staticmethod
-    def _is_mud_parameter(path: str, parameter: mx.array) -> bool:
-        if path.endswith("byte_embeddings.weight"):
+    def _is_embedding_parameter(path: str, parameter: mx.array) -> bool:
+        if path.endswith("byte_embeddings.weight") or path.endswith("output_head.weight"):
+            return True
+        return CMUD._is_embedding_parameter(path, parameter)
+
+    @classmethod
+    def _is_mud_parameter(cls, path: str, parameter: mx.array) -> bool:
+        if cls._is_embedding_parameter(path, parameter):
             return False
         return CMUD._is_mud_parameter(path, parameter)
 
@@ -83,7 +89,7 @@ class TrainingConfig:
     seed: int = 0
     mud_block_size: int = MUD_BLOCK_SIZE
     mud_eight_bit: bool = False
-    mud_master_dtype: str = "float32"
+    mud_master_dtype: str = "float16"
     compile_step: bool = True
     # Patch-count bucket for compiled runs; see pad_patch_lengths_to_bucket.
     # Ignored when patches_per_sequence is set, and unsafe with the BitNet
@@ -210,18 +216,20 @@ class MLXBLTTrainer:
         self._apply_step = None
         # Config-time rather than per-batch: detecting padding means reading the
         # mask, which forces a sync and blocks compilation.
-        if (
-            not getattr(model.global_transformer, "accepts_padding", True)
-            and config.patches_per_sequence is None
-            and config.patch_bucket > 0
-            and patcher is not None
-        ):
-            raise ValueError(
-                "this global backbone cannot take padded patches, but entropy "
-                "patching with patch_bucket > 0 produces them. Set "
-                "patches_per_sequence for stable shapes without padding, or "
-                "patch_bucket=0 to accept recompiles."
-            )
+        if not getattr(model.global_transformer, "accepts_padding", True) and config.patches_per_sequence is None:
+            entropy_pads = patcher is not None and (config.patch_bucket > 0 or config.batch_size > 1)
+            cache_pads = False
+            if self.has_teacher:
+                arrays = getattr(source, "_arrays", None)
+                if arrays and "patch_lengths" in arrays:
+                    cache_pads = bool(np.any(np.asarray(arrays["patch_lengths"]) == 0))
+            if entropy_pads or cache_pads:
+                raise ValueError(
+                    "this global backbone cannot take padded patches, but the configured "
+                    "patching/source produces zero-padded patches. Set patches_per_sequence "
+                    "for fixed-width unpadded patches (or use batch_size=1, patch_bucket=0 "
+                    "with an entropy patcher)."
+                )
         if config.compile_step:
             # The forward validates its attention mask by reading it, which
             # forces a sync and makes compilation impossible. Batches here are
@@ -500,7 +508,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--log-every", type=int, default=10)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--mud-eight-bit", action="store_true", help="Store MUD momentum in int8.")
-    parser.add_argument("--mud-master-dtype", choices=["float32", "bfloat16"], default="float32")
+    parser.add_argument("--mud-master-dtype", choices=["float32", "float16", "bfloat16"], default="float16")
     parser.add_argument(
         "--mud-block-size",
         type=int,
@@ -511,6 +519,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--global-dim", type=int, default=512)
     parser.add_argument("--decoder-dim", type=int, default=256)
     parser.add_argument("--patch-size", type=int, default=4)
+    parser.add_argument("--mid-fixed-scale", type=float, default=None, help="Experimental; see TernaryBLTConfig.")
     return parser
 
 
@@ -523,6 +532,7 @@ def main(argv: list[str] | None = None) -> None:
         decoder_dim=args.decoder_dim,
         patch_size=args.patch_size,
         mtp_depth=args.mtp_depth,
+        mid_fixed_scale=args.mid_fixed_scale,
     )
     mx.random.seed(args.seed)
 

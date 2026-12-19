@@ -145,16 +145,14 @@ def test_mlp_matches_torch():
 
 
 def test_mid_proj_starts_as_identity():
-    # The torch MLP seeds mid_proj to the identity so a fresh model behaves like
-    # the classic two-matrix SwiGLU. A random init here would change cold-start
-    # dynamics without changing any test that only checks shapes.
-    # The *effective* weight, not the raw one: these are ternary layers and the
-    # forward uses quantize(weight). Asserting the raw weight is eye(N) is what
-    # let the real bug through -- the per-row scale is mean(|row|) = 1/N for an
-    # identity row, so a raw eye(N) quantised to eye(N)/N, a 1/N attenuator.
+    # The MLP seeds mid_proj to a true forward-pass identity so a fresh model
+    # behaves like the classic two-matrix SwiGLU: H when use_hadamard=True
+    # ((x @ H) @ H.T == x), or eye(N)*N when use_hadamard=False.
     mlx_mlp = MLXTernaryMLP(64, 4.0, config=_config())
-    effective = np.asarray(mlx_mlp.mid_proj.effective_weight())
-    assert np.allclose(effective, np.eye(256, dtype=np.float32), atol=1e-6)
+    x = mx.random.normal((2, 8, 256))
+    out = mlx_mlp.mid_proj(x)
+    mx.eval(x, out)
+    assert np.allclose(np.asarray(out), np.asarray(x), atol=1e-4, rtol=1e-4)
 
 
 @pytest.mark.parametrize("local_window", [None, 4])

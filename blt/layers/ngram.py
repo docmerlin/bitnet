@@ -44,14 +44,14 @@ class HashNgramEmbedding(nn.Module):
         indices: list[torch.Tensor] = [None] * len(self.sizes)
         valid: list[torch.Tensor] = [None] * len(self.sizes)
         positions = torch.arange(length, device=ids.device)
-        for lag in range(max(self.sizes)):
-            if lag == 0:
-                shifted = ids
-            elif lag < length:
-                pad = ids.new_full((batch, lag), HASH_PAD)
-                shifted = torch.cat((pad, ids[:, : length - lag]), dim=1)
-            else:
-                shifted = ids.new_full((batch, length), HASH_PAD)
+        max_size = max(self.sizes)
+        padded = torch.cat(
+            (ids.new_full((batch, max_size - 1), HASH_PAD), ids),
+            dim=1,
+        )
+        for lag in range(max_size):
+            start = max_size - 1 - lag
+            shifted = padded[:, start : start + length]
             running = (running + shifted * self.bases[lag]) % HASH_MODULUS
             size = lag + 1
             if size in wanted:

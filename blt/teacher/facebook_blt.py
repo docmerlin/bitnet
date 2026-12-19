@@ -139,13 +139,13 @@ class FacebookBLTTeacher:
             captured["encoder_patches"] = kwargs["embeds"]
             captured["global_hidden"] = output[0]
 
-        def capture_decoder(module, args):
-            captured["decoder_hidden"] = args[0]
+        def capture_decoder(module, args, output):
+            captured["decoder_hidden"] = output
 
         handles = [
             self.model.local_encoder.register_forward_hook(capture_encoder),
             self.model.global_transformer.register_forward_hook(capture_global, with_kwargs=True),
-            self.model.local_decoder.norm.register_forward_pre_hook(capture_decoder),
+            self.model.local_decoder.norm.register_forward_hook(capture_decoder),
         ]
         try:
             # Upstream owns decoder_patch_ids_from_lengths, cross-attention,

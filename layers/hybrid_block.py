@@ -152,17 +152,12 @@ class HybridTransformerBlock(nn.Module):
             inter = config.intermediate_size
             self.ffn_up = HBitLinear(config.hidden_size, inter * 2, bias=False, config=config)
             self.ffn_mid = HBitLinear(inter, inter, bias=False, config=config)
-            # eye(I)*I, not eye(I): the per-output-channel scale is mean(|row|),
-            # so a plain identity row (one 1, I-1 zeros) has scale 1/I and
-            # quantises to eye(I)/I -- a 1/1024 attenuator, not a pass-through.
-            # Scaling by I makes mean(|row|) = 1 so the quantised weight is
-            # exactly eye(I). See layers.rfmoe.RFMoEExpert and
-            # blt.layers.transformer_block.
-            with torch.no_grad():
-                self.ffn_mid.weight.copy_(
-                    torch.eye(inter, device=self.ffn_mid.weight.device, dtype=self.ffn_mid.weight.dtype)
-                    * inter
-                )
+            from training.arch_upgrade import copy_square_identity_
+
+            copy_square_identity_(
+                self.ffn_mid.weight,
+                hadamard=self.ffn_mid.hadamard_size is not None,
+            )
             self.ffn_down = HBitLinear(inter, config.hidden_size, bias=False, config=config)
 
         # sigmoid(0)=0.5 at init: attention path starts damped.
@@ -279,12 +274,14 @@ class HybridTransformerBlock(nn.Module):
             if self.engram is not None:
                 if input_ids is None:
                     raise ValueError("input_ids are required by Engram layers")
-                h = h + self.engram(
+                engram_delta = self.engram(
                     h,
                     input_ids,
                     attention_mask=attention_mask,
                     segment_ids=segment_ids,
                 )
+                stream.add_sublayer(engram_delta)
+                h = h + engram_delta
 
             attn_out = self._mixer(
                 self.attn_norm(h),

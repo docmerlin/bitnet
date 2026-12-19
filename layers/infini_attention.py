@@ -63,6 +63,7 @@ class InfiniAttention(nn.Module):
         self.memory_dim = int(getattr(config, "infini_memory_expand", 0)) or self.head_dim
         if self.memory_dim != self.head_dim:
             self.memory_proj = nn.Linear(self.head_dim, self.memory_dim, bias=False)
+            self._init_memory_proj()
 
         self.q_norm = nn.RMSNorm(self.head_dim, eps=config.rms_norm_eps)
         self.k_norm = nn.RMSNorm(self.head_dim, eps=config.rms_norm_eps)
@@ -79,6 +80,11 @@ class InfiniAttention(nn.Module):
             persistent=False,
         )
         self.register_buffer("memory_initialized", torch.zeros(0, dtype=torch.bool), persistent=False)
+
+    def _init_memory_proj(self) -> None:
+        if hasattr(self, "memory_proj") and getattr(self.config, "infini_feature_map", "elu") == "favor":
+            with torch.no_grad():
+                self.memory_proj.weight.normal_(mean=0.0, std=1.0)
 
     def _load_from_state_dict(
         self,
@@ -147,7 +153,7 @@ class InfiniAttention(nn.Module):
             return
         initialized = state.get("memory_initialized")
         if initialized is not None:
-            self.memory_initialized = initialized.to(device=device)
+            self.memory_initialized = initialized.to(device=device).clone()
         else:
             self.memory_initialized = self.memory_z.flatten(1).count_nonzero(dim=1).bool()
 
@@ -169,12 +175,13 @@ class InfiniAttention(nn.Module):
             self.load_memory_state(previous_state)
 
     def _sigma(self, x: torch.Tensor) -> torch.Tensor:
-        """phi() of the key/query features; see mlx_model.MLXPaTHAttention._memory_features."""
-        projected = self.memory_proj(x) if self.memory_dim != self.head_dim else x
+        """phi() of the key/query features; mirrors mlx_model.MLXPaTHAttention._memory_features."""
         if getattr(self.config, "infini_feature_map", "elu") == "favor":
-            norm = x.pow(2).sum(dim=-1, keepdim=True) / 2
-            shift = projected.max(dim=-1, keepdim=True).values
-            return torch.exp(projected - norm - shift)
+            x_scaled = x * (self.head_dim ** -0.25)
+            projected = self.memory_proj(x_scaled) if self.memory_dim != self.head_dim else x_scaled
+            norm = x_scaled.pow(2).sum(dim=-1, keepdim=True) * 0.5
+            return torch.exp((projected - norm).clamp(max=20.0)) * (self.memory_dim ** -0.5)
+        projected = self.memory_proj(x) if self.memory_dim != self.head_dim else x
         return F.elu(projected) + 1.0
 
     def _retrieve_memory(
@@ -184,11 +191,12 @@ class InfiniAttention(nn.Module):
         memory_z: torch.Tensor,
     ) -> torch.Tensor:
         """A_mem = σ(Q) M / (σ(Q) z). q: (B,H,T,D); M: (B,H,D,D); z: (B,H,D)."""
-        sq = self._sigma(q.float())
-        numerator = torch.matmul(sq, memory_m)
-        denominator = torch.einsum("bhtd,bhd->bht", sq, memory_z).unsqueeze(-1)
-        denominator = denominator.clamp_min(self._memory_eps)
-        return numerator / denominator
+        with torch.autocast(device_type=q.device.type, enabled=False):
+            sq = self._sigma(q.float())
+            numerator = torch.matmul(sq, memory_m.float())
+            denominator = torch.einsum("bhtd,bhd->bht", sq, memory_z.float()).unsqueeze(-1)
+            denominator = denominator.clamp_min(self._memory_eps)
+            return numerator / denominator
 
     def _update_memory_state(
         self,
@@ -196,27 +204,38 @@ class InfiniAttention(nn.Module):
         v: torch.Tensor,
         memory_m: torch.Tensor,
         memory_z: torch.Tensor,
+        *,
+        reset_rows: Optional[torch.Tensor] = None,
+        key_mask: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Linear or Linear+Delta associative update (paper eqs. 8–9).
 
         Truncated BPTT, window 1: history is detached, this chunk's K/V stay live.
-        Keeps gradient on the write path while matching the MLX port, which cannot
-        afford full BPTT here (see ``mlx_model.MLXPaTHAttention._next_memory``).
+        When ``reset_rows`` (B,) is given, those rows clear their prior bank
+        before writing (used on packed document boundaries). ``key_mask`` (B, W)
+        restricts writes to keys in the chunk's trailing document.
         """
-        memory_m = memory_m.detach()
-        memory_z = memory_z.detach()
-        sk = self._sigma(k.float())
-        vf = v.float()
-        if self.use_delta_rule:
-            denominator = torch.einsum("bhtd,bhd->bht", sk, memory_z).unsqueeze(-1)
-            denominator = denominator.clamp_min(self._memory_eps)
-            retrieved = torch.matmul(sk, memory_m) / denominator
-            delta_v = vf - retrieved
-            memory_m = memory_m + torch.matmul(sk.transpose(-2, -1), delta_v)
-        else:
-            memory_m = memory_m + torch.matmul(sk.transpose(-2, -1), vf)
-        memory_z = memory_z + sk.sum(dim=2)
-        return memory_m, memory_z
+        with torch.autocast(device_type=k.device.type, enabled=False):
+            memory_m = memory_m.detach().float()
+            memory_z = memory_z.detach().float()
+            if reset_rows is not None:
+                keep_prior = ~reset_rows
+                memory_m = torch.where(keep_prior.view(-1, 1, 1, 1), memory_m, 0.0)
+                memory_z = torch.where(keep_prior.view(-1, 1, 1), memory_z, 0.0)
+            sk = self._sigma(k.float())
+            if key_mask is not None:
+                sk = sk * key_mask[:, None, :, None].to(dtype=sk.dtype)
+            vf = v.float()
+            if self.use_delta_rule:
+                denominator = torch.einsum("bhtd,bhd->bht", sk, memory_z).unsqueeze(-1)
+                denominator = denominator.clamp_min(self._memory_eps)
+                retrieved = torch.matmul(sk, memory_m) / denominator
+                delta_v = vf - retrieved
+                memory_m = memory_m + torch.matmul(sk.transpose(-2, -1), delta_v)
+            else:
+                memory_m = memory_m + torch.matmul(sk.transpose(-2, -1), vf)
+            memory_z = memory_z + sk.sum(dim=2)
+            return memory_m, memory_z
 
     def _topk_context(
         self, q_chunk: torch.Tensor, k: torch.Tensor, v: torch.Tensor, start: int
@@ -259,9 +278,12 @@ class InfiniAttention(nn.Module):
         """Paper PaTH low-rank projection, causal width-3 depthwise conv, L2 norm."""
         down = self.path_w_down(x) if prepared_x is None else self.path_w_down.forward_prepared(prepared_x)
         projected = self.path_w_up(down)
+        seq_len = projected.size(1)
         weight = self.path_conv_weight.to(dtype=projected.dtype)
         convolved = projected * weight[:, 2]
         for offset, kernel_index in ((1, 1), (2, 0)):
+            if offset >= seq_len:
+                continue
             shifted = F.pad(projected[:, :-offset], (0, 0, offset, 0))
             if segment_ids is not None:
                 same_segment = F.pad(
@@ -304,26 +326,27 @@ class InfiniAttention(nn.Module):
     ) -> torch.Tensor:
         """Paper-exact PaTH-FoX logits through compact UT Householder products."""
         batch_size, _, chunk_len, _ = q.shape
-        qf, kf = q.float(), k.float()
-        wf = w.transpose(1, 2)  # (B, H, T, D)
-        beta = beta.transpose(1, 2)
+        with torch.autocast(device_type=q.device.type, enabled=False):
+            qf, kf = q.float(), k.float()
+            wf = w.transpose(1, 2).float()  # (B, H, T, D)
+            beta_f = beta.transpose(1, 2).float()
 
-        gram = torch.matmul(wf, wf.transpose(-2, -1))
-        system = torch.eye(chunk_len, device=q.device, dtype=torch.float32).view(1, 1, chunk_len, chunk_len)
-        system = system + torch.tril(beta.unsqueeze(-1) * gram, diagonal=-1)
-        t_inv = torch.linalg.solve_triangular(
-            system,
-            torch.diag_embed(beta),
-            upper=False,
-            unitriangular=True,
-        )
-        qk = torch.matmul(qf, kf.transpose(-2, -1))
-        qw = torch.tril(torch.matmul(qf, wf.transpose(-2, -1)))
-        wk = torch.tril(torch.matmul(wf, kf.transpose(-2, -1)), diagonal=-1)
-        logits = (qk - torch.matmul(torch.matmul(qw, t_inv), wk)) * (self.head_dim ** -0.5)
+            gram = torch.matmul(wf, wf.transpose(-2, -1))
+            system = torch.eye(chunk_len, device=q.device, dtype=torch.float32).view(1, 1, chunk_len, chunk_len)
+            system = system + torch.tril(beta_f.unsqueeze(-1) * gram, diagonal=-1)
+            t_inv = torch.linalg.solve_triangular(
+                system,
+                torch.diag_embed(beta_f),
+                upper=False,
+                unitriangular=True,
+            )
+            qk = torch.matmul(qf, kf.transpose(-2, -1))
+            qw = torch.tril(torch.matmul(qf, wf.transpose(-2, -1)))
+            wk = torch.tril(torch.matmul(wf, kf.transpose(-2, -1)), diagonal=-1)
+            logits = (qk - torch.matmul(torch.matmul(qw, t_inv), wk)) * (self.head_dim ** -0.5)
 
-        prefix = log_forget.transpose(1, 2).cumsum(dim=-1)
-        logits = logits + prefix.unsqueeze(-1) - prefix.unsqueeze(-2)
+            prefix = log_forget.transpose(1, 2).float().cumsum(dim=-1)
+            logits = logits + prefix.unsqueeze(-1) - prefix.unsqueeze(-2)
         causal = torch.ones(chunk_len, chunk_len, dtype=torch.bool, device=q.device).tril()
         base_bias = torch.zeros(1, 1, chunk_len, chunk_len, dtype=torch.float32, device=q.device)
         base_bias.masked_fill_(~causal, torch.finfo(torch.float32).min)
@@ -359,8 +382,6 @@ class InfiniAttention(nn.Module):
             memory_safe = True
             if attention_mask is not None:
                 memory_safe = memory_safe and attention_mask.ndim == 2 and bool(attention_mask.all())
-            if segment_ids is not None:
-                memory_safe = memory_safe and bool((segment_ids == segment_ids[:, :1]).all())
 
         ranges = list(self._chunk_ranges(q.size(2)))
         chunk_len = ranges[0][1] - ranges[0][0]
@@ -397,16 +418,24 @@ class InfiniAttention(nn.Module):
             )
 
         # Carry M,z through path windows (BPTT within the forward; detach on store).
+        # Track the active document id per batch row so packed documents never leak
+        # across boundaries while still training Infini memory on every document.
         memory_m = self.memory_m
         memory_z = self.memory_z
         memory_initialized = self.memory_initialized
+        memory_seg = segment_ids[:, 0] if segment_ids is not None else None
+        row_single_doc = (
+            (segment_ids == segment_ids[:, :1]).all(dim=1)
+            if segment_ids is not None
+            else torch.ones(q.size(0), dtype=torch.bool, device=q.device)
+        )
 
         chunks = []
         for start, end in ranges:
             chunk_mask = self._slice_mask(attention_mask, start, end) if attention_mask is not None else None
-            if segment_ids is not None:
-                ids = segment_ids[:, start:end]
-                document_mask = ids[:, :, None].eq(ids[:, None, :])
+            chunk_seg = segment_ids[:, start:end] if segment_ids is not None else None
+            if chunk_seg is not None:
+                document_mask = chunk_seg[:, :, None].eq(chunk_seg[:, None, :])
                 if chunk_mask is None:
                     chunk_mask = document_mask
                 elif chunk_mask.ndim == 2:
@@ -433,25 +462,41 @@ class InfiniAttention(nn.Module):
                 ).to(dtype=v.dtype)
                 gate = torch.sigmoid(self.gate).view(1, self.num_heads, 1, 1)
                 mixed_context = (1.0 - gate) * local_context + gate * memory_context
-                initialized = memory_initialized.view(-1, 1, 1, 1)
-                local_context = torch.where(initialized, mixed_context, local_context)
+                if chunk_seg is not None and memory_seg is not None:
+                    read_valid = memory_initialized[:, None] & chunk_seg.eq(memory_seg[:, None])
+                    local_context = torch.where(read_valid[:, None, :, None], mixed_context, local_context)
+                else:
+                    initialized = memory_initialized.view(-1, 1, 1, 1)
+                    local_context = torch.where(initialized, mixed_context, local_context)
             if self.use_topk_blocks and memory_safe:
-                # memory_safe already rules out packed documents, which cross-block
-                # retrieval would leak across.
                 retrieved = self._topk_context(q[:, :, start:end], k, v, start)
                 if retrieved is not None:
                     topk_gate = torch.sigmoid(self.topk_gate).view(1, self.num_heads, 1, 1)
-                    local_context = (
-                        1.0 - topk_gate
-                    ) * local_context + topk_gate * retrieved.to(dtype=local_context.dtype)
+                    blended = (1.0 - topk_gate) * local_context + topk_gate * retrieved.to(dtype=local_context.dtype)
+                    # Cross-block retrieval is applied per-row only on single-document rows.
+                    local_context = torch.where(row_single_doc.view(-1, 1, 1, 1), blended, local_context)
             chunks.append(local_context)
             if memory_safe and update_memory:
-                memory_m, memory_z = self._update_memory_state(
-                    k[:, :, start:end],
-                    v[:, :, start:end],
-                    memory_m,
-                    memory_z,
-                )
+                if chunk_seg is not None and memory_seg is not None:
+                    end_seg = chunk_seg[:, -1]
+                    reset_rows = (~memory_initialized) | end_seg.ne(memory_seg)
+                    key_mask = chunk_seg.eq(end_seg[:, None])
+                    memory_m, memory_z = self._update_memory_state(
+                        k[:, :, start:end],
+                        v[:, :, start:end],
+                        memory_m,
+                        memory_z,
+                        reset_rows=reset_rows,
+                        key_mask=key_mask,
+                    )
+                    memory_seg = end_seg
+                else:
+                    memory_m, memory_z = self._update_memory_state(
+                        k[:, :, start:end],
+                        v[:, :, start:end],
+                        memory_m,
+                        memory_z,
+                    )
                 memory_initialized = torch.ones_like(memory_initialized)
 
         if update_memory and memory_safe:

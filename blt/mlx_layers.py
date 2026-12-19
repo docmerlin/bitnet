@@ -33,7 +33,13 @@ from blt.ngram_hash import HASH_MODULUS, HASH_PAD, hash_bases
 # torch.nn.RMSNorm(dim) leaves eps=None and uses finfo(x.dtype).eps at runtime.
 _TORCH_FLOAT32_EPS = 1.1920928955078125e-07
 
-_MASK_FLOOR = -3.4028234663852886e38
+_MASK_FLOOR = -1e9
+
+
+def _mask_floor(dtype) -> mx.array:
+    """Finite additive mask floor that never overflows to -inf in bf16 or fp16."""
+    value = -1e4 if dtype == mx.float16 else _MASK_FLOOR
+    return mx.array(value, dtype=dtype)
 
 
 def rope(x: mx.array, *, theta: float, offset: int = 0) -> mx.array:
@@ -56,7 +62,7 @@ def causal_window_attention_bias(seq_len: int, window: int | None, *, dtype=mx.f
     invalid = k_pos > q_pos
     if window is not None and window > 0:
         invalid = invalid | (q_pos - k_pos >= window)
-    return mx.where(invalid, mx.array(_MASK_FLOOR, dtype=dtype), mx.array(0.0, dtype=dtype))
+    return mx.where(invalid, _mask_floor(dtype), mx.array(0.0, dtype=dtype))
 
 
 def windowed_block_attention_bias(window: int, *, dtype=mx.float32) -> mx.array:
@@ -70,7 +76,7 @@ def windowed_block_attention_bias(window: int, *, dtype=mx.float32) -> mx.array:
     p = mx.arange(window).reshape(window, 1)
     c = mx.arange(2 * window).reshape(1, 2 * window)
     keep = (c >= p + 1) & (c <= p + window)
-    return mx.where(keep, mx.array(0.0, dtype=dtype), mx.array(_MASK_FLOOR, dtype=dtype))
+    return mx.where(keep, mx.array(0.0, dtype=dtype), _mask_floor(dtype))
 
 
 def combine_attention_bias(
@@ -102,7 +108,7 @@ def combine_attention_bias(
         attn_bias = mx.zeros((batch_size, 1, q_len, k_len), dtype=dtype)
     else:
         attn_bias = mx.broadcast_to(base_bias, (batch_size, 1, q_len, k_len))
-    attn_bias = mx.where(keep, attn_bias, mx.array(_MASK_FLOOR, dtype=dtype))
+    attn_bias = mx.where(keep, attn_bias, _mask_floor(dtype))
     return attn_bias, query_valid
 
 
@@ -126,6 +132,9 @@ class MLXHBitLinear(nn.Module):
         # Generation-only: materialize ternarized weight once per generate() call
         # instead of redoing abs-mean scale + threshold every matmul. None while training.
         self._pinned_weight: mx.array | None = None
+        self._pinned_packed: tuple[mx.array, mx.array, int] | None = None
+        # Set by MLXTernaryMLP for mid_proj only; see TernaryBLTConfig.mid_fixed_scale.
+        self.fixed_scale: float | None = None
 
     def prepare_input(self, x: mx.array) -> mx.array:
         if self.use_hadamard:
@@ -136,6 +145,10 @@ class MLXHBitLinear(nn.Module):
         if self._pinned_weight is not None:
             return self._pinned_weight
         weight = self.weight
+        if self.fixed_scale is not None:
+            normalized = weight / self.fixed_scale
+            ternary = mx.where(normalized > 0.5, 1.0, mx.where(normalized < -0.5, -1.0, 0.0)).astype(weight.dtype)
+            return mx.stop_gradient(ternary) + (weight - mx.stop_gradient(weight))
         scale = mx.maximum(mx.mean(mx.abs(mx.stop_gradient(weight)), axis=-1, keepdims=True), 1e-5)
         normalized = weight / scale
         ternary = mx.where(normalized > 0.5, 1.0, mx.where(normalized < -0.5, -1.0, 0.0)).astype(weight.dtype)
@@ -143,19 +156,61 @@ class MLXHBitLinear(nn.Module):
         # q-w and loses digits on the identity FFN mid (w ~ N, q ~ 1).
         return mx.stop_gradient(ternary * scale) + (weight - mx.stop_gradient(weight))
 
-    def pin_inference_weight(self) -> None:
-        """Materialize one effective weight for the generation lifetime."""
+    def pin_inference_weight(self, *, prefer_packed: bool = False) -> None:
+        """Materialize one effective or packed 2-bit weight for the generation lifetime."""
         self._pinned_weight = None  # force recompute from current master
+        self._pinned_packed = None
+        if (
+            prefer_packed
+            and self.fixed_scale is None
+            and self.in_features % 32 == 0
+            and min(self.weight.shape) >= 32
+            and mx.metal.is_available()
+            and mx.default_device() == mx.gpu
+        ):
+            try:
+                from mlx_ternary_kernel import pack_ternary_weight
+
+                packed, scales, group_size = pack_ternary_weight(self.weight)
+                self._pinned_packed = (packed, scales, group_size)
+                return
+            except ValueError:
+                self._pinned_packed = None
         self._pinned_weight = self.effective_weight()
 
     def clear_pinned_inference_weight(self) -> None:
         self._pinned_weight = None
+        self._pinned_packed = None
 
     def __call__(self, x: mx.array) -> mx.array:
         return self.forward_prepared(self.prepare_input(x))
 
     def forward_prepared(self, x: mx.array) -> mx.array:
         """Project input already prepared by an equivalent layer."""
+        if self._pinned_packed is not None:
+            packed, scales, group_size = self._pinned_packed
+            if scales.dtype != x.dtype:
+                scales = scales.astype(x.dtype)
+            if x.size == x.shape[-1]:
+                from mlx_ternary_kernel import ternary_fused_linear_m1
+
+                return ternary_fused_linear_m1(
+                    x,
+                    packed,
+                    scales,
+                    in_dim=self.in_features,
+                    out_dim=self.out_features,
+                    group_size=group_size,
+                    prepare=False,
+                )
+            return mx.quantized_matmul(
+                x,
+                packed,
+                scales,
+                -scales,
+                group_size=group_size,
+                bits=2,
+            )
         return x @ self.effective_weight().T
 
 
@@ -375,7 +430,22 @@ class MLXTernaryMLP(nn.Module):
         # scale is 1/N and the quantised weight comes out as eye(N)/N -- a 1/1024
         # attenuator, not a pass-through. eye(N)*N gives mean(|row|) = 1, so the
         # quantised weight is exactly eye(N).
-        self.mid_proj.weight = mx.eye(hidden_dim) * hidden_dim
+        if config.mid_fixed_scale is None:
+            if self.mid_proj.use_hadamard:
+                self.mid_proj.weight = mx.hadamard_transform(
+                    mx.eye(hidden_dim, dtype=mx.float32)
+                ).astype(self.mid_proj.weight.dtype)
+            else:
+                self.mid_proj.weight = mx.eye(hidden_dim, dtype=self.mid_proj.weight.dtype) * hidden_dim
+        else:
+            c = config.mid_fixed_scale
+            self.mid_proj.fixed_scale = c
+            noise = mx.random.normal((hidden_dim, hidden_dim))
+            if self.mid_proj.use_hadamard:
+                h_sign = mx.hadamard_transform(mx.eye(hidden_dim, dtype=mx.float32)) * math.sqrt(hidden_dim)
+                self.mid_proj.weight = c * (h_sign + 0.1 * noise)
+            else:
+                self.mid_proj.weight = c * (mx.eye(hidden_dim) + 0.1 * noise)
         self.down_proj = MLXHBitLinear(hidden_dim, dim, config=config)
 
     def __call__(self, x: mx.array) -> mx.array:
@@ -515,10 +585,43 @@ class MLXTernaryCrossAttention(nn.Module):
 
         positions = mx.arange(span_size, dtype=patch_lengths.dtype).reshape(1, 1, 1, span_size)
         valid = positions < patch_lengths[..., None, None]
-        floor = mx.array(_MASK_FLOOR, dtype=q.dtype)
+        query_valid = (patch_lengths > 0).reshape(batch_size * query_len, 1, 1, 1)
+        floor = _mask_floor(q.dtype)
         bias = mx.where(valid, mx.array(0.0, dtype=q.dtype), floor)
-        context = _attend(q, k, v, bias.reshape(batch_size * query_len, 1, 1, span_size), None)
+        context = _attend(q, k, v, bias.reshape(batch_size * query_len, 1, 1, span_size), query_valid)
         context = context.reshape(batch_size, query_len, self.num_heads, self.head_dim)
+        context = context.reshape(batch_size, query_len, self.hidden_dim)
+        residual = self.residual_proj(query) if self.residual_proj is not None else query
+        return residual + self.out_proj(context)
+
+    def forward_patch_slots(
+        self,
+        query: mx.array,
+        key_value: mx.array,
+        patch_ids: mx.array,
+        *,
+        num_patches: int,
+        k_slots: int,
+        valid: mx.array | None = None,
+        projected_kv: tuple[mx.array, mx.array] | None = None,
+    ) -> mx.array:
+        """O(B*L*k) exact decoder cross-attention over each byte's ``k_slots`` patch keys."""
+        batch_size, query_len, _ = query.shape
+        q = self._as_heads(self.q_proj(self.query_norm(query)))  # [B, H, L, Dh]
+        k, v = projected_kv if projected_kv is not None else self.project_kv(key_value)
+        # [B, H, P*k, Dh] -> [B, P, H, k, Dh] so indexing by [batch, patch_id] gathers [B, L, H, k, Dh].
+        k_p = k.reshape(batch_size, self.num_heads, num_patches, k_slots, self.head_dim).transpose(0, 2, 1, 3, 4)
+        v_p = v.reshape(batch_size, self.num_heads, num_patches, k_slots, self.head_dim).transpose(0, 2, 1, 3, 4)
+        safe_ids = mx.stop_gradient(mx.clip(patch_ids, 0, max(num_patches - 1, 0)).astype(mx.int32))
+        batch_idx = mx.stop_gradient(mx.arange(batch_size, dtype=mx.int32)[:, None])
+        k_sel = k_p[batch_idx, safe_ids]
+        v_sel = v_p[batch_idx, safe_ids]
+        q_t = q.transpose(0, 2, 1, 3)[..., None, :]  # [B, L, H, 1, Dh]
+        scores = mx.sum(q_t * k_sel, axis=-1) * (self.head_dim ** -0.5)
+        weights = mx.softmax(scores.astype(mx.float32), axis=-1).astype(v_sel.dtype)
+        context = mx.sum(weights[..., None] * v_sel, axis=-2)  # [B, L, H, Dh]
+        if valid is not None:
+            context = mx.where(valid[:, :, None, None], context, 0.0)
         context = context.reshape(batch_size, query_len, self.hidden_dim)
         residual = self.residual_proj(query) if self.residual_proj is not None else query
         return residual + self.out_proj(context)

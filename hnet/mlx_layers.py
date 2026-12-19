@@ -1,0 +1,617 @@
+"""MLX primitives for ternary H-Net (Dynamic Chunking + Mamba-2 SSD).
+
+Implements the core mechanisms of:
+  "Dynamic Chunking for End-to-End Hierarchical Sequence Modeling"
+  (Hwang, Wang, Gu — arXiv:2507.07955):
+
+- :class:`MLXTernaryMamba2Block`: O(L) chunked State Space Duality (SSD) with
+  causal depthwise conv, ternary ``MLXHBitLinear`` projections, and O(1)
+  streaming decode step.
+- :class:`MLXRoutingModule`: adjacent-token cosine-similarity boundary router
+  with identity-initialized Q/K projections and causal streaming step.
+- :class:`MLXChunkLayer`: zero-host-sync ``argsort`` static-capacity chunker
+  (``mx.compile``-friendly) plus exact dynamic mode.
+- :class:`MLXDeChunkLayer`: FP32 recurrence-scan EMA smoothing
+  module + causal plug-back + O(1) streaming step.
+- :func:`mlx_ste_ones` & :func:`mlx_ratio_loss`: straight-through confidence
+  gating (Eq. 8) and MoE-style compression ratio loss (Eq. 10).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+
+import mlx.core as mx
+import mlx.nn as nn
+
+from blt.mlx_layers import MLXHBitLinear
+from hnet import mlx_kernels
+from hnet.config import TernaryHNetConfig
+
+_TORCH_FLOAT32_EPS = 1.1920928955078125e-07
+
+
+def mlx_ste_ones(p: mx.array) -> mx.array:
+    """Straight-through estimator with forward value 1.0 and unit gradient w.r.t. ``p``.
+
+    Matches H-Net Eq. 8 (``STE.forward(x) = ones_like(x)``, ``STE.backward(g) = g``).
+    """
+    return p + mx.stop_gradient(mx.ones_like(p) - p)
+
+
+def mlx_ratio_loss(
+    boundary_mask: mx.array,
+    boundary_prob: mx.array,
+    target_ratio: float,
+    *,
+    attention_mask: mx.array | None = None,
+) -> mx.array:
+    """Auxiliary ratio loss (arXiv:2507.07955 Eq. 10) targeting compression ratio ``N``.
+
+    ``L_ratio = (N / (N - 1)) * ((N - 1) * F * G + (1 - F) * (1 - G))``
+    where ``F`` is the discrete selected-boundary fraction (detached) and
+    ``G`` is the differentiable mean boundary probability.
+    """
+    n = float(target_ratio)
+    b = mx.stop_gradient(boundary_mask.astype(mx.float32))
+    p = boundary_prob.astype(mx.float32)
+    if attention_mask is not None:
+        valid = attention_mask.astype(mx.float32)
+        denom = mx.maximum(mx.sum(valid), mx.array(1.0, dtype=mx.float32))
+        f = mx.sum(b * valid) / denom
+        g = mx.sum(p * valid) / denom
+    else:
+        f = mx.mean(b)
+        g = mx.mean(p)
+    return (n / (n - 1.0)) * ((n - 1.0) * f * g + (1.0 - f) * (1.0 - g))
+
+
+def parallel_linear_recurrence(a: mx.array, u: mx.array, *, axis: int = 1) -> mx.array:
+    """Scan y[t] = a[t] * y[t-1] + u[t] from zero, including exact resets."""
+    if mlx_kernels.enabled():
+        return mlx_kernels.linear_recurrence(a, u, axis=axis)
+    return reference_linear_recurrence(a, u, axis=axis)
+
+
+def reference_linear_recurrence(a: mx.array, u: mx.array, *, axis: int = 1) -> mx.array:
+    """Differentiable pure MLX associative scan in ceil(log2(length)) stages."""
+    length = u.shape[axis]
+    if length <= 1:
+        return u
+    axis %= u.ndim
+    shape = (1,) * (u.ndim - a.ndim) + a.shape
+    a = mx.broadcast_to(a, u.shape[:axis + 1] + shape[axis + 1:])
+    if u.ndim == 1:
+        return reference_linear_recurrence(a[None], u[None])[0]
+    if axis != 1:
+        a = mx.swapaxes(a, axis, 1)
+        u = mx.swapaxes(u, axis, 1)
+
+    a_cur = a.astype(mx.float32)
+    u_cur = u.astype(mx.float32)
+    offset = 1
+    while offset < length:
+        a_prev = a_cur[:, :-offset]
+        u_prev = u_cur[:, :-offset]
+        a_hi = a_cur[:, offset:]
+        u_hi = u_cur[:, offset:]
+        u_new = mx.concatenate([u_cur[:, :offset], a_hi * u_prev + u_hi], axis=1)
+        a_new = mx.concatenate([a_cur[:, :offset], a_hi * a_prev], axis=1)
+        a_cur, u_cur = a_new, u_new
+        offset *= 2
+
+    if axis != 1:
+        u_cur = mx.swapaxes(u_cur, axis, 1)
+    return u_cur
+
+
+@dataclass
+class MLXMamba2State:
+    """Constant-size O(1) streaming state for one :class:`MLXTernaryMamba2Block`."""
+
+    conv_state: mx.array  # [B, d_conv - 1, d_inner + 2 * d_state]
+    ssm_state: mx.array   # [B, H, head_dim, d_state]
+
+
+class MLXTernaryMamba2Block(nn.Module):
+    """Ternary Mamba-2 State Space Duality (SSD) block (Dao & Gu 2024).
+
+    Uses ``MLXHBitLinear`` for ``in_proj`` and ``out_proj`` while keeping
+    depthwise causal Conv1d, scalar decay parameters (``A_log``, ``dt_bias``,
+    ``D``), and gated RMSNorm in continuous precision.
+    """
+
+    def __init__(self, dim: int, *, config: TernaryHNetConfig) -> None:
+        super().__init__()
+        self.dim = dim
+        self.d_state = config.mamba_d_state
+        self.d_conv = config.mamba_d_conv
+        self.expand = config.mamba_expand
+        self.d_inner = dim * self.expand
+        self.head_dim = config.mamba_head_dim
+        self.num_heads = self.d_inner // self.head_dim
+        self.chunk_size = config.mamba_chunk_size
+        self.conv_dim = self.d_inner + 2 * self.d_state
+
+        self.norm = nn.RMSNorm(dim, eps=_TORCH_FLOAT32_EPS)
+        # Single fused ternary input projection: [z, x, B, C, dt].
+        proj_out = 2 * self.d_inner + 2 * self.d_state + self.num_heads
+        self.in_proj = MLXHBitLinear(dim, proj_out, config=config)
+
+        # Depthwise causal conv weights [conv_dim, d_conv] + bias [conv_dim].
+        bound = 1.0 / math.sqrt(self.d_conv)
+        self.conv_weight = mx.random.uniform(-bound, bound, shape=(self.conv_dim, self.d_conv))
+        self.conv_bias = mx.zeros((self.conv_dim,))
+
+        # Mamba-2 scalar-per-head log decay A = -exp(A_log), skip D, and dt_bias.
+        # Initialize A_log in log([1, 16]) and dt_bias so softplus(dt_bias) ~ 0.05.
+        a_init = mx.linspace(1.0, min(16.0, float(max(self.num_heads, 2))), self.num_heads)
+        self.A_log = mx.log(a_init)
+        dt_init = mx.exp(mx.linspace(math.log(0.01), math.log(0.1), self.num_heads))
+        self.dt_bias = mx.log(mx.expm1(dt_init))
+        self.D = mx.ones((self.num_heads,))
+
+        self.out_norm = nn.RMSNorm(self.d_inner, eps=_TORCH_FLOAT32_EPS)
+        self.out_proj = MLXHBitLinear(self.d_inner, dim, config=config)
+        self._causal_masks: dict[int, mx.array] = {}
+
+    def _get_causal_mask(self, q: int) -> mx.array:
+        mask = self._causal_masks.get(q)
+        if mask is None:
+            idx = mx.arange(q)
+            mask = idx[:, None] >= idx[None, :]
+            self._causal_masks[q] = mask
+        return mask
+
+    def _causal_depthwise_conv(self, xbc: mx.array) -> tuple[mx.array, mx.array]:
+        """Causal depthwise 1D convolution over ``xbc`` [B, L, C]. Returns ``(out, tail_state)``."""
+        batch_size, seq_len, channels = xbc.shape
+        k = self.d_conv
+        if k == 1:
+            out = xbc * self.conv_weight[:, 0] + self.conv_bias
+            return out, mx.zeros((batch_size, 0, channels), dtype=xbc.dtype)
+
+        pad = mx.zeros((batch_size, k - 1, channels), dtype=xbc.dtype)
+        padded = mx.concatenate([pad, xbc], axis=1)  # [B, L + k - 1, C]
+        tail_state = padded[:, -(k - 1) :]
+        w = self.conv_weight.astype(xbc.dtype)[:, :, None]  # [C, k, 1]
+        out = mx.conv1d(padded, w, groups=channels)
+        return out + self.conv_bias.astype(xbc.dtype), tail_state
+
+    def _ssd_chunked(
+        self,
+        x_ssm: mx.array,
+        b_ssm: mx.array,
+        c_ssm: mx.array,
+        dt: mx.array,
+        *,
+        return_state: bool = False,
+    ) -> tuple[mx.array, mx.array | None]:
+        """Exact chunked SSD forward in fp32 state precision.
+
+        Inputs:
+        - ``x_ssm``: ``[B, L, H, P]``
+        - ``b_ssm``, ``c_ssm``: ``[B, L, N]`` (shared across heads, ``n_groups=1``)
+        - ``dt``: ``[B, L, H]``
+        """
+        batch_size, seq_len, num_heads, head_dim = x_ssm.shape
+        d_state = self.d_state
+        q = min(self.chunk_size, max(seq_len, 1))
+        pad_len = (q - (seq_len % q)) % q
+        total_len = seq_len + pad_len
+        num_chunks = total_len // q
+
+        x_f = x_ssm.astype(mx.float32)
+        b_f = b_ssm.astype(mx.float32)
+        c_f = c_ssm.astype(mx.float32)
+        dt_f = dt.astype(mx.float32)
+        a_neg = -mx.exp(self.A_log.astype(mx.float32))  # [H]
+
+        if pad_len > 0:
+            x_f = mx.concatenate([x_f, mx.zeros((batch_size, pad_len, num_heads, head_dim), dtype=mx.float32)], axis=1)
+            b_f = mx.concatenate([b_f, mx.zeros((batch_size, pad_len, d_state), dtype=mx.float32)], axis=1)
+            c_f = mx.concatenate([c_f, mx.zeros((batch_size, pad_len, d_state), dtype=mx.float32)], axis=1)
+            dt_f = mx.concatenate([dt_f, mx.zeros((batch_size, pad_len, num_heads), dtype=mx.float32)], axis=1)
+
+        # Reshape into chunks [B, H, K, Q, ...]
+        dA = (dt_f * a_neg[None, None, :]).transpose(0, 2, 1).reshape(batch_size, num_heads, num_chunks, q)
+        x_scaled = (x_f * dt_f[..., None]).transpose(0, 2, 1, 3).reshape(batch_size, num_heads, num_chunks, q, head_dim)
+        b_c = b_f.reshape(batch_size, 1, num_chunks, q, d_state)
+        c_c = c_f.reshape(batch_size, 1, num_chunks, q, d_state)
+
+        dA_cs = mx.cumsum(dA, axis=-1)  # [B, H, K, Q] (fp32)
+        compute_dtype = x_ssm.dtype
+
+        # 1. Intra-chunk causal decayed GEMM in fp32 (matches streaming step() and PyTorch
+        # so BF16 training/prefill stays numerically aligned with incremental decoding).
+        causal = self._get_causal_mask(q)  # [Q, Q]
+        diff = dA_cs[..., :, None] - dA_cs[..., None, :]  # [B, H, K, Q, Q]
+        seg_decay = mx.where(causal, mx.exp(mx.where(causal, diff, 0.0)), 0.0)
+        cb = mx.matmul(c_c, b_c.swapaxes(-1, -2))  # [B, 1, K, Q, Q]
+        y_diag = mx.matmul(cb * seg_decay, x_scaled)  # [B, H, K, Q, P]
+
+        # 2. Intra-chunk final states: sum_s exp(dA_cs[-1] - dA_cs[s]) * (X_scaled[s] outer B[s])
+        decay_to_end = mx.exp(dA_cs[..., -1:] - dA_cs)  # [B, H, K, Q]
+        # [B, H, K, P, Q] @ [B, 1, K, Q, N] -> [B, H, K, P, N]
+        chunk_states = mx.matmul((x_scaled * decay_to_end[..., None]).swapaxes(-1, -2), b_c)
+
+        # 3. Inter-chunk scan over K chunks (FP32 recurrence).
+        chunk_decay = mx.exp(dA_cs[..., -1])  # [B, H, K]
+        if num_chunks == 1:
+            s_end = chunk_states
+            s_prev = mx.zeros_like(chunk_states)
+        else:
+            s_end = parallel_linear_recurrence(
+                chunk_decay[..., None, None],
+                chunk_states,
+                axis=2,
+            )
+            zeros_first = mx.zeros((batch_size, num_heads, 1, head_dim, d_state), dtype=mx.float32)
+            s_prev = mx.concatenate([zeros_first, s_end[:, :, :-1]], axis=2)
+
+        # 4. Off-diagonal contribution from S_prev into chunk positions:
+        decay_from_start = mx.exp(dA_cs)  # [B, H, K, Q]
+        c_decayed = c_c * decay_from_start[..., None]  # [B, H, K, Q, N]
+        y_off = mx.matmul(c_decayed, s_prev.swapaxes(-1, -2))  # [B, H, K, Q, P]
+
+        y = (y_diag + y_off).reshape(batch_size, num_heads, total_len, head_dim)
+        y = y[:, :, :seq_len, :].transpose(0, 2, 1, 3)  # [B, L, H, P]
+        y = (y + x_ssm.astype(mx.float32) * self.D.astype(mx.float32)[None, None, :, None]).astype(compute_dtype)
+
+        final_state = None
+        if return_state:
+            final_state = s_end[:, :, -1]  # [B, H, P, N]
+        return y, final_state
+
+    def _forward_impl(
+        self,
+        x: mx.array,
+        *,
+        attention_mask: mx.array | None = None,
+        return_state: bool = False,
+    ) -> tuple[mx.array, MLXMamba2State | None]:
+        batch_size, seq_len, _ = x.shape
+        proj = self.in_proj(self.norm(x))
+        z = proj[..., : self.d_inner]
+        xbc = proj[..., self.d_inner : self.d_inner + self.conv_dim]
+        dt_raw = proj[..., self.d_inner + self.conv_dim :]
+
+        if attention_mask is not None:
+            mask_f = attention_mask.astype(xbc.dtype)[..., None]
+            xbc = xbc * mask_f
+
+        xbc_conv, conv_state = self._causal_depthwise_conv(xbc)
+        xbc_act = nn.silu(xbc_conv)
+        x_ssm = xbc_act[..., : self.d_inner].reshape(batch_size, seq_len, self.num_heads, self.head_dim)
+        b_ssm = xbc_act[..., self.d_inner : self.d_inner + self.d_state]
+        c_ssm = xbc_act[..., self.d_inner + self.d_state :]
+
+        dt = nn.softplus(dt_raw.astype(mx.float32) + self.dt_bias.astype(mx.float32))
+        if attention_mask is not None:
+            mask_bool = attention_mask.astype(mx.bool_)
+            dt = mx.where(mask_bool[..., None], dt, 0.0)
+            x_ssm = mx.where(mask_bool[..., None, None], x_ssm, 0.0)
+
+        y, ssm_state = self._ssd_chunked(x_ssm, b_ssm, c_ssm, dt, return_state=return_state)
+        y = y.reshape(batch_size, seq_len, self.d_inner)
+        y = self.out_norm(y * nn.silu(z))
+        out = x + self.out_proj(y)
+        if attention_mask is not None:
+            out = mx.where(attention_mask.astype(mx.bool_)[..., None], out, 0.0)
+        state = MLXMamba2State(conv_state=conv_state, ssm_state=ssm_state) if return_state else None
+        return out, state
+
+    def __call__(self, x: mx.array, *, attention_mask: mx.array | None = None) -> mx.array:
+        out, _ = self._forward_impl(x, attention_mask=attention_mask, return_state=False)
+        return out
+
+    def prefill(self, x: mx.array) -> tuple[mx.array, MLXMamba2State]:
+        out, state = self._forward_impl(x, attention_mask=None, return_state=True)
+        assert state is not None
+        return out, state
+
+    def step(self, x_step: mx.array, state: MLXMamba2State) -> tuple[mx.array, MLXMamba2State]:
+        """Exact O(1) single-token streaming update for ``x_step`` [B, 1, D]."""
+        proj = self.in_proj(self.norm(x_step))  # [B, 1, proj_out]
+        z = proj[:, 0, : self.d_inner]
+        use_metal = (
+            mlx_kernels.enabled()
+            and self.d_conv > 1
+            and self.d_state <= 1024  # bound threadgroup storage for B and C
+            and proj.dtype in (mx.float32, mx.bfloat16, mx.float16)
+            and proj.dtype == self.conv_weight.dtype == self.conv_bias.dtype == state.conv_state.dtype
+            and state.ssm_state.dtype == mx.float32
+        )
+        update = mlx_kernels.mamba_step if use_metal else mlx_kernels.reference_mamba_step
+        y, next_conv, next_ssm = update(
+            proj, state.conv_state, state.ssm_state, self.conv_weight,
+            self.conv_bias, self.dt_bias, self.A_log, self.D,
+        )
+        y = y.astype(x_step.dtype)
+        y = self.out_norm(y * nn.silu(z))
+        out = x_step + self.out_proj(y)[:, None, :]
+        return out, MLXMamba2State(conv_state=next_conv, ssm_state=next_ssm)
+
+    def extend_with_snapshots(
+        self,
+        x_chunk: mx.array,
+        state: MLXMamba2State,
+    ) -> tuple[mx.array, list[MLXMamba2State]]:
+        """Batched multi-byte streaming extend returning per-step state snapshots.
+
+        Runs ``in_proj`` and ``out_proj`` as single batched GEMMs over ``S`` bytes
+        while stepping the fused Mamba-2 state kernel, enabling O(1) rollback
+        for byte-level MTP speculative verification.
+        """
+        steps = x_chunk.shape[1]
+        proj_all = self.in_proj(self.norm(x_chunk))  # [B, S, proj_out]
+        z_all = proj_all[:, :, : self.d_inner]
+        use_metal = (
+            mlx_kernels.enabled()
+            and self.d_conv > 1
+            and self.d_state <= 1024
+            and proj_all.dtype in (mx.float32, mx.bfloat16, mx.float16)
+            and proj_all.dtype == self.conv_weight.dtype == self.conv_bias.dtype == state.conv_state.dtype
+            and state.ssm_state.dtype == mx.float32
+        )
+        update = mlx_kernels.mamba_step if use_metal else mlx_kernels.reference_mamba_step
+
+        cur_conv = state.conv_state
+        cur_ssm = state.ssm_state
+        ys: list[mx.array] = []
+        snaps: list[MLXMamba2State] = []
+        for t in range(steps):
+            y_t, cur_conv, cur_ssm = update(
+                proj_all[:, t : t + 1, :],
+                cur_conv,
+                cur_ssm,
+                self.conv_weight,
+                self.conv_bias,
+                self.dt_bias,
+                self.A_log,
+                self.D,
+            )
+            ys.append(y_t.astype(x_chunk.dtype))
+            snaps.append(MLXMamba2State(conv_state=cur_conv, ssm_state=cur_ssm))
+
+        y_all = mx.stack(ys, axis=1)  # [B, S, d_inner]
+        y_all = self.out_norm(y_all * nn.silu(z_all))
+        out = x_chunk + self.out_proj(y_all)
+        return out, snaps
+
+
+@dataclass
+class MLXRoutingOutput:
+    boundary_prob: mx.array   # [B, L] in [0, 1], p_0 = 1.0
+    boundary_mask: mx.array   # [B, L] bool, b_t = (p_t >= 0.5)
+    selected_prob: mx.array   # [B, L] in [0.5, 1], P_t = b_t*p_t + (1-b_t)*(1-p_t)
+
+
+class MLXRoutingModule(nn.Module):
+    """H-Net Cosine-Similarity Routing Module (arXiv:2507.07955 Eq. 1-2).
+
+    Computes ``p_t = 0.5 * (1 - cos(W_q h_{t-1}, W_k h_t))`` with ``p_0 = 1``.
+    ``W_q`` and ``W_k`` are identity-initialized (matching ``goombalab/hnet``)
+    so cosine similarity starts calibrated from step 0.
+    """
+
+    def __init__(self, dim: int, *, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.dim = dim
+        self.eps = eps
+        self.q_proj = nn.Linear(dim, dim, bias=False)
+        self.k_proj = nn.Linear(dim, dim, bias=False)
+        self.q_proj.weight = mx.eye(dim, dtype=mx.float32)
+        self.k_proj.weight = mx.eye(dim, dtype=mx.float32)
+
+    @staticmethod
+    def _l2_normalize(x: mx.array, eps: float) -> mx.array:
+        x_f = x.astype(mx.float32)
+        norm = mx.sqrt(mx.maximum(mx.sum(x_f * x_f, axis=-1, keepdims=True), mx.array(eps * eps, dtype=mx.float32)))
+        return x_f / norm
+
+    def __call__(
+        self,
+        hidden: mx.array,
+        *,
+        attention_mask: mx.array | None = None,
+    ) -> MLXRoutingOutput:
+        batch_size, seq_len, _ = hidden.shape
+        if seq_len == 0:
+            empty_f = mx.zeros((batch_size, 0), dtype=mx.float32)
+            empty_b = mx.zeros((batch_size, 0), dtype=mx.bool_)
+            return MLXRoutingOutput(empty_f, empty_b, empty_f)
+
+        ones_first = mx.ones((batch_size, 1), dtype=mx.float32)
+        if seq_len == 1:
+            p = ones_first
+        else:
+            q = self._l2_normalize(self.q_proj(hidden[:, :-1]), self.eps)
+            k = self._l2_normalize(self.k_proj(hidden[:, 1:]), self.eps)
+            cos_sim = mx.sum(q * k, axis=-1)  # [B, L - 1]
+            p_rest = mx.clip(0.5 * (1.0 - cos_sim), 0.0, 1.0)
+            p = mx.concatenate([ones_first, p_rest], axis=1)
+
+        if attention_mask is not None:
+            valid = attention_mask.astype(mx.bool_)
+            p = mx.where(valid, p, 0.0)
+            b = (p >= 0.5) & valid
+        else:
+            b = p >= 0.5
+
+        selected = mx.where(b, p, 1.0 - p)
+        if attention_mask is not None:
+            selected = mx.where(attention_mask.astype(mx.bool_), selected, 0.0)
+        return MLXRoutingOutput(boundary_prob=p, boundary_mask=b, selected_prob=selected)
+
+    def step(
+        self,
+        hidden_step: mx.array,
+        prev_q_norm: mx.array | None,
+    ) -> tuple[mx.array, mx.array, mx.array, mx.array]:
+        """Causal O(1) routing step for ``hidden_step`` [B, 1, D].
+
+        Returns ``(boundary_prob [B, 1], boundary_mask [B, 1], selected_prob [B, 1], next_q_norm [B, 1, D])``.
+        """
+        batch_size = hidden_step.shape[0]
+        next_q = self._l2_normalize(self.q_proj(hidden_step), self.eps)
+        if prev_q_norm is None:
+            p = mx.ones((batch_size, 1), dtype=mx.float32)
+        else:
+            k_cur = self._l2_normalize(self.k_proj(hidden_step), self.eps)
+            cos_sim = mx.sum(prev_q_norm * k_cur, axis=-1)  # [B, 1]
+            p = mx.clip(0.5 * (1.0 - cos_sim), 0.0, 1.0)
+        b = p >= 0.5
+        selected = mx.where(b, p, 1.0 - p)
+        return p, b, selected, next_q
+
+
+@dataclass
+class MLXChunkOutput:
+    chunk_hidden: mx.array        # [B, M, D]
+    chunk_probs: mx.array         # [B, M] float32
+    chunk_mask: mx.array          # [B, M] bool
+    token_chunk_idx: mx.array     # [B, L] int32 index into [0, M - 1]
+    prev_spans: mx.array          # [B, M] int32 causal elapsed parent steps since previous boundary
+    chunk_positions: mx.array     # [B, M] int32 source positions (0 on pad slots)
+    overflow_fraction: mx.array   # scalar float32: fraction of boundaries dropped by static cap
+    max_boundary_count: mx.array  # scalar int32: peak requested boundaries in batch
+
+
+class MLXChunkLayer(nn.Module):
+    """Dynamic Chunking downsampler (arXiv:2507.07955 Section 2.1).
+
+    Selects tokens where ``boundary_mask == True`` in exact causal order.
+    - When ``capacity`` is given (e.g. during compiled training), packs into a
+      fixed ``[B, capacity, D]`` tensor via GPU ``argsort`` with **zero
+      host-device synchronization**, making the entire H-Net ``mx.compile``-able.
+    - When ``capacity is None``, packs tightly to ``max_b sum(b_t)``.
+    """
+
+    def __call__(
+        self,
+        hidden: mx.array,
+        boundary_mask: mx.array,
+        boundary_prob: mx.array,
+        *,
+        capacity: int | None = None,
+    ) -> MLXChunkOutput:
+        batch_size, seq_len, dim = hidden.shape
+        b = mx.stop_gradient(boundary_mask.astype(mx.bool_))
+        # Position 0 is always a valid chunk anchor so every row has >= 1 chunk.
+        b_safe = mx.concatenate([mx.ones((batch_size, 1), dtype=mx.bool_), b[:, 1:]], axis=1)
+
+        if capacity is None:
+            counts = mx.sum(b_safe.astype(mx.int32), axis=1)
+            cap = max(1, int(mx.max(counts).item()))
+        else:
+            cap = min(max(1, int(capacity)), seq_len)
+
+        raw_pos = mx.cumsum(b_safe.astype(mx.int32), axis=1) - 1  # [B, L]
+        effective_b = b_safe & (raw_pos < cap)
+        requested_counts = mx.sum(b_safe.astype(mx.int32), axis=1)  # [B]
+        effective_counts = mx.sum(effective_b.astype(mx.int32), axis=1)  # [B]
+        dropped_total = mx.sum((requested_counts - effective_counts).astype(mx.float32))
+        requested_total = mx.maximum(mx.sum(requested_counts.astype(mx.float32)), mx.array(1.0, dtype=mx.float32))
+        overflow_fraction = mx.stop_gradient(dropped_total / requested_total)
+        max_boundary_count = mx.stop_gradient(mx.max(requested_counts))
+        token_chunk_idx = mx.stop_gradient(
+            mx.clip(mx.cumsum(effective_b.astype(mx.int32), axis=1) - 1, 0, cap - 1)
+        )
+
+        # O(L) zero-sync causal selection via unique prefix-sum scatter slots:
+        # every selected boundary has a unique slot raw_pos in [0, cap - 1];
+        # non-selected tokens scatter 0 into trailing trash slot `cap`.
+        positions = mx.arange(seq_len, dtype=mx.int32)[None, :]
+        slots = mx.where(effective_b, raw_pos, cap)
+        row_idx = mx.arange(batch_size, dtype=mx.int32)[:, None]
+        table = mx.zeros((batch_size, cap + 1), dtype=mx.int32)
+        order = mx.stop_gradient(
+            table.at[row_idx, slots].add(mx.where(effective_b, positions, 0))[:, :cap]
+        )  # [B, cap]
+
+        chunk_mask = mx.arange(cap, dtype=mx.int32)[None, :] < effective_counts[:, None]
+        chunk_hidden = mx.take_along_axis(hidden, order[:, :, None], axis=1)
+        chunk_hidden = mx.where(chunk_mask[:, :, None], chunk_hidden, 0.0)
+        chunk_probs = mx.take_along_axis(boundary_prob.astype(mx.float32), order, axis=1)
+        chunk_probs = mx.where(chunk_mask, chunk_probs, 0.0)
+
+        # Strictly causal elapsed bytes since the previous selected boundary:
+        # chunk 0 has prev_span = 0; chunk m >= 1 has order[m] - order[m - 1].
+        if cap > 1:
+            diffs = order[:, 1:] - order[:, :-1]
+            prev_spans = mx.concatenate([mx.zeros((batch_size, 1), dtype=mx.int32), diffs], axis=1)
+        else:
+            prev_spans = mx.zeros((batch_size, cap), dtype=mx.int32)
+        prev_spans = mx.stop_gradient(mx.where(chunk_mask, prev_spans, 0))
+        chunk_positions = mx.stop_gradient(mx.where(chunk_mask, order, 0))
+
+        return MLXChunkOutput(
+            chunk_hidden=chunk_hidden,
+            chunk_probs=chunk_probs,
+            chunk_mask=chunk_mask,
+            token_chunk_idx=token_chunk_idx,
+            prev_spans=prev_spans,
+            chunk_positions=chunk_positions,
+            overflow_fraction=overflow_fraction,
+            max_boundary_count=max_boundary_count,
+        )
+
+
+class MLXDeChunkLayer(nn.Module):
+    """H-Net Smoothing Module + Causal Dechunking (arXiv:2507.07955 Eq. 4-6).
+
+    Applies causal EMA smoothing over compressed chunk outputs:
+      ``z_bar[0] = z_hat[0]``
+      ``z_bar[k] = p_k * z_hat[k] + (1 - p_k) * z_bar[k - 1]``
+    using an FP32 recurrence scan, then plugs smoothed
+    chunk states back into each byte's causal chunk index ``token_chunk_idx``.
+    """
+
+    def __call__(
+        self,
+        chunk_hidden: mx.array,
+        chunk_probs: mx.array,
+        token_chunk_idx: mx.array,
+        *,
+        chunk_mask: mx.array | None = None,
+        attention_mask: mx.array | None = None,
+    ) -> mx.array:
+        dtype = chunk_hidden.dtype
+        z = chunk_hidden.astype(mx.float32)
+        p = mx.clip(chunk_probs.astype(mx.float32), 0.0, 1.0)
+        if chunk_mask is not None:
+            p = mx.where(chunk_mask, p, 0.0)
+
+        # Ensure k=0 initializes z_bar[0] = z[0] cleanly (a[0] = 0, u[0] = z[0]).
+        if p.shape[1] > 0:
+            p_eff = mx.concatenate([mx.ones((p.shape[0], 1), dtype=mx.float32), p[:, 1:]], axis=1)
+        else:
+            p_eff = p
+
+        a = (1.0 - p_eff)[:, :, None]  # [B, M, 1]
+        u = p_eff[:, :, None] * z       # [B, M, D]
+        z_bar = parallel_linear_recurrence(a, u, axis=1).astype(dtype)  # [B, M, D]
+
+        expanded = mx.take_along_axis(z_bar, mx.stop_gradient(token_chunk_idx)[:, :, None], axis=1)
+        if attention_mask is not None:
+            expanded = mx.where(attention_mask.astype(mx.bool_)[..., None], expanded, 0.0)
+        return expanded
+
+    @staticmethod
+    def step(
+        chunk_vec: mx.array,
+        boundary_prob: mx.array,
+        prev_ema: mx.array | None,
+    ) -> mx.array:
+        """O(1) streaming EMA update when a new chunk boundary fires.
+
+        Keeps the returned EMA state in ``float32`` (matching batched
+        ``parallel_linear_recurrence``) so BF16 streaming does not drift.
+        ``chunk_vec`` is ``[B, 1, D]`` and ``boundary_prob`` is ``[B, 1]``.
+        """
+        if prev_ema is None:
+            return chunk_vec.astype(mx.float32)
+        p = mx.clip(boundary_prob.astype(mx.float32), 0.0, 1.0)[..., None]
+        return p * chunk_vec.astype(mx.float32) + (1.0 - p) * prev_ema.astype(mx.float32)

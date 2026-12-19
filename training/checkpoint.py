@@ -38,6 +38,7 @@ class TrainerState:
     tokens_processed: int = 0
     samples_processed: int = 0
     best_val_loss: float = float("inf")
+    density_lambda: Optional[float] = None
 
 
 def restore_resume_args(args: Any, saved_args: dict) -> None:
@@ -50,7 +51,22 @@ def restore_resume_args(args: Any, saved_args: dict) -> None:
     missing = [key for key in schedule_keys if key not in saved_args]
     if missing:
         raise ValueError(f"Cannot resume LR schedule: checkpoint args missing {missing}")
-    for key in (*schedule_keys, "tokenizer_max_patch_size", "vocab_size", "path_window_size"):
+    extra_keys = (
+        "tokenizer_max_patch_size",
+        "vocab_size",
+        "path_window_size",
+        "mtp_depth",
+        "mtp_loss_coef",
+        "z_loss_coef",
+        "logit_softcap",
+        "initial_blocks",
+        "final_blocks",
+        "block_growth_ratio",
+        "min_num_loops",
+        "loop_curriculum_ratio",
+        "loop_curriculum_start_ratio",
+    )
+    for key in (*schedule_keys, *extra_keys):
         if key in saved_args:
             setattr(args, key, saved_args[key])
 

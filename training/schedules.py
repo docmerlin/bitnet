@@ -145,6 +145,8 @@ def loop_count_for_progress(
     if curriculum_ratio <= 0.0 or min_loops == max_loops:
         return max_loops
     progress = min(max(float(token_progress), 0.0), 1.0)
+    if progress >= curriculum_ratio:
+        return max_loops
     start = min(max(float(curriculum_start_ratio), 0.0), curriculum_ratio)
     frac = min(max((progress - start) / max(curriculum_ratio - start, 1e-8), 0.0), 1.0)
     # Inclusive linear steps: frac=0 → min, frac=1 → max.

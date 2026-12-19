@@ -40,38 +40,56 @@ def filter_retired_decoder_cross_attn_keys(keys: Iterable[str]) -> List[str]:
 
 
 @torch.no_grad()
-def copy_square_identity_(weight: torch.Tensor) -> bool:
-    """In-place set a square 2D master weight so it *quantises* to ``I``.
+def copy_square_identity_(weight: torch.Tensor, *, hadamard: bool = False) -> bool:
+    """In-place set a square 2D master weight so the layer's forward is ``I``.
 
-    ``eye(N) * N``, not ``eye(N)``. These are ternary weights: the per-output-
-    channel scale is ``mean(|row|)``, which for a plain identity row (one 1 and
-    N-1 zeros) is ``1/N``, so the quantised weight would be ``eye(N)/N`` -- a
-    1/N attenuator rather than the pass-through this helper exists to create.
-    Scaling by N makes ``mean(|row|) = 1``. Callers that own the module should
-    also pin its weight mix; see ``layers.hybrid_block``.
+    When ``hadamard=True`` (and ``N`` is a power of 2), ``HBitLinear`` applies
+    the orthogonal Walsh-Hadamard transform ``H`` to its input before the linear
+    matmul. Setting ``weight = H`` (entries ``±1/sqrt(N)``) has exact per-row
+    abs-mean ``1/sqrt(N)``, so ternary quantization lands on ``H`` with zero
+    error, ``(x @ H) @ H.T == x`` is a true pass-through, and master weights
+    stay at normal ``1/sqrt(N)`` magnitude rather than freezing at ``0`` vs ``N``.
+
+    When ``hadamard=False``, ``eye(N) * N`` gives ``mean(|row|) = 1`` so the
+    ternary-quantised weight is ``eye(N)`` and ``x @ I == x``.
 
     Returns whether applied.
     """
     if weight.ndim != 2 or weight.size(0) != weight.size(1):
         return False
     size = weight.size(0)
-    weight.copy_(torch.eye(size, device=weight.device, dtype=weight.dtype) * size)
+    if hadamard and size > 0 and (size & (size - 1)) == 0:
+        from layers.h_bitlinear import get_hadamard_tensor
+
+        weight.copy_(get_hadamard_tensor(size, weight.device, weight.dtype))
+    else:
+        weight.copy_(torch.eye(size, device=weight.device, dtype=weight.dtype) * size)
     return True
+
+
+def _module_uses_hadamard(model: nn.Module, param_name: str) -> bool:
+    owner_path = param_name.rsplit(".", 1)[0] if "." in param_name else ""
+    if not owner_path:
+        return False
+    try:
+        owner = model.get_submodule(owner_path)
+    except AttributeError:
+        return False
+    return getattr(owner, "hadamard_size", None) is not None
 
 
 @torch.no_grad()
 def init_all_ffn_mid_identity(model: nn.Module) -> List[str]:
-    """Set every square FFN mid master weight on ``model`` to identity.
+    """Set every square FFN mid master weight on ``model`` to forward identity.
 
     Used for cold starts so 3-mat FFN begins near the classic 2-mat path:
-    ``silu(I @ h)`` is a mild pointwise nonlinearity on the expanded features
-    (before ternary/Hadamard). Non-square mid tensors are left unchanged.
+    ``silu(mid(h)) == silu(h)``. Non-square mid tensors are left unchanged.
     """
     upgraded: List[str] = []
     for name, param in model.named_parameters():
         if not is_ffn_mid_key(name):
             continue
-        if copy_square_identity_(param):
+        if copy_square_identity_(param, hadamard=_module_uses_hadamard(model, name)):
             upgraded.append(name)
     return upgraded
 
@@ -81,11 +99,11 @@ def init_missing_ffn_mid_identity(
     model: nn.Module,
     missing_keys: Sequence[str],
 ) -> List[str]:
-    """Initialize missing square mid weights to identity (continuity-friendly).
+    """Initialize missing square mid weights to forward identity (continuity-friendly).
 
     Random Kaiming mid + ternary quantization scrambles a warm-started FFN body.
-    Identity master weights make mid ≈ pass-through before training adapts them:
-    ``silu(I @ h)`` is a mild pointwise nonlinearity on the expanded features.
+    Identity master weights make mid a true pass-through before training adapts
+    them (accounting for Hadamard preconditioning when enabled).
 
     Returns the parameter names that were upgraded (subset of ``missing_keys``).
     Non-square mid tensors (unexpected) are left unchanged.
@@ -99,6 +117,6 @@ def init_missing_ffn_mid_identity(
     for name, param in model.named_parameters():
         if name not in mid_missing:
             continue
-        if copy_square_identity_(param):
+        if copy_square_identity_(param, hadamard=_module_uses_hadamard(model, name)):
             upgraded.append(name)
     return upgraded

@@ -48,14 +48,19 @@ def language_modeling_loss(
     valid = flat_labels.ne(-100)
     valid_count = valid.sum().clamp_min(1)
     if z_loss_coef <= 0.0:
-        return F.cross_entropy(flat_logits, flat_labels, ignore_index=-100, reduction="sum") / valid_count
+        # Compute CE in fp32 so large fp16 microbatches cannot overflow reduction="sum" to inf.
+        per_token = F.cross_entropy(
+            flat_logits, flat_labels, ignore_index=-100, reduction="none"
+        ).float()
+        return per_token.sum() / valid_count
 
-    log_z = torch.logsumexp(flat_logits.float(), dim=-1)
+    # Gather target logits before upcasting to avoid duplicating a full [B*S, V] fp32 buffer.
     safe_labels = torch.where(valid, flat_labels, 0)
-    target_logits = flat_logits.float().gather(1, safe_labels.unsqueeze(1)).squeeze(1)
-    valid_float = valid.to(log_z.dtype)
-    nll = ((log_z - target_logits) * valid_float).sum() / valid_count
-    return nll + z_loss_coef * (log_z.square() * valid_float).sum() / valid_count
+    target_logits = flat_logits.gather(1, safe_labels.unsqueeze(1)).squeeze(1).float()
+    log_z = torch.logsumexp(flat_logits.float(), dim=-1)
+    nll = torch.where(valid, log_z - target_logits, 0.0).sum() / valid_count
+    z_term = torch.where(valid, log_z.square(), 0.0).sum() / valid_count
+    return nll + z_loss_coef * z_term
 
 
 def multi_token_loss(
@@ -129,7 +134,7 @@ def compute_train_loss(
     loss = language_modeling_loss(
         logits, labels, z_loss_coef=z_loss_coef, logit_softcap=logit_softcap
     )
-    if mtp_logits:
+    if mtp_logits and mtp_loss_coef > 0.0:
         loss = loss + mtp_loss_coef * multi_token_loss(
             list(mtp_logits),
             labels,
@@ -141,8 +146,8 @@ def compute_train_loss(
     if not any(iter_rfmoe(model)):
         return loss
 
-    # Density is always applied when RFMoE is present (controller owns ``lam``).
-    loss = loss + density_lam * rfmoe_aux_activity(model)
+    if density_lam != 0.0:
+        loss = loss + density_lam * rfmoe_aux_activity(model)
     if locality_coef > 0.0:
         loss = loss + locality_coef * rfmoe_locality_loss(
             model, s=rfmoe_s, alpha=rfmoe_alpha

@@ -37,9 +37,7 @@ class TernarySelfAttention(nn.Module):
 
     def forward(self, x: torch.Tensor, attention_mask: torch.Tensor | None = None) -> torch.Tensor:
         batch_size, seq_len, _ = x.shape
-        q = self.q_proj(x).view(batch_size, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
-        k = self.k_proj(x).view(batch_size, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
-        v = self.v_proj(x).view(batch_size, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
+        q, k, v = self._project_qkv(x)
 
         cos, sin = build_rope_cache(seq_len, self.head_dim, theta=self.rope_theta, device=x.device)
         q = apply_rotary_emb(q, cos, sin)
@@ -70,9 +68,10 @@ class TernarySelfAttention(nn.Module):
 
     def _project_qkv(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         batch_size, seq_len, _ = x.shape
-        q = self.q_proj(x).view(batch_size, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
-        k = self.k_proj(x).view(batch_size, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
-        v = self.v_proj(x).view(batch_size, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
+        prepared = self.q_proj.prepare_input(x)
+        q = self.q_proj.forward_prepared(prepared).view(batch_size, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
+        k = self.k_proj.forward_prepared(prepared).view(batch_size, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj.forward_prepared(prepared).view(batch_size, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
         return q, k, v
 
     def prefill(self, x: torch.Tensor) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
@@ -136,30 +135,25 @@ class TernaryMLP(nn.Module):
 
     def __init__(self, dim: int, multiplier: float, *, config: TernaryBLTConfig) -> None:
         super().__init__()
+        if config.mid_fixed_scale is not None:
+            raise NotImplementedError("mid_fixed_scale is MLX-only so far")
         hidden_dim = max(int(dim * multiplier), dim)
         self.hidden_dim = hidden_dim
         self.gate_proj = HBitLinear(dim, hidden_dim, config=config)
         self.up_proj = HBitLinear(dim, hidden_dim, config=config)
         self.mid_proj = HBitLinear(hidden_dim, hidden_dim, config=config)
-        # Scaled so ternarisation lands on a *true* identity. The per-output-channel
-        # scale is mean(|row|); a plain eye(N) row is one 1 and N-1 zeros, so the
-        # scale is 1/N and the quantised weight comes out as eye(N)/N -- a 1/1024
-        # attenuator, not a pass-through. eye(N)*N gives mean(|row|) = 1, so the
-        # quantised weight is exactly eye(N).
-        with torch.no_grad():
-            self.mid_proj.weight.copy_(
-                torch.eye(
-                    hidden_dim,
-                    device=self.mid_proj.weight.device,
-                    dtype=self.mid_proj.weight.dtype,
-                )
-                * hidden_dim
-            )
+        from training.arch_upgrade import copy_square_identity_
+
+        copy_square_identity_(
+            self.mid_proj.weight,
+            hadamard=self.mid_proj.hadamard_size is not None,
+        )
         self.down_proj = HBitLinear(hidden_dim, dim, config=config)
         self.dropout = config.dropout
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        hidden = F.silu(self.gate_proj(x)) * self.up_proj(x)
+        prepared = self.gate_proj.prepare_input(x)
+        hidden = F.silu(self.gate_proj.forward_prepared(prepared)) * self.up_proj.forward_prepared(prepared)
         hidden = F.silu(self.mid_proj(hidden))
         if self.dropout > 0.0:
             hidden = F.dropout(hidden, p=self.dropout, training=self.training)

@@ -169,7 +169,7 @@ def test_mlx_training_defaults_use_fast_local_batch() -> None:
     assert args.mtp_depth == 4
     assert args.recurrent_quantized_matmul
     assert args.cmud_momentum_8bit
-    assert args.cmud_master_dtype == "bfloat16"
+    assert args.cmud_master_dtype == "float16"
     assert args.loop_curriculum_start_ratio == 0.0
     assert args.loop_curriculum_ratio == 0.2
     args.loop_curriculum_start_ratio = 0.3
@@ -618,14 +618,16 @@ def test_mlx_full_feature_model_states_and_heads() -> None:
 
     attention.reset_memory(2)
     mixed_segments = mx.array([[0, 0, 0, 0], [0, 0, 1, 1]])
-    attention(
-        mx.random.normal((2, 4, 8)),
-        segment_ids=mixed_segments,
-        update_memory=True,
-        persist_memory=True,
-    )
-    mx.eval(attention.memory_initialized)
-    assert attention.memory_initialized.tolist() == [True, False]
+    x_base = mx.random.normal((2, 4, 8))
+    x_pert = mx.concatenate([x_base[:, :2] + 5.0, x_base[:, 2:]], axis=1)
+    y_base = attention(x_base, segment_ids=mixed_segments, update_memory=True, persist_memory=True)
+    mx.eval(y_base, attention.memory_initialized)
+    # Packed sequences now safely initialize memory per document without cross-doc leakage.
+    assert attention.memory_initialized.tolist() == [True, True]
+    attention.reset_memory(2)
+    y_pert = attention(x_pert, segment_ids=mixed_segments, update_memory=True, persist_memory=True)
+    mx.eval(y_pert)
+    assert mx.allclose(y_base[1, 2:], y_pert[1, 2:], atol=1e-5, rtol=1e-5).item()
 
 
 def test_mlx_sampled_mtp_matches_exact_depth_mean() -> None:

@@ -114,8 +114,17 @@ class BitNetDeep(nn.Module):
             # the embedding's scale. Matches the MLX side.
             with torch.no_grad():
                 self.lm_head.weight.mul_(0.01)
-        # Re-apply HC-friendly biases after global init (do not wipe with N(0, σ)).
+        # Re-apply HC-friendly biases and AttnRes zero pseudo-queries after global init
+        # (do not wipe with N(0, σ)).
         self.loop_hc._init_identity_friendly()
+        with torch.no_grad():
+            for layer in self.layers:
+                if layer.attn_res_mix is not None:
+                    layer.attn_res_mix.proj.weight.zero_()
+                if layer.mlp_res_mix is not None:
+                    layer.mlp_res_mix.proj.weight.zero_()
+                if layer.infini_attn is not None:
+                    layer.infini_attn._init_memory_proj()
 
     def mtp_logits(self, hidden: torch.Tensor) -> list[torch.Tensor]:
         """Per-depth logits from the final hidden. Depth i predicts offset i+2."""
@@ -135,7 +144,10 @@ class BitNetDeep(nn.Module):
     def _snapshot_infini_states(
         layers: Sequence[HybridTransformerBlock],
     ) -> List[Optional[dict[str, torch.Tensor]]]:
-        return [layer.infini_attn.get_memory_state() for layer in layers]
+        return [
+            layer.infini_attn.get_memory_state() if layer.infini_attn is not None else None
+            for layer in layers
+        ]
 
     @staticmethod
     @contextlib.contextmanager
@@ -144,8 +156,11 @@ class BitNetDeep(nn.Module):
         states: Sequence[Optional[dict[str, torch.Tensor]]],
     ):
         """Recompute from original banks, then restore post-forward runtime state."""
+        from layers.rfmoe import rfmoe_recompute_context
+
         with contextlib.ExitStack() as stack:
             stack.enter_context(reuse_effective_weights())
+            stack.enter_context(rfmoe_recompute_context())
             for layer, state in zip(layers, states):
                 if state is None:
                     continue
@@ -179,12 +194,11 @@ class BitNetDeep(nn.Module):
         attention_mask: Optional[torch.Tensor],
         segment_ids: Optional[torch.Tensor],
     ) -> bool:
-        safe = attention_mask is None or (
+        # Packed segment_ids are isolated per-document inside InfiniAttention;
+        # only unmasked / full-valid attention masks are needed for memory safety.
+        return attention_mask is None or (
             attention_mask.ndim == 2 and bool(attention_mask.all())
         )
-        if safe and segment_ids is not None:
-            safe = bool((segment_ids == segment_ids[:, :1]).all())
-        return safe
 
     def _checkpoint_kimi_layer(
         self,
@@ -200,7 +214,9 @@ class BitNetDeep(nn.Module):
         packed = stream.pack()
         group_size = stream.group_size
         attn_mix, mlp_mix = stream.attn_mix, stream.mlp_mix
-        layer_memory_state = layer.infini_attn.get_memory_state()
+        layer_memory_state = (
+            layer.infini_attn.get_memory_state() if layer.infini_attn is not None else None
+        )
 
         def run(
             completed,
@@ -330,7 +346,9 @@ class BitNetDeep(nn.Module):
                 memory_safe=memory_safe,
             )
         if do_ckpt:
-            layer_memory_state = layer.infini_attn.get_memory_state()
+            layer_memory_state = (
+            layer.infini_attn.get_memory_state() if layer.infini_attn is not None else None
+        )
             return checkpoint(
                 lambda hidden_states, layer=layer, attention_mask=attention_mask, segment_ids=segment_ids, input_ids=input_ids, update_memory=update_memory: layer(
                     hidden_states,
@@ -482,7 +500,8 @@ class BitNetDeep(nn.Module):
     ) -> Union[torch.Tensor, tuple[torch.Tensor, list[torch.Tensor]]]:
         if reset_memory:
             for layer in self.layers:
-                layer.infini_attn.reset_memory()
+                if layer.infini_attn is not None:
+                    layer.infini_attn.reset_memory()
 
         x = self.embed_tokens(input_ids)
         x = self.subln(x)

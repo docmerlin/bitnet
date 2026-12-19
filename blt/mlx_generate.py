@@ -188,9 +188,32 @@ def _ensure_draft_prefill(
         and draft_cache.decoder is not None
         and draft_cache.last_hidden is not None
         and draft_cache.prepared_latents is not None
-        and draft_cache.length == length
     ):
-        return
+        if draft_cache.length == length:
+            return
+        if draft_cache.length == length - 1:
+            decoder_patches = _decoder_patches(latents)
+            offset = length - 1
+            new_embed = _embed_last_byte(model, tokens)
+            new_hidden, enc_caches = model.local_encoder.encode_bytes_extend(
+                new_embed, draft_cache.encoder, offset=offset
+            )
+            stats.draft_encoder += 1
+            decoded, dec_caches = model.local_decoder.extend(
+                new_hidden,
+                decoder_patches,
+                patch_ids[:, -1:],
+                draft_cache.decoder,
+                offset=offset,
+                latent=draft_cache.prepared_latents,
+                cross_projected=draft_cache.cross_projected,
+            )
+            stats.decoder += 1
+            draft_cache.encoder = enc_caches
+            draft_cache.decoder = dec_caches
+            draft_cache.length = length
+            draft_cache.last_hidden = decoded
+            return
     if draft_cache.encoder_hidden is not None and draft_cache.length == length:
         hidden, enc_caches = draft_cache.encoder_hidden, draft_cache.encoder
     else:
@@ -232,7 +255,7 @@ def _draft(
         draft_cache = _DraftCache()
     decoder_patches = _decoder_patches(latents)
 
-    for _ in range(count):
+    for step in range(count):
         _ensure_draft_prefill(model, tokens, latents, patch_ids, stats, draft_cache)
         assert draft_cache.last_hidden is not None
         byte = mx.argmax(model.output_head(draft_cache.last_hidden), axis=-1)
@@ -240,6 +263,8 @@ def _draft(
         patch_ids = mx.concatenate(
             [patch_ids, mx.full((1, 1), next_id, dtype=patch_ids.dtype)], axis=1
         )
+        if step + 1 == count:
+            break
         # Fold the newly committed byte into the caches and refresh last_hidden
         # for the next prediction. Hash n-grams only need max(ngram_sizes)
         # trailing bytes; the self-attn cache already holds the prefix.

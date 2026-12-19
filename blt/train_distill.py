@@ -163,6 +163,10 @@ class BLTDistillationTrainer:
             boundary_logits,
             threshold=self.patcher_threshold,
         )
+        valid_lengths = batch.attention_mask.to(dtype=torch.long).sum(dim=1)
+        predicted_patch_lengths = normalize_patch_lengths_to_targets(
+            predicted_patch_lengths, valid_lengths
+        )
         metrics = {"student_patcher_bce": float(patcher_loss.detach().item())}
         return patcher_loss, predicted_patch_lengths, metrics
 

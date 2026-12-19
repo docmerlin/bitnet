@@ -131,13 +131,14 @@ class Engram(nn.Module):
             )[..., : x.size(1)]
             return F.silu(y.transpose(1, 2))
 
+        seq_len = x.size(1)
         output = torch.zeros_like(x)
-        for lag in range(self.kernel_size):
-            shifted = torch.zeros_like(x)
+        for lag in range(min(self.kernel_size, seq_len)):
             if lag == 0:
                 shifted = x
                 keep = valid
             else:
+                shifted = torch.zeros_like(x)
                 shifted[:, lag:] = x[:, :-lag]
                 keep = torch.zeros_like(valid)
                 keep[:, lag:] = valid[:, lag:] & valid[:, :-lag]

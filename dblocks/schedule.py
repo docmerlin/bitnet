@@ -139,10 +139,20 @@ class NoiseSchedule:
         return float(min(max(self._sigma_of_q(q), lo), hi))
 
     def weight(self, sigma: float) -> float:
-        """EDM loss weight w(σ) = (σ² + σ_data²) / (σ · σ_data)²."""
+        """EDM MSE loss weight w(σ) = (σ² + σ_data²) / (σ · σ_data)²."""
         sigma = float(sigma)
         data = float(self.sigma_data)
         return (sigma * sigma + data * data) / ((sigma * data) ** 2)
+
+    def ce_weight(self, sigma: float) -> float:
+        """Calibrated loss weight for x_0-prediction cross-entropy denoising.
+
+        In EDM MSE loss, c_out(σ)² · w(σ) = 1 cancels the 1/σ² pole. Token
+        cross-entropy predicts logits directly without c_out², so multiplying
+        CE by raw w(σ) blows up by ~62,500x at σ_min; c_out² · w(σ) = 1.0 keeps
+        every block and noise level on a balanced O(1) gradient scale.
+        """
+        return 1.0
 
     def c_in(self, sigma: float) -> float:
         """EDM input scale 1 / sqrt(σ² + σ_data²)."""

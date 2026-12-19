@@ -83,9 +83,9 @@ def test_model_computes_memory_safety_once_for_all_blocks(monkeypatch) -> None:
 
     monkeypatch.setattr(InfiniAttention, "_local_path_attention", wrapped)
     tokens = torch.randint(0, model.config.vocab_size, (1, 8))
-    segment_ids = torch.tensor([[0, 0, 0, 0, 1, 1, 1, 1]])
+    padding_mask = torch.tensor([[1, 1, 1, 1, 1, 1, 0, 0]], dtype=torch.long)
     with torch.no_grad():
-        model(tokens, segment_ids=segment_ids)
+        model(tokens, attention_mask=padding_mask)
 
     assert seen == [False] * len(model.layers)
 

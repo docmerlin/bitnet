@@ -67,14 +67,14 @@ _DEPTH_MIX = mx.fast.metal_kernel(
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (t <= N) {
+        for (uint j = t; j <= N; j += THREADS) {
             float a = 0.0f;
             float c = 0.0f;
             for (uint s = 0; s < SIMDGROUPS; ++s) {
-                a += red[s][2 * t];
-                c += red[s][2 * t + 1];
+                a += red[s][2 * j];
+                c += red[s][2 * j + 1];
             }
-            logits[t] = rsqrt(a / float(D) + eps[0]) * c;
+            logits[j] = rsqrt(a / float(D) + eps[0]) * c;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -279,8 +279,9 @@ _PATH_DECODE = mx.fast.metal_kernel(
             }
             float qi = rsqrt(simd_sum(qss) / float(D) + eps);
             float ki = rsqrt(simd_sum(kss) / float(D) + eps);
+            float inv_d4 = rsqrt(sqrt(float(D)));
+            float inv_sm = rsqrt(float(D));
             float qn = 0.0f;
-            float qm = -INFINITY;
             for (uint t = 0; t < DPL; ++t) {
                 uint d = lane + 32 * t;
                 T qv = T(qr[t] * qi * hs[3 * H + d]);
@@ -288,15 +289,16 @@ _PATH_DECODE = mx.fast.metal_kernel(
                 k_cat[newrow + d] = T(kr[t] * ki * hs[3 * H + D + d]);
                 v_cat[newrow + d] = qkv[qkv_base + 2 * HD + d];
                 qr[t] = float(qv);
-                qn += qr[t] * qr[t];
-                qm = max(qm, qr[t]);
+                float qs = qr[t] * inv_d4;
+                qn += qs * qs;
             }
             qn = simd_sum(qn) * 0.5f;
-            qm = simd_max(qm);
             float den = 0.0f;
             for (uint t = 0; t < DPL; ++t) {
                 uint d = lane + 32 * t;
-                float f = FAVOR ? exp(qr[t] - qn - qm) : (qr[t] > 0.0f ? qr[t] + 1.0f : exp(qr[t]));
+                float f = FAVOR
+                    ? exp(min(qr[t] * inv_d4 - qn, 20.0f)) * inv_sm
+                    : (qr[t] > 0.0f ? qr[t] + 1.0f : exp(qr[t]));
                 sq[d] = f;
                 den += f * float(memory_z[bh * D + d]);
             }
@@ -362,9 +364,10 @@ _PATH_DECODE = mx.fast.metal_kernel(
             fd += red[SG + i];
         }
         float beta_new = 2.0f / (1.0f + exp(-bd));
+        float lf_new = min(fd, 0.0f) - log1p(exp(-abs(fd)));
         if (tid == 0) {
             beta_cat[(b * L + Lp) * H + h] = beta_new;
-            lf_cat[(b * L + Lp) * H + h] = min(fd, 0.0f) - log1p(exp(-abs(fd)));
+            lf_cat[(b * L + Lp) * H + h] = lf_new;
         }
 
         // ---- A: qk_j = q.k_j, qw_j = q.w_j, s_j = beta_new (w_new.w_j) ----
@@ -468,7 +471,7 @@ _PATH_DECODE = mx.fast.metal_kernel(
             float run = 0.0f;
             for (uint c = 0; c < L; c += 32) {
                 uint j = c + lane;
-                float lf = j < L ? float(lf_cat[(b * L + j) * H + h]) : 0.0f;
+                float lf = j < Lp ? float(lf_cat[(b * L + j) * H + h]) : (j == Lp ? lf_new : 0.0f);
                 float ps = simd_prefix_inclusive_sum(lf) + run;
                 if (j < L) {
                     pf[j] = ps;

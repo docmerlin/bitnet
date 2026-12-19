@@ -18,6 +18,8 @@ def build_uniform_patch_lengths(
         raise ValueError("patch_size must be positive")
     num_patches = (seq_len + patch_size - 1) // patch_size
     patch_lengths = torch.zeros(batch_size, num_patches, dtype=torch.long, device=device)
+    if num_patches == 0:
+        return patch_lengths
     patch_lengths[:, :-1] = patch_size
     patch_lengths[:, -1] = seq_len - patch_size * (num_patches - 1)
     return patch_lengths
@@ -26,9 +28,12 @@ def build_uniform_patch_lengths(
 def patch_ids_from_lengths(patch_lengths: torch.Tensor, seq_len: int) -> torch.Tensor:
     if patch_lengths.ndim != 2:
         raise ValueError("patch_lengths must be shaped [batch, num_patches]")
-    cumulative = patch_lengths.cumsum(dim=-1)
-    positions = torch.arange(seq_len, device=patch_lengths.device).view(1, 1, seq_len)
-    return (positions >= cumulative.unsqueeze(-1)).sum(dim=1)
+    if patch_lengths.size(1) == 0 or seq_len == 0:
+        return torch.zeros(patch_lengths.size(0), seq_len, dtype=torch.long, device=patch_lengths.device)
+    cumulative = patch_lengths.cumsum(dim=-1).contiguous()
+    positions = torch.arange(seq_len, device=patch_lengths.device, dtype=cumulative.dtype)
+    positions = positions.unsqueeze(0).expand(patch_lengths.size(0), seq_len).contiguous()
+    return torch.searchsorted(cumulative, positions, right=True)
 
 
 def _fit_rows(lengths: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:

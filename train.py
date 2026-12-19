@@ -482,12 +482,15 @@ def main() -> None:
     state = TrainerState()
     if args.resume_from:
         state = load_checkpoint(Path(args.resume_from), base_model, optimizer, scheduler, scaler)
+        if density_controller is not None and state.density_lambda is not None:
+            density_controller.lam = float(state.density_lambda)
         print(f"Resumed from {args.resume_from} at step {state.step}")
         print(
             "Resume restores optimizer/scheduler state only. Training streams restart from the "
             "beginning of each dataset and RNG state is not checkpointed.",
             flush=True,
         )
+    cached_val_batches: List[Dict[str, torch.Tensor]] = []
 
     start_time = time.time()
 
@@ -524,14 +527,16 @@ def main() -> None:
             for _ in range(args.grad_accumulation_steps):
                 batch = next(active_train_batch_stream)
                 segment_ids_cpu = batch["segment_ids"]
-                memory_safe = bool((segment_ids_cpu == segment_ids_cpu[:, :1]).all())
+                # Packed streams have no padding mask, and InfiniAttention isolates
+                # memory banks per document at every chunk boundary.
+                memory_safe = True
                 input_ids = batch["input_ids"].to(device, non_blocking=non_blocking)
                 labels = batch["labels"].to(device, non_blocking=non_blocking)
                 segment_ids = segment_ids_cpu.to(device, non_blocking=non_blocking)
                 label_segment_ids = batch["label_segment_ids"].to(device, non_blocking=non_blocking)
 
                 with autocast_context(device, amp_enabled, amp_dtype):
-                    if args.mtp_depth > 0:
+                    if model_config.mtp_depth > 0:
                         logits, mtp_logits = runner(
                             input_ids,
                             segment_ids=segment_ids,
@@ -582,16 +587,21 @@ def main() -> None:
             grad_norm = torch.nn.utils.clip_grad_norm_(base_model.parameters(), args.grad_clip)
 
             if scaler is not None:
+                scale_before = scaler.get_scale()
                 scaler.step(optimizer)
                 scaler.update()
+                stepped = scaler.get_scale() >= scale_before
             else:
                 optimizer.step()
+                stepped = True
 
-            scheduler.step()
+            if stepped:
+                scheduler.step()
             optimizer.zero_grad(set_to_none=True)
 
             if density_controller is not None:
                 density_controller.update(density_sum / args.grad_accumulation_steps)
+                state.density_lambda = float(density_controller.lam)
 
             state.step += 1
             state.tokens_processed += step_tokens
@@ -636,6 +646,7 @@ def main() -> None:
             if args.eval_interval > 0 and state.step % args.eval_interval == 0:
                 eval_metrics = evaluate(
                     runner, tokenizer, val_mixture, args, device, amp_enabled, amp_dtype,
+                    cached_batches=cached_val_batches,
                 )
                 if eval_metrics:
                     logger.log(state.step, eval_metrics)

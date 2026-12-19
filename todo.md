@@ -992,6 +992,122 @@ Refs (short): SOAP arXiv:2409.11321; DyT arXiv:2503.10622;
 Gated DeltaNet / Kimi Linear arXiv:2510.26692; Fast BLT arXiv:2605.08044; nGPT
 arXiv:2410.01131; Raschka "State of LLMs 2025" architecture comparison.
 
+### BitLoom (H-Net + Looped MLXBitNet) optimizations
+
+**BitLoom** is the union of H-Net's tokenizer-free dynamic chunking (`hnet/`) with the
+looped `MLXBitNet` core (`hnet/mlx_main.py` -> `MLXBitNetMainNetwork`, PaTH + Infini +
+Block AttnRes + Hyperloop recurrence + optional RFMoE).
+
+Baseline smoke (2026-12-14, M-series Metal, 4.45M params, 1-stage Mamba-2 `stage_dims=(128, 256)`,
+`MLXBitNet` `1+2×2+1`, `seq_len=256`, `batch_size=4`, 200 steps on 970 KB repo source,
+`README.md` held out): 13.0s wall (~16.4–17.0k B/s), 0.34 GiB peak, train CE 5.80 → 1.72,
+val BPB 8.29 → 4.00, learned compression 2.02x → 3.42x (target 4.0x), streaming decode 316 B/s.
+
+**Training:**
+- [x] **Freeze or skip dead `embedding` / `lm_head` inside `MLXBitNetMainNetwork`.**
+  `MLXBitNetMainNetwork.__init__` freezes `backbone.embedding` (and `backbone.lm_head` if
+  untied) so `HNetCMUD` allocates zero dead optimizer state (-133K dead params even at V=260;
+  saves ~67–134M dead params if a 128k config is passed).
+- [x] **Enforce `block_size=1` in `MLXBitNetMainNetwork` (Astra P0).**
+  Rejects `block_size > 1` so Infini/PaTH partitions cannot shift with sequence/capacity
+  length and break causality.
+- [x] **Track capacity overflow & overflow-aware annealing, replace `mx.argsort` (Astra P0).**
+  Replaced $O(L \log L)$ `mx.argsort` in `hnet/mlx_layers.py` with an $O(L)$ zero-sync
+  prefix-sum scatter-add. Added `overflow_fraction` and `max_boundary_count` to
+  `MLXChunkOutput` / `MLXStageMetrics` / trainer metrics; `active_capacity_factor_at`
+  refuses annealing until observed rolling boundary peaks fit inside the annealed capacity.
+- [x] **Align BF16 streaming parity (Astra P1).**
+  Kept `MLXTernaryMamba2Block._ssd_chunked` and `MLXDeChunkLayer.step` EMA state in FP32
+  (eliminating per-boundary BF16 rounding drift; 256-byte FP32 diff `1.79e-6`, BF16 diff
+  `0.047` prior to knife-edge `|p - 0.5| < 0.005` ties).
+- [x] **Wire looped-core fast paths, `loop_gate_warmup_steps`, `mud_momentum_start`, and sync-free accumulation (Astra P1/P2).**
+  Added progressive loop curriculum (`min_loops`, `loop_curriculum_ratio`), `loop_gate_warmup_steps`
+  so ponder reg doesn't dominate tiny initial CE gradients, `mud_momentum_start=0.85` so
+  `mud_momentum_warmup` actually ramps `0.85 → 0.95`, and on-device metric accumulation with
+  `mx.async_eval` across microbatches (single `mx.eval` per optimizer step).
+- [x] **Optimize Mamba-2 outer shell and `HNetCMUD`.**
+  Native grouped `mx.conv1d(..., groups=channels)` in `_causal_depthwise_conv`, cached
+  `[Q, Q]` causal masks in `_ssd_chunked`, and fallback C-Lion routing for `loop_hc`,
+  `span_cond`, and `loop_gate_proj`.
+- [x] **Capacity bucketing for padded backbone compute (Astra).**
+  Added overflow-aware multi-bucket `capacity_buckets` (`--capacity-buckets`, e.g. `1.1 1.25 1.5`)
+  in `hnet/mlx_train.py`: dynamically picks the tightest bucket covering the rolling observed
+  peak boundary count (at most 2–3 compiled graph shapes) and steps back up immediately on
+  overflow spikes.
+- [x] **Custom Metal kernels for scan + Mamba-2 streaming step (`hnet/mlx_kernels.py`, via Astra).**
+  Implemented three custom Metal kernels (`bitloom_scan`, `bitloom_scan_vjp`, `bitloom_mamba_step`)
+  with exact reverse-scan VJP, broadcast suffix reduction, and `USE_METAL` toggle against
+  pure-MLX references (`tests/test_hnet_mlx_kernels.py`, 69/69 tests pass; max scan grad diff
+  `3.81e-5`, 12/12 identical generation A/B pairs).
+  Measured on Apple M1 Max (MLX 0.32.0, BF16, 4 enc/dec layers, 2 BitNet loops, batch 4×1024 B):
+  - SSD inter-chunk scan fwd+bwd: `1.644 ms → 0.336 ms` (**4.89×**)
+  - EMA dechunk scan fwd+bwd: `1.119 ms → 0.644 ms` (**1.74×**)
+  - Fused Mamba-2 streaming conv+SSM step: `0.374 ms → 0.265 ms` (**1.41×**)
+  - End-to-end BitLoom training: `23,093 → 24,464 B/s` (**+5.9%**)
+  - End-to-end BitLoom streaming generation: `396.76 → 487.05 B/s` (**+22.8%**)
+
+**Inference / Streaming Decode:**
+- [x] **Compile both the fast outer byte step and the `inputs_embeds`/`loop_gate` core step (Astra).**
+  Functionalized Mamba-2 outer encode/route and decode/head into `mx.compile` closures in
+  `hnet/mlx_model.py` (`enable_compiled_decode()` / `disable_compiled_decode()`), extended
+  `MLXBitNet.enable_compiled_inference()` in `mlx_model.py` with compiled `inputs_embeds` +
+  `loop_gate` steps, and wired `compile_decode=True` into `hnet/mlx_generate.py` (preserving
+  persistent warm sessions when pinned/enabled by the caller).
+  Measured on M1 Max (BF16, 4 enc/dec Mamba-2, 6L×2-loop BitNet, 96 B, bit-for-bit match):
+  - Pure MLX + Eager: `418.2 B/s` (`1.00×`)
+  - Metal Kernels + Eager: `521.6 B/s` (**1.25×**)
+  - Metal Kernels + Compiled (warm session): **`574.9 B/s`** (**1.37×** vs Pure MLX, **+10.2%** over Metal-only eager)
+- [x] **Byte-level MTP speculative decoding in `hnet/mlx_generate.py`.**
+  Added `extend_with_snapshots` (`hnet/mlx_layers.py`) and compiled batched `extend_with_hidden`
+  (`hnet/mlx_model.py`) with O(1) cache snapshot rollback, wired into `hnet.mlx_generate.generate(..., speculative=True)`
+  whenever `mtp_depth > 0`. Verifies `[y_0, d_1..d_K]` in one batched outer pass (single router
+  host sync; invokes `MLXBitNet` only on verified boundary crossings) with exact greedy parity.
+  Measured on M1 Max (BF16, trained 120 steps, `mtp_depth=3`, 22 real BitNet core passes over 96 B):
+  - Compiled 1-byte decode: `466.5 B/s` (`1.00×`)
+  - Compiled + MTP-3 speculative: **`693.6 B/s`** (**1.49×** on top of compiled+Metal; 71/71 accepted, 24 verify passes, bit-for-bit exact match)
+- [x] **Unify packed ternary kernels for outer Mamba-2 projections.**
+  Wired `prefer_packed` 2-bit ternary packing (`pack_ternary_weight` + `ternary_fused_linear_m1`
+  at M=1 / `mx.quantized_matmul` at M>1) into `blt.mlx_layers.MLXHBitLinear`, exposed via
+  `model.pin_inference_weights(prefer_packed=True)` and `generate(..., packed_outer=True)`.
+  Measured on M1 Max (BF16, 4 enc/dec Mamba-2 `dim=256`, warm compiled decode, 96 B):
+  - Outer weight footprint: `6,432 KiB → 904.5 KiB` (**7.1× smaller**)
+  - Speed at `dim=256`: `596.9 B/s` (pinned dense) vs `421.1 B/s` (packed M=1) — launch-bound
+    at small outer width since `mx.compile` fuses native GEMV better. Kept opt-in (`packed_outer=False`
+    default) for memory-constrained / wider (`dim >= 1024`) deployments.
+- [x] **Cache-consistent hard loop skipping (Astra).**
+  Defined monotonic early-exit per-loop sparse cache semantics (`loop_skip_threshold > 0`):
+  loop 0 runs on all chunks; loop `r >= 1` runs only on chunks with `g_k >= threshold` for all
+  `1 <= k <= r` in both `MLXBitNet.prefill` (gathering active prompt chunks into loop `r`'s
+  cache) and `MLXBitNet.inference_step` (skipping halted loops with zero FLOPs and untouched
+  caches). Verified `< 1e-4` `prefill(full) == prefill(prefix) + step(suffix)` parity across
+  heterogeneous per-loop `open_len` caches (`tests/test_hnet_mlx_main.py`).
+  Measured on M1 Max (`6L 1+4×4+1` width-512 BitNet core, 24 chunks, BF16):
+  - No skip (`thresh=0.0`, 96/96 loops): `345.2 ms` (`14.38 ms/chunk`, `1.00×`)
+  - Adaptive skip (`thresh=0.80`, 60/96 loops, 36 skipped): **`230.4 ms`** (`9.60 ms/chunk`, **1.50×**)
+  - Aggressive skip (`thresh=0.99`, 24/96 loops, 72 skipped): **`189.0 ms`** (`7.87 ms/chunk`, **1.83×**)
+
+**BitLoom Architecture Synergies:**
+- [x] **Surprise-gated adaptive looping** (`adaptive_looping=True` in `hnet/mlx_main.py`).
+  Learned causal gate over `(log1p(prev_span), surprise)` modulates Hyperloop write-back
+  per chunk and per loop (`loop_gate` in `MLXBitNet.hidden_states`, `prefill`, and
+  `inference_step`), with exact streaming parity and optional `loop_gate_coef` ponder reg.
+  *(Follow-up: optional hard early-exit skipping at inference when `g_r < threshold`.)*
+- [x] **Span-aware chunk conditioning** (`span_conditioning=True` in `hnet/mlx_main.py`).
+  Strictly causal `prev_spans` (`order[m] - order[m-1]`, tracked via `last_boundary_offset`
+  in streaming `MLXStageCache`) + router boundary prob `p_t` feed a zero-initialized 2-layer
+  residual MLP (`2 -> 32 -> main_dim`) before `MLXBitNet`.
+
+Controlled 3-arm A/B (2026-12-14, same 4.3M BitLoom setup, 200 steps, seed 42, `README.md` val):
+
+| Arm | Trainable | Wall | Steady B/s | Peak | Val CE | Val BPB | Comp | Gate |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Plain (conv1d + O(L) scatter + frozen emb) | 4.32M | 13.18s | 16,217 | 0.35 GiB | 2.7653 | 3.989 | 3.09x | 1.000 |
+| + Synergies (`span_cond` + `adaptive_loop`) | 4.33M | 13.24s | 15,751 | 0.38 GiB | **2.6718** | **3.855** | 2.91x | 0.851 |
+| + Synergies + TrainOpts (`anneal 1.15`, `R 1->2`, `8bit-MUD`) | 4.33M | **11.10s** | **19,226** | 0.40 GiB | 2.6974 | 3.891 | 3.42x | 0.824 |
+
+*(Single-seed 200-step diagnostic; multi-seed / larger-corpus validation still needed before
+making any quality claim beyond this smoke scale.)*
+
 ---
 
 ## RFMoE design reference

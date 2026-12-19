@@ -261,20 +261,21 @@ class MLXLocalDecoder(nn.Module):
         if byte_mask is not None:
             cross_valid = cross_valid & byte_mask
 
-        cross_mask = None
+        num_patches = patch_states.shape[1]
         if self.cross_attn_k > 1:
-            batch_size, num_patches = patch_states.shape[0], patch_states.shape[1]
-            # [B, P, D*k] -> [B, P*k, D], patch-major so slot i of patch p lands
-            # at p*k + i, which is the order the repeated mask expects.
+            batch_size = patch_states.shape[0]
             latent = latent.reshape(batch_size, num_patches * self.cross_attn_k, -1)
-            membership = patch_membership_mask(
-                mx.maximum(patch_ids, 0), num_patches, patches_as_queries=False
-            )
-            cross_mask = mx.repeat(membership, self.cross_attn_k, axis=-1) & cross_valid[..., None]
 
         for cross_attn, block in zip(self.cross_attn_layers, self.blocks):
             hidden = (
-                cross_attn(hidden, latent, mask=cross_mask)
+                cross_attn.forward_patch_slots(
+                    hidden,
+                    latent,
+                    patch_ids,
+                    num_patches=num_patches,
+                    k_slots=self.cross_attn_k,
+                    valid=cross_valid,
+                )
                 if self.cross_attn_k > 1
                 else cross_attn(hidden, latent, patch_ids, valid=cross_valid)
             )
@@ -319,18 +320,21 @@ class MLXLocalDecoder(nn.Module):
         if latent is None:
             latent = self._prepare_latents(patch_states)
         cross_valid = patch_ids >= 0
-        cross_mask = None
-        if self.cross_attn_k > 1:
-            membership = patch_membership_mask(
-                mx.maximum(patch_ids, 0), patch_states.shape[1], patches_as_queries=False
-            )
-            cross_mask = mx.repeat(membership, self.cross_attn_k, axis=-1) & cross_valid[..., None]
+        num_patches = patch_states.shape[1]
 
         caches: list[tuple[mx.array, mx.array]] = []
         for index, (cross_attn, block) in enumerate(zip(self.cross_attn_layers, self.blocks)):
             projected = None if cross_projected is None else cross_projected[index]
             hidden = (
-                cross_attn(hidden, latent, mask=cross_mask, projected_kv=projected)
+                cross_attn.forward_patch_slots(
+                    hidden,
+                    latent,
+                    patch_ids,
+                    num_patches=num_patches,
+                    k_slots=self.cross_attn_k,
+                    valid=cross_valid,
+                    projected_kv=projected,
+                )
                 if self.cross_attn_k > 1
                 else cross_attn(hidden, latent, patch_ids, valid=cross_valid, values=projected)
             )
@@ -354,22 +358,25 @@ class MLXLocalDecoder(nn.Module):
         if latent is None:
             latent = self._prepare_latents(patch_states)
         cross_valid = patch_ids >= 0
-        cross_mask = None
-        if self.cross_attn_k > 1:
-            membership = patch_membership_mask(
-                mx.maximum(patch_ids, 0), patch_states.shape[1], patches_as_queries=False
-            )
-            cross_mask = mx.repeat(membership, self.cross_attn_k, axis=-1) & cross_valid[..., None]
+        num_patches = patch_states.shape[1]
 
         new_caches: list[tuple[mx.array, mx.array]] = []
         for index, (cross_attn, block, cache) in enumerate(
             zip(self.cross_attn_layers, self.blocks, caches)
         ):
             # Cross-attn over frozen latents is pointwise in query length; run only
-            # on the new rows. For k=1 gather, only the new patch_ids matter.
+            # on the new rows.
             projected = None if cross_projected is None else cross_projected[index]
             if self.cross_attn_k > 1:
-                hidden = cross_attn(hidden, latent, mask=cross_mask, projected_kv=projected)
+                hidden = cross_attn.forward_patch_slots(
+                    hidden,
+                    latent,
+                    patch_ids,
+                    num_patches=num_patches,
+                    k_slots=self.cross_attn_k,
+                    valid=cross_valid,
+                    projected_kv=projected,
+                )
             else:
                 hidden = cross_attn(hidden, latent, patch_ids, valid=cross_valid, values=projected)
             hidden, cache = block.extend(hidden, cache, offset=offset)
@@ -510,7 +517,11 @@ class MLXTernaryBLTModel(nn.Module):
         # so the existing windowed/chunked path can run. Pooling, loss, patch
         # membership, and the global backbone still see the real mask. Do not
         # inspect mask contents on device — the caller must know.
-        byte_embeddings = self.embed_bytes(input_ids, attention_mask)
+        byte_embeddings = (
+            encoder_prefilled
+            if encoder_prefilled is not None
+            else self.embed_bytes(input_ids, attention_mask)
+        )
         encoder_hidden, encoder_patches, patch_ids = self.local_encoder(
             byte_embeddings,
             patch_lengths,

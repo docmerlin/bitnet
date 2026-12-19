@@ -46,15 +46,9 @@ _MEMORY_EPS = 1e-6
 
 
 def _safe_norm(x: mx.array, axis: int, keepdims: bool = False) -> mx.array:
-    """L2 norm whose gradient is finite at zero.
-
-    ``mx.linalg.norm`` differentiates to ``x / ||x||``, which is 0/0 at the
-    origin. Guarding the *result* -- ``mx.maximum(norm(x), eps)`` -- fixes the
-    forward and does nothing for the backward, because ``maximum`` then
-    multiplies the already-NaN cotangent by zero and NaN survives it. Putting
-    eps inside the square root instead keeps the whole thing smooth.
-    """
-    return mx.sqrt(mx.sum(x * x, axis=axis, keepdims=keepdims) + 1e-12)
+    """L2 norm whose gradient is finite at zero (computed in float32 to avoid fp16 underflow/overflow)."""
+    xf = x.astype(mx.float32)
+    return mx.sqrt(mx.sum(xf * xf, axis=axis, keepdims=keepdims) + 1e-12).astype(x.dtype)
 
 
 def _safe_normalize(x: mx.array, axis: int = -1, floor: float = 1e-6) -> mx.array:
@@ -220,6 +214,8 @@ class MLXBitNetConfig:
         else:
             object.__setattr__(self, "attn_res_group_size", int(self.attn_res_group_size))
 
+        if self.infini_feature_map not in ("elu", "favor"):
+            raise ValueError("infini_feature_map must be 'elu' or 'favor'")
         # Filter Engram injects to unique stack; auto table size ~fraction of body.
         L = self.num_hidden_layers
         ids = tuple(int(i) for i in self.engram_layer_ids if 0 <= int(i) < L)
@@ -382,6 +378,7 @@ class MLXAttnResStream:
     # block closes instead of re-stacked by every mix.
     stacked: mx.array | None = None
     stacked_len: int = 0
+    use_fused_decode: bool = False
 
     @classmethod
     def start(
@@ -391,6 +388,7 @@ class MLXAttnResStream:
         group_size: int,
         attn_mix: MLXDepthAttnMix,
         mlp_mix: MLXDepthAttnMix,
+        use_fused_decode: bool = False,
     ) -> "MLXAttnResStream":
         if group_size < 1:
             raise ValueError("attn_res_group_size must be >= 1")
@@ -402,25 +400,35 @@ class MLXAttnResStream:
             last_hidden=seed,
             attn_mix=attn_mix,
             mlp_mix=mlp_mix,
+            use_fused_decode=use_fused_decode,
         )
 
-    def _stacked_completed(self, partial: mx.array) -> mx.array | None:
-        if partial.size != partial.shape[-1]:
+    def _stacked_completed(self, completed: list[mx.array], partial: mx.array) -> mx.array | None:
+        if not self.use_fused_decode or partial.size != partial.shape[-1]:
             return None
-        if self.stacked_len != len(self.completed):
-            self.stacked = mx.concatenate([c.reshape(1, -1) for c in self.completed], axis=0)
-            self.stacked_len = len(self.completed)
-        return self.stacked
+        if len(completed) == len(self.completed):
+            if self.stacked_len != len(self.completed):
+                self.stacked = mx.concatenate([c.reshape(1, -1) for c in self.completed], axis=0)
+                self.stacked_len = len(self.completed)
+            return self.stacked
+        return mx.concatenate([c.reshape(1, -1) for c in completed], axis=0)
+
+    def _mix(self, mixer: MLXDepthAttnMix) -> mx.array:
+        if self.partial is not None:
+            completed, partial = self.completed, self.partial
+        elif len(self.completed) > 1:
+            completed, partial = self.completed[:-1], self.completed[-1]
+        else:
+            completed, partial = self.completed, self.completed[-1]
+        return mixer(completed, partial, self._stacked_completed(completed, partial))
 
     def mix_attn(self) -> mx.array:
-        partial = self.partial if self.partial is not None else self.completed[-1]
-        h = self.attn_mix(self.completed, partial, self._stacked_completed(partial))
+        h = self._mix(self.attn_mix)
         self.last_hidden = h
         return h
 
     def mix_mlp(self) -> mx.array:
-        partial = self.partial if self.partial is not None else self.completed[-1]
-        h = self.mlp_mix(self.completed, partial, self._stacked_completed(partial))
+        h = self._mix(self.mlp_mix)
         self.last_hidden = h
         return h
 
@@ -439,7 +447,10 @@ class MLXAttnResStream:
 
     def hidden(self) -> mx.array:
         if self.partial is not None:
-            return self.mlp_mix(self.completed, self.partial, self._stacked_completed(self.partial))
+            return self.mlp_mix(self.completed, self.partial, self._stacked_completed(self.completed, self.partial))
+        if len(self.completed) > 1:
+            completed, partial = self.completed[:-1], self.completed[-1]
+            return self.mlp_mix(completed, partial, self._stacked_completed(completed, partial))
         return self.completed[-1]
 
 
@@ -529,7 +540,8 @@ class MLXHBitLinear(nn.Module):
         packed_weight = cache.get(key) if cache is not None else None
         if packed_weight is None:
             try:
-                packed_weight = pack_ternary_weight(self.weight)
+                packed, scales, group_size = pack_ternary_weight(self.weight)
+                packed_weight = (packed, scales.astype(x.dtype), group_size)
             except ValueError:
                 return None
             if cache is not None:
@@ -538,7 +550,12 @@ class MLXHBitLinear(nn.Module):
 
     def can_fuse_decode(self, x: mx.array) -> bool:
         """Whether a single-token activation shaped like ``x`` (any width) can run fused."""
-        return x.size == x.shape[-1] and self.input_dims <= M1_PREP_MAX_DIM and self._packed_weight(x) is not None
+        return (
+            (not self.training or self._pinned_packed is not None)
+            and x.size == x.shape[-1]
+            and self.input_dims <= M1_PREP_MAX_DIM
+            and self._packed_weight(x) is not None
+        )
 
     def fused_decode(
         self,
@@ -583,7 +600,7 @@ class MLXHBitLinear(nn.Module):
         packed_weight = self._packed_weight(x)  # pinned packed first, then the cache
         if packed_weight is not None:
             packed, scales, group_size = packed_weight
-            if x.size == self.input_dims:
+            if (not self.training or self._pinned_packed is not None) and x.size == self.input_dims:
                 # M=1 GEMV; also keeps custom-VJP ternary_quantized_linear, which
                 # mx.compile rejects, out of compiled decode.
                 return ternary_fused_linear_m1(
@@ -716,7 +733,8 @@ class MLXEngram(nn.Module):
         cache: "MLXEngramInferenceCache",
     ) -> mx.array:
         value, normalized = self._values(hidden_states, input_ids, None)
-        cache.normalized = normalized[:, -(self.config.engram_kernel_size - 1) :]
+        keep = self.config.engram_kernel_size - 1
+        cache.normalized = normalized[:, -keep:] if keep > 0 else None
         return value + nn.silu(self._convolve(normalized))
 
     def extend(
@@ -730,7 +748,8 @@ class MLXEngram(nn.Module):
         value, normalized = self._values(hidden_states, ids, None, input_ids.shape[1])
         combined = normalized if cache.normalized is None else mx.concatenate((cache.normalized, normalized), axis=1)
         convolved = self._convolve(combined)[:, -input_ids.shape[1] :]
-        cache.normalized = combined[:, -(self.config.engram_kernel_size - 1) :]
+        keep = self.config.engram_kernel_size - 1
+        cache.normalized = combined[:, -keep:] if keep > 0 else None
         return value + nn.silu(convolved)
 
     def incremental(
@@ -775,6 +794,20 @@ class MLXEngramInferenceCache:
         return MLXEngramInferenceCache(self.normalized)
 
 
+def _identity_mid_weight(layer: MLXHBitLinear) -> mx.array:
+    """Square master weight whose forward pass is an exact identity pass-through.
+
+    With Hadamard preconditioning on ``x``, ``weight = H`` (entries ``±1/sqrt(N)``)
+    quantises with zero error to ``H``, giving ``(x @ H) @ H.T == x`` and normal
+    ``1/sqrt(N)`` master weights. Without Hadamard, ``eye(N) * N`` quantises to ``I``.
+    """
+    size = int(layer.weight.shape[0])
+    dtype = layer.weight.dtype
+    if layer.uses_hadamard:
+        return mx.hadamard_transform(mx.eye(size, dtype=mx.float32)).astype(dtype)
+    return mx.eye(size, dtype=dtype) * size
+
+
 class MLXRFMoEExpert(nn.Module):
     def __init__(self, config: MLXBitNetConfig, expert_dim: int, rank: int):
         super().__init__()
@@ -783,11 +816,7 @@ class MLXRFMoEExpert(nn.Module):
         self.b_gate = MLXHBitLinear(rank, expert_dim, config)
         self.w_up = MLXHBitLinear(hidden, expert_dim, config)
         self.w_mid = MLXHBitLinear(expert_dim, expert_dim, config)
-        # Cold start: identity mid ~ classic 2-mat expert body.
-        # eye(D)*D, not eye(D): the per-output-channel scale is mean(|row|), so a
-        # plain identity row (one 1, D-1 zeros) has scale 1/D and quantises to
-        # eye(D)/D -- an attenuator, not a pass-through. See TernaryMLP.mid_proj.
-        self.w_mid.weight = mx.eye(expert_dim, dtype=self.w_mid.weight.dtype) * expert_dim
+        self.w_mid.weight = _identity_mid_weight(self.w_mid)
         self.w_down = MLXHBitLinear(expert_dim, hidden, config)
         self.bias = mx.array([1e-6])
 
@@ -996,15 +1025,17 @@ class MLXRFMoE(nn.Module):
         return output
 
     def aux_losses(self, s: float, alpha: float):
-        density = mx.mean(self.last_usage)
-        usage = self.last_usage / mx.maximum(mx.sum(self.last_usage), 1e-8)
-        order = mx.argsort(self.usage_ema)[::-1]
+        last_usage = self.last_usage.astype(mx.float32)
+        last_gate = self.last_gate.astype(mx.float32)
+        density = mx.mean(last_usage)
+        usage = last_usage / mx.maximum(mx.sum(last_usage), 1e-8)
+        order = mx.argsort(self.usage_ema.astype(mx.float32))[::-1]
         ranked = usage[order]
         ranks = mx.arange(1, len(self.experts) + 1, dtype=mx.float32)
         target = ranks ** (-s)
         target = (1.0 - alpha) * target / mx.sum(target) + alpha / len(self.experts)
         locality = mx.sum(target * (mx.log(mx.maximum(target, 1e-8)) - mx.log(mx.maximum(ranked, 1e-8))))
-        centered = self.last_gate - mx.mean(self.last_gate, axis=1, keepdims=True)
+        centered = last_gate - mx.mean(last_gate, axis=1, keepdims=True)
         normalized = _safe_normalize(centered, axis=1, floor=1e-8)
         correlation = normalized @ normalized.T
         off_diagonal = correlation - mx.diag(mx.diag(correlation))
@@ -1027,12 +1058,13 @@ class MLXLoopHyperConnection(nn.Module):
         self.alpha_post = mx.array([1.0])
         self.alpha_res = mx.array([1.0])
         self.loop_embed = nn.Embedding(64, config.hidden_size)
+        symmetry_break = mx.array([-0.015, -0.005, 0.005, 0.015], dtype=mx.float32)
         self.w_pre.weight = mx.zeros_like(self.w_pre.weight)
-        self.w_pre.bias = mx.full(self.w_pre.bias.shape, -math.log(3.0))
+        self.w_pre.bias = mx.full(self.w_pre.bias.shape, -math.log(3.0)) + symmetry_break
         self.w_post.weight = mx.zeros_like(self.w_post.weight)
-        self.w_post.bias = mx.full(self.w_post.bias.shape, -3.0)
+        self.w_post.bias = mx.full(self.w_post.bias.shape, -3.0) + symmetry_break
         self.w_res.weight = mx.zeros_like(self.w_res.weight)
-        self.w_res.bias = mx.full(self.w_res.bias.shape, 3.0)
+        self.w_res.bias = mx.full(self.w_res.bias.shape, 3.0) + symmetry_break
         self.loop_embed.weight = mx.zeros_like(self.loop_embed.weight)
 
     @staticmethod
@@ -1045,9 +1077,9 @@ class MLXLoopHyperConnection(nn.Module):
 
     def project_in(self, y: mx.array):
         z = self.norm(y.reshape(*y.shape[:2], -1))
-        pre = mx.sigmoid(self.alpha_pre * self.w_pre(z))
-        post = 2.0 * mx.sigmoid(self.alpha_post * self.w_post(z))
-        residual = mx.sigmoid(self.alpha_res * self.w_res(z))
+        pre = mx.sigmoid(self.alpha_pre * (z @ self.w_pre.weight.T) + self.w_pre.bias)
+        post = 2.0 * mx.sigmoid(self.alpha_post * (z @ self.w_post.weight.T) + self.w_post.bias)
+        residual = mx.sigmoid(self.alpha_res * (z @ self.w_res.weight.T) + self.w_res.bias)
         return mx.sum(pre[..., None] * y, axis=2), post, residual
 
     @staticmethod
@@ -1092,6 +1124,9 @@ class MLXPaTHAttention(nn.Module):
             # Shared across heads on purpose: capacity belongs in the per-head M,
             # not in the projection, so widening Dm costs ~no extra parameters.
             self.memory_proj = nn.Linear(self.head_dim, self.memory_dim, bias=False)
+            if config.infini_feature_map == "favor":
+                # Performer FAVOR+ requires unit-variance random feature weights.
+                self.memory_proj.weight = mx.random.normal((self.memory_dim, self.head_dim))
         d = self.head_dim
         h = config.num_attention_heads
         self.memory_m = mx.zeros((0, h, self.memory_dim, d), dtype=mx.float32)
@@ -1125,15 +1160,16 @@ class MLXPaTHAttention(nn.Module):
 
     def _memory_features(self, x: mx.array) -> mx.array:
         """phi() of the key/query features, widened to ``memory_dim`` when asked."""
-        projected = self.memory_proj(x) if self.memory_dim != self.head_dim else x
         if self.config.infini_feature_map == "favor":
-            # exp kernel: phi(q).phi(k) approximates exp(q.k), the kernel softmax
-            # attention uses. ELU+1's constant baseline makes the weights nearly
-            # uniform, so every query reads back the same vector regardless of how
-            # big M is. Row max is subtracted for overflow safety.
-            norm = mx.sum(x * x, axis=-1, keepdims=True) / 2
-            shift = mx.max(projected, axis=-1, keepdims=True)
-            return mx.exp(projected - norm - shift)
+            # Performer FAVOR+ positive random features approximating exp(q·k / sqrt(d)):
+            # scale x by d^{-1/4} so ||x_scaled||^2 / 2 = ||x||^2 / (2*sqrt(d)) stays O(sqrt(d)/2)
+            # instead of underflowing below _MEMORY_EPS, and avoid per-key max shifts
+            # that would distort relative weights across keys summed into M and z.
+            x_scaled = x * (self.head_dim ** -0.25)
+            projected = self.memory_proj(x_scaled) if self.memory_dim != self.head_dim else x_scaled
+            norm = mx.sum(x_scaled * x_scaled, axis=-1, keepdims=True) * 0.5
+            return mx.exp(mx.minimum(projected - norm, 20.0)) * (self.memory_dim ** -0.5)
+        projected = self.memory_proj(x) if self.memory_dim != self.head_dim else x
         return _infini_sigma(projected)
 
     def _retrieve_memory(
@@ -1163,23 +1199,34 @@ class MLXPaTHAttention(nn.Module):
         memory_m: mx.array,
         memory_z: mx.array,
         memory_initialized: mx.array,
+        *,
+        reset_rows: mx.array | None = None,
+        key_mask: mx.array | None = None,
     ):
         """Paper Linear or Linear+Delta update; rows masks batch items that may write.
 
-        Truncated BPTT, window 1: prior history is detached but this chunk's K/V stay
-        live, so the next chunk's read still teaches the model *what* to store. Full
-        BPTT across every chunk would be the textbook version, but the chain grows
-        with block_size and mx.compile dies on it ("unordered_map::at: key not found")
-        at block_size >= 7 under kimi AttnRes. Depth here is constant in block_size.
+        When ``reset_rows`` is provided, rows marked True clear their prior memory
+        bank before writing (used on packed document boundaries so doc B never
+        mixes with doc A). ``key_mask`` (B, W) restricts writes to keys belonging
+        to the chunk's trailing document.
         """
         memory_m = mx.stop_gradient(memory_m)
         memory_z = mx.stop_gradient(memory_z)
+        if reset_rows is not None:
+            keep_prior = (~reset_rows)[:, None, None, None]
+            base_m = mx.where(keep_prior, memory_m, 0.0)
+            base_z = mx.where((~reset_rows)[:, None, None], memory_z, 0.0)
+        else:
+            base_m = memory_m
+            base_z = memory_z
         sk = self._memory_features(keys.astype(mx.float32))
+        if key_mask is not None:
+            sk = mx.where(key_mask[:, None, :, None], sk, 0.0)
         vf = values.astype(mx.float32)
         if self.config.infini_delta_rule:
-            den = mx.sum(sk * memory_z[:, :, None, :], axis=-1, keepdims=True)
+            den = mx.sum(sk * base_z[:, :, None, :], axis=-1, keepdims=True)
             den = mx.maximum(den, _MEMORY_EPS)
-            retrieved = (sk @ memory_m) / den
+            retrieved = (sk @ base_m) / den
             delta_v = vf - retrieved
             m_update = sk.swapaxes(-1, -2) @ delta_v
         else:
@@ -1187,8 +1234,8 @@ class MLXPaTHAttention(nn.Module):
         z_update = mx.sum(sk, axis=2)
         rows_m = rows[:, None, None, None]
         rows_z = rows[:, None, None]
-        next_m = mx.where(rows_m, memory_m + m_update, memory_m)
-        next_z = mx.where(rows_z, memory_z + z_update, memory_z)
+        next_m = mx.where(rows_m, base_m + m_update, memory_m)
+        next_z = mx.where(rows_z, base_z + z_update, memory_z)
         return next_m, next_z, memory_initialized | rows
 
     def _topk_context(
@@ -1911,11 +1958,13 @@ class MLXPaTHAttention(nn.Module):
         q, k, v, w, beta, log_forget, _ = self._project(x, segment_ids)
         chunks = []
         bounds = self._chunk_bounds(length)
-        memory_safe = (
-            mx.ones((batch,), dtype=mx.bool_)
+        all_rows = mx.ones((batch,), dtype=mx.bool_)
+        row_single_doc = (
+            all_rows
             if segment_ids is None
             else mx.all(segment_ids == segment_ids[:, :1], axis=1)
         )
+        memory_seg = None if segment_ids is None else segment_ids[:, 0]
         # Local attention is chunk-independent, so run every chunk in one batched
         # call; only the Infini carry below has to stay sequential.
         widths = {end - start for start, end in bounds}
@@ -1925,8 +1974,8 @@ class MLXPaTHAttention(nn.Module):
             else None
         )
         for index, (start, end) in enumerate(bounds):
+            chunk_segments = segment_ids[:, start:end] if segment_ids is not None else None
             if stacked is None:
-                chunk_segments = segment_ids[:, start:end] if segment_ids is not None else None
                 local = self.path_chunk(
                     q[:, :, start:end],
                     k[:, :, start:end],
@@ -1943,24 +1992,43 @@ class MLXPaTHAttention(nn.Module):
             ).astype(v.dtype)
             gate = mx.sigmoid(self.memory_gate)[None, :, None, None]
             mixed = (1.0 - gate) * local + gate * memory_context
-            use_memory = memory_initialized & memory_safe
-            local = mx.where(use_memory[:, None, None, None], mixed, local)
+            if chunk_segments is not None and memory_seg is not None:
+                read_mask = memory_initialized[:, None] & (chunk_segments == memory_seg[:, None])
+                local = mx.where(read_mask[:, None, :, None], mixed, local)
+            else:
+                local = mx.where(memory_initialized[:, None, None, None], mixed, local)
             if self.config.use_topk_blocks:
                 retrieved = self._topk_context(q[:, :, start:end], k, v, start)
                 if retrieved is not None:
                     topk_gate = mx.sigmoid(self.topk_gate)[None, :, None, None]
                     blended = (1.0 - topk_gate) * local + topk_gate * retrieved
                     # Cross-block retrieval would leak across packed documents.
-                    local = mx.where(memory_safe[:, None, None, None], blended, local)
+                    local = mx.where(row_single_doc[:, None, None, None], blended, local)
             if update_memory:
-                memory_m, memory_z, memory_initialized = self._next_memory(
-                    k[:, :, start:end],
-                    v[:, :, start:end],
-                    memory_safe,
-                    memory_m,
-                    memory_z,
-                    memory_initialized,
-                )
+                if chunk_segments is not None and memory_seg is not None:
+                    end_seg = chunk_segments[:, -1]
+                    reset_rows = (~memory_initialized) | (end_seg != memory_seg)
+                    key_mask = chunk_segments == end_seg[:, None]
+                    memory_m, memory_z, memory_initialized = self._next_memory(
+                        k[:, :, start:end],
+                        v[:, :, start:end],
+                        all_rows,
+                        memory_m,
+                        memory_z,
+                        memory_initialized,
+                        reset_rows=reset_rows,
+                        key_mask=key_mask,
+                    )
+                    memory_seg = end_seg
+                else:
+                    memory_m, memory_z, memory_initialized = self._next_memory(
+                        k[:, :, start:end],
+                        v[:, :, start:end],
+                        all_rows,
+                        memory_m,
+                        memory_z,
+                        memory_initialized,
+                    )
             chunks.append(local)
         context = mx.concatenate(chunks, axis=2).transpose(0, 2, 1, 3).reshape(batch, length, hidden)
         return self.out(context), memory_m, memory_z, memory_initialized
@@ -2129,25 +2197,19 @@ class MLXHybridBlock(nn.Module):
             if self.moe is None:
                 self.up = MLXHBitLinear(hidden, intermediate * 2, config)
                 self.mid = MLXHBitLinear(intermediate, intermediate, config)
-                # Cold start: identity mid ~ classic 2-mat path (silu pass-through on
-                # expand), scaled so ternarisation lands on a *true* identity. The
-                # per-output-channel scale is mean(|row|); a plain eye(I) row is one 1
-                # and I-1 zeros, so the scale is 1/I and the quantised weight comes out
-                # as eye(I)/I -- a 1/512 attenuator, not a pass-through. eye(I)*I gives
-                # mean(|row|) = 1, so the quantised weight is exactly eye(I).
-                self.mid.weight = mx.eye(intermediate, dtype=self.mid.weight.dtype) * intermediate
+                self.mid.weight = _identity_mid_weight(self.mid)
                 self.down = MLXHBitLinear(intermediate, hidden, config)
                 self.down.weight = self.down.weight * 0.01
         if self.attn_res_mode == "kimi":
             # Allocate both mixers so AttnResStream.start can seed them; skipped
-            # half never calls its mix_* path.
+            # half never calls its mix_* path. Sandwich attrs stay None to match
+            # PyTorch HybridTransformerBlock and avoid unused trainable params.
             self.attn_res_mix = MLXDepthAttnMix(hidden, config=config)
             self.mlp_res_mix = MLXDepthAttnMix(hidden, config=config)
-            # Keep sandwich attrs for convert soft-load / sandwich mode compatibility.
-            self.attn_post = mlx_make_norm(hidden, config) if not self.skip_attn else None
-            self.attn_scale = mx.array([0.1]) if not self.skip_attn else None
-            self.mlp_post = mlx_make_norm(hidden, config) if not self.skip_mlp else None
-            self.mlp_scale = mx.array([0.1]) if not self.skip_mlp else None
+            self.attn_post = None
+            self.attn_scale = None
+            self.mlp_post = None
+            self.mlp_scale = None
         else:
             self.attn_res_mix = None
             self.mlp_res_mix = None
@@ -2257,6 +2319,8 @@ class MLXHybridBlock(nn.Module):
         segment_ids: mx.array | None,
         update_memory: bool,
         checkpoint_activations: bool,
+        *,
+        persist_memory: bool = False,
     ) -> mx.array:
         if self.skip_attn:
             raise RuntimeError("attention skipped on this block (skip_first_prelude_attn)")
@@ -2265,6 +2329,7 @@ class MLXHybridBlock(nn.Module):
             segment_ids,
             update_memory,
             checkpoint_activations,
+            persist_memory=persist_memory,
         )
 
     def forward_sandwich(
@@ -2275,6 +2340,8 @@ class MLXHybridBlock(nn.Module):
         update_memory: bool = True,
         checkpoint_activations: bool = False,
         cond: mx.array | None = None,
+        *,
+        persist_memory: bool = False,
     ) -> mx.array:
         if self.engram is not None:
             run_engram = activation_checkpoint(self.engram) if checkpoint_activations else self.engram
@@ -2285,6 +2352,7 @@ class MLXHybridBlock(nn.Module):
                 segment_ids,
                 update_memory,
                 checkpoint_activations,
+                persist_memory=persist_memory,
             )
             x = self.attn_post(x + self.attn_scale * mx.sigmoid(self.attn_gate) * attention)
         if self.skip_mlp:
@@ -2303,6 +2371,7 @@ class MLXHybridBlock(nn.Module):
         attn_runner=None,
         engram_runner=None,
         cond: mx.array | None = None,
+        persist_memory: bool = False,
     ) -> MLXAttnResStream:
         """Kimi Block AttnRes step. ``attn_runner`` overrides train attn for decode paths."""
         stream.attn_mix = self.attn_res_mix
@@ -2312,10 +2381,12 @@ class MLXHybridBlock(nn.Module):
             h = stream.mix_attn()
             if self.engram is not None:
                 if engram_runner is not None:
-                    h = h + engram_runner(h)
+                    engram_delta = engram_runner(h)
                 else:
                     run_engram = activation_checkpoint(self.engram) if checkpoint_activations else self.engram
-                    h = h + run_engram(h, input_ids, segment_ids)
+                    engram_delta = run_engram(h, input_ids, segment_ids)
+                stream.add_sublayer(engram_delta)
+                h = h + engram_delta
 
             if attn_runner is not None:
                 attention = attn_runner(self._attn_norm(h, cond))
@@ -2325,6 +2396,7 @@ class MLXHybridBlock(nn.Module):
                     segment_ids,
                     update_memory,
                     checkpoint_activations,
+                    persist_memory=persist_memory,
                 )
             stream.add_sublayer(mx.sigmoid(self.attn_gate) * attention)
         elif self.engram is not None:
@@ -2449,6 +2521,8 @@ class MLXHybridBlock(nn.Module):
         update_memory: bool = True,
         checkpoint_activations: bool = False,
         cond: mx.array | None = None,
+        *,
+        persist_memory: bool = False,
     ) -> mx.array | MLXAttnResStream:
         if self.attn_res_mode == "kimi":
             if not isinstance(x, MLXAttnResStream):
@@ -2460,6 +2534,7 @@ class MLXHybridBlock(nn.Module):
                 update_memory,
                 checkpoint_activations,
                 cond=cond,
+                persist_memory=persist_memory,
             )
         if isinstance(x, MLXAttnResStream):
             raise TypeError("sandwich mode expects a hidden array, not MLXAttnResStream")
@@ -2470,6 +2545,7 @@ class MLXHybridBlock(nn.Module):
             update_memory,
             checkpoint_activations,
             cond=cond,
+            persist_memory=persist_memory,
         )
 
 
@@ -2538,6 +2614,7 @@ class MLXBitNet(nn.Module):
         self.recurrent_quantized_matmul = recurrent_quantized_matmul
         self.path_decode_mode = "last"
         self._compiled_inference_step = None
+        self._compiled_embed_inference_step = None
         self.embedding = nn.Embedding(config.vocab_size, config.hidden_size)
         # Untied: a separate output projection, initialised small so the head
         # starts near-uniform instead of inheriting the embedding's scale.
@@ -2595,8 +2672,7 @@ class MLXBitNet(nn.Module):
     def pin_inference_weights(self, dtype=None, *, prefer_packed: bool = True) -> None:
         """Pin one effective/packed weight per HBitLinear for the generation lifetime."""
         if dtype is None:
-            sample = self.embedding.weight
-            dtype = sample.dtype
+            dtype = self.norm.weight.dtype
         token = _recurrent_quantized_matmul.set(self.recurrent_quantized_matmul)
         try:
             def pin(_, module):
@@ -2657,12 +2733,33 @@ class MLXBitNet(nn.Module):
             _recurrent_quantized_matmul.reset(quantized_token)
             _path_decode_mode.reset(path_token)
 
-    def inference_step(self, tokens: mx.array, cache: MLXInferenceCache) -> mx.array:
+    def inference_step(
+        self,
+        tokens: mx.array | None = None,
+        cache: MLXInferenceCache | None = None,
+        *,
+        inputs_embeds: mx.array | None = None,
+        loop_gate: mx.array | None = None,
+        exec_loops: int | None = None,
+    ) -> mx.array:
+        if cache is None:
+            raise ValueError("inference_step requires an inference cache")
         with self._inference_weight_context(cache):
+            if inputs_embeds is not None:
+                embed_step = getattr(self, "_compiled_embed_inference_step", None)
+                if embed_step is not None and exec_loops is None:
+                    return embed_step(inputs_embeds, cache, loop_gate=loop_gate)
+                return self._inference_step(
+                    None, cache, inputs_embeds=inputs_embeds, loop_gate=loop_gate, exec_loops=exec_loops
+                )
             step = getattr(self, "_compiled_inference_step", None)
-            if step is not None:
+            if step is not None and loop_gate is None and exec_loops is None:
                 return step(tokens, cache)
-            return self._inference_step(tokens, cache)
+            if loop_gate is None and exec_loops is None:
+                return self._inference_step(tokens, cache)
+            return self._inference_step(
+                tokens, cache, inputs_embeds=None, loop_gate=loop_gate, exec_loops=exec_loops
+            )
 
     def _cache_layout(self, cache: MLXInferenceCache) -> list[bool]:
         """Whether each expanded layer has an Engram cache."""
@@ -2686,7 +2783,7 @@ class MLXBitNet(nn.Module):
             arrays.append(att.q if att.q is not None else mx.zeros((batch, heads, 0, head_dim), dtype=dtype))
             arrays.append(att.k if att.k is not None else mx.zeros((batch, heads, 0, head_dim), dtype=dtype))
             arrays.append(att.v if att.v is not None else mx.zeros((batch, heads, 0, head_dim), dtype=dtype))
-            arrays.append(att.w if att.w is not None else mx.zeros((batch, 0, heads, head_dim), dtype=dtype))
+            arrays.append(att.w if att.w is not None else mx.zeros((batch, 0, heads, head_dim), dtype=mx.float32))
             arrays.append(att.beta if att.beta is not None else mx.zeros((batch, 0, heads), dtype=mx.float32))
             arrays.append(
                 att.log_forget if att.log_forget is not None else mx.zeros((batch, 0, heads), dtype=mx.float32)
@@ -2703,8 +2800,7 @@ class MLXBitNet(nn.Module):
             if layer.engram is not None:
                 eng = layer.engram.normalized
                 if eng is None:
-                    eng_dim = self.config.engram_num_heads * self.config.engram_head_dim
-                    eng = mx.zeros((batch, 0, eng_dim), dtype=dtype)
+                    eng = mx.zeros((batch, 0, hidden), dtype=dtype)
                 arrays.append(eng)
         return arrays
 
@@ -2794,6 +2890,11 @@ class MLXBitNet(nn.Module):
                 idx += 1
                 layer.engram.normalized = None if eng.shape[1] == 0 else eng
 
+    def disable_compiled_inference(self) -> None:
+        self._compiled_inference_step = None
+        self._compiled_embed_inference_step = None
+        self._compiled_by_open_len = None
+
     def enable_compiled_inference(self) -> bool:
 
         """Enable compiled steps specialized lazily by open-chunk length.
@@ -2801,14 +2902,13 @@ class MLXBitNet(nn.Module):
         The first real decode for each open length traces and is consumed; no
         dummy prefill or discarded dummy token. Compile errors fall back to eager.
         """
-        self._compiled_inference_step = None
-        self._compiled_by_open_len = None
+        self.disable_compiled_inference()
         try:
             # Packed pins: every M=1 packed linear runs the custom GEMV kernel, which
             # compiles (ternary_quantized_linear's custom VJP would not).
-            self.pin_inference_weights(self.embedding.weight.dtype)
+            self.pin_inference_weights(self.norm.weight.dtype)
             loops = getattr(self, "inference_num_loops", self.config.num_loops)
-            path_attn = next((b.attn for b in self.blocks), None)
+            path_attn = next((b.attn for b in self.blocks if b.attn is not None), None)
             default_w = self.config.path_window_size
             width = max(
                 1,
@@ -2821,6 +2921,7 @@ class MLXBitNet(nn.Module):
             layout = self._cache_layout(probe)
             weight_cache = probe.weight_cache
             compiled: dict[int, object] = {}
+            compiled_embed: dict[tuple[int, bool], object] = {}
 
             def make_pure_step():
                 # One closure per open-chunk length so mx.compile specialises on
@@ -2839,8 +2940,38 @@ class MLXBitNet(nn.Module):
 
                 return pure_step
 
+            def make_pure_embed_step(has_gate: bool):
+                if has_gate:
+                    def pure_embed_step(embeds: mx.array, gate: mx.array, *flat: mx.array):
+                        cache = self._unflatten_inference_cache(
+                            list(flat), layout, loops, weight_cache, position=1
+                        )
+                        for layer in cache.layers:
+                            layer.attention.open_len = (
+                                0 if layer.attention.q is None else layer.attention.q.shape[2]
+                            )
+                        with self._inference_weight_context(cache):
+                            hidden = self._inference_step(None, cache, inputs_embeds=embeds, loop_gate=gate)
+                        return (hidden, *self._flatten_inference_cache(cache))
+                else:
+                    def pure_embed_step(embeds: mx.array, *flat: mx.array):
+                        cache = self._unflatten_inference_cache(
+                            list(flat), layout, loops, weight_cache, position=1
+                        )
+                        for layer in cache.layers:
+                            layer.attention.open_len = (
+                                0 if layer.attention.q is None else layer.attention.q.shape[2]
+                            )
+                        with self._inference_weight_context(cache):
+                            hidden = self._inference_step(None, cache, inputs_embeds=embeds, loop_gate=None)
+                        return (hidden, *self._flatten_inference_cache(cache))
+
+                return pure_embed_step
+
             def _first_path_open_len(cache: MLXInferenceCache) -> int:
-                for layer in cache.layers:
+                for block, layer in zip(self.blocks, cache.layers):
+                    if block.skip_attn or layer.attention is None:
+                        continue
                     return 0 if layer.attention.q is None else int(layer.attention.q.shape[2])
                 return 0
 
@@ -2856,8 +2987,7 @@ class MLXBitNet(nn.Module):
                     result = fn(tokens, *self._flatten_inference_cache(cache))
                     mx.eval(result)
                 except Exception:
-                    self._compiled_inference_step = None
-                    self._compiled_by_open_len = None
+                    self.disable_compiled_inference()
                     self.pin_inference_weights(prefer_packed=True)
                     return self._inference_step(tokens, cache)
                 hidden = result[0]
@@ -2865,19 +2995,79 @@ class MLXBitNet(nn.Module):
                 cache.position += 1
                 return hidden
 
+            def _uniform_path_open_len(cache: MLXInferenceCache) -> int | None:
+                first: int | None = None
+                for layer in cache.layers:
+                    if layer.attention is None:
+                        continue
+                    cur = 0 if layer.attention.q is None else int(layer.attention.q.shape[2])
+                    if first is None:
+                        first = cur
+                    elif cur != first:
+                        return None
+                return 0 if first is None else first
+
+            def embed_step(
+                inputs_embeds: mx.array,
+                cache: MLXInferenceCache,
+                *,
+                loop_gate: mx.array | None = None,
+            ) -> mx.array:
+                open_before = _uniform_path_open_len(cache)
+                if open_before is None or open_before < 0 or open_before >= width or cache.num_loops != loops:
+                    return self._inference_step(None, cache, inputs_embeds=inputs_embeds, loop_gate=loop_gate)
+                has_gate = loop_gate is not None
+                key = (open_before, has_gate)
+                try:
+                    fn = compiled_embed.get(key)
+                    if fn is None:
+                        fn = mx.compile(make_pure_embed_step(has_gate))
+                        compiled_embed[key] = fn
+                    flat = self._flatten_inference_cache(cache)
+                    result = fn(inputs_embeds, loop_gate, *flat) if has_gate else fn(inputs_embeds, *flat)
+                    mx.eval(result)
+                except Exception:
+                    self._compiled_embed_inference_step = None
+                    self.pin_inference_weights(prefer_packed=True)
+                    return self._inference_step(None, cache, inputs_embeds=inputs_embeds, loop_gate=loop_gate)
+                hidden = result[0]
+                self._apply_flat_to_inference_cache(cache, list(result[1:]))
+                cache.position += 1
+                return hidden
+
             self._compiled_inference_step = step
+            self._compiled_embed_inference_step = embed_step
             self._compiled_by_open_len = compiled
             return True
         except Exception:
-            self._compiled_inference_step = None
-            self._compiled_by_open_len = None
+            self.disable_compiled_inference()
             return False
 
 
-    def _inference_step(self, tokens: mx.array, cache: MLXInferenceCache) -> mx.array:
-        if tokens.ndim != 2 or tokens.shape[1] != 1:
-            raise ValueError("inference_step requires one token per batch row")
-        x = self.subln(self.embedding(tokens))
+    def _inference_step(
+        self,
+        tokens: mx.array | None,
+        cache: MLXInferenceCache,
+        *,
+        inputs_embeds: mx.array | None = None,
+        loop_gate: mx.array | None = None,
+        exec_loops: int | None = None,
+    ) -> mx.array:
+        if (tokens is None) == (inputs_embeds is None):
+            raise ValueError("pass exactly one of tokens or inputs_embeds")
+        if inputs_embeds is not None:
+            if self.uses_engram:
+                raise ValueError(
+                    "Engram hashes token n-grams; disable it (use_engram=False) to drive this stack from inputs_embeds"
+                )
+            if inputs_embeds.ndim != 3 or inputs_embeds.shape[1] != 1:
+                raise ValueError("inference_step requires one embedding step per batch row")
+            x = self.subln(inputs_embeds)
+            tokens = mx.zeros((inputs_embeds.shape[0], 1), dtype=mx.int32)
+        else:
+            if tokens.ndim != 2 or tokens.shape[1] != 1:
+                raise ValueError("inference_step requires one token per batch row")
+            x = self.subln(self.embedding(tokens))
         prelude_end = self.config.num_prelude_layers
         recurrent_end = prelude_end + self.config.num_recurrent_layers
         cache_index = 0
@@ -2895,7 +3085,8 @@ class MLXBitNet(nn.Module):
         if self.config.num_recurrent_layers:
             streams = self.loop_hc.expand(x)
             n_rec = recurrent_end - prelude_end
-            for loop_index in range(cache.num_loops):
+            run_loops = cache.num_loops if exec_loops is None else max(1, min(int(exec_loops), cache.num_loops))
+            for loop_index in range(run_loops):
                 x, post, residual = self.loop_hc.project_in(streams)
                 # Fresh AttnRes history each loop (matches train).
                 x = self._run_decode_stack(
@@ -2910,7 +3101,14 @@ class MLXBitNet(nn.Module):
                 cache_index += n_rec
                 embedding_index = min(loop_index, 63)
                 output = x + self.loop_hc.loop_embed.weight[embedding_index].astype(x.dtype)
-                streams = self.loop_hc.write_back(streams, output, post, residual)
+                next_streams = self.loop_hc.write_back(streams, output, post, residual)
+                if loop_gate is not None:
+                    g = loop_gate[:, :, loop_index : loop_index + 1, None].astype(streams.dtype)
+                    streams = streams + g * (next_streams - streams)
+                else:
+                    streams = next_streams
+            if run_loops < cache.num_loops:
+                cache_index += (cache.num_loops - run_loops) * n_rec
             x = self.loop_hc.fold(streams)
         n_coda = len(self.blocks) - recurrent_end
         x = self._run_decode_stack(
@@ -2989,16 +3187,54 @@ class MLXBitNet(nn.Module):
         cache.position += tokens.shape[1]
         return self.norm(x)
 
-    def prefill(self, tokens: mx.array, cache: MLXInferenceCache) -> mx.array:
+    def prefill(
+        self,
+        tokens: mx.array | None = None,
+        cache: MLXInferenceCache | None = None,
+        *,
+        inputs_embeds: mx.array | None = None,
+        loop_gate: mx.array | None = None,
+        loop_skip_threshold: float = 0.0,
+    ) -> mx.array:
+        if cache is None:
+            raise ValueError("prefill requires an inference cache")
         with self._inference_weight_context(cache):
-            return self._prefill(tokens, cache)
+            if inputs_embeds is None and loop_gate is None and loop_skip_threshold <= 0.0:
+                return self._prefill(tokens, cache)
+            return self._prefill(
+                tokens,
+                cache,
+                inputs_embeds=inputs_embeds,
+                loop_gate=loop_gate,
+                loop_skip_threshold=loop_skip_threshold,
+            )
 
-    def _prefill(self, tokens: mx.array, cache: MLXInferenceCache) -> mx.array:
-        if tokens.ndim != 2 or tokens.shape[1] < 1:
-            raise ValueError("prefill requires a non-empty rank-2 token array")
+    def _prefill(
+        self,
+        tokens: mx.array | None,
+        cache: MLXInferenceCache,
+        *,
+        inputs_embeds: mx.array | None = None,
+        loop_gate: mx.array | None = None,
+        loop_skip_threshold: float = 0.0,
+    ) -> mx.array:
+        if (tokens is None) == (inputs_embeds is None):
+            raise ValueError("pass exactly one of tokens or inputs_embeds")
         if cache.position:
             raise ValueError("prefill requires an empty inference cache")
-        x = self.subln(self.embedding(tokens))
+        if inputs_embeds is not None:
+            if self.uses_engram:
+                raise ValueError(
+                    "Engram hashes token n-grams; disable it (use_engram=False) to drive this stack from inputs_embeds"
+                )
+            if inputs_embeds.ndim != 3 or inputs_embeds.shape[1] < 1:
+                raise ValueError("prefill requires a non-empty rank-3 embedding array")
+            x = self.subln(inputs_embeds)
+            tokens = mx.zeros((inputs_embeds.shape[0], inputs_embeds.shape[1]), dtype=mx.int32)
+        else:
+            if tokens.ndim != 2 or tokens.shape[1] < 1:
+                raise ValueError("prefill requires a non-empty rank-2 token array")
+            x = self.subln(self.embedding(tokens))
         prelude_end = self.config.num_prelude_layers
         recurrent_end = prelude_end + self.config.num_recurrent_layers
         cache_index = 0
@@ -3017,7 +3253,52 @@ class MLXBitNet(nn.Module):
         if self.config.num_recurrent_layers:
             streams = self.loop_hc.expand(x)
             n_rec = recurrent_end - prelude_end
+            use_hard_skip = (
+                loop_skip_threshold > 0.0
+                and loop_gate is not None
+                and cache.num_loops > 1
+                and streams.shape[0] == 1
+            )
+            active_indices: list[int] | None = list(range(streams.shape[1])) if use_hard_skip else None
+            gate_table = None
+            if use_hard_skip:
+                mx.eval(loop_gate)
+                gate_table = loop_gate[0].tolist()
             for loop_index in range(cache.num_loops):
+                if use_hard_skip and loop_index > 0:
+                    assert active_indices is not None and gate_table is not None
+                    active_indices = [
+                        i for i in active_indices if float(gate_table[i][loop_index]) >= loop_skip_threshold
+                    ]
+                    if not active_indices:
+                        # No prompt chunks entered this loop: skip FLOPs and leave its cache cleanly empty.
+                        cache_index += n_rec
+                        continue
+                    if len(active_indices) < streams.shape[1]:
+                        idx_arr = mx.array(active_indices, dtype=mx.int32)
+                        sub_streams = mx.take(streams, idx_arr, axis=1)
+                        sub_tokens = mx.zeros((1, len(active_indices)), dtype=mx.int32)
+                        sub_x, post, residual = self.loop_hc.project_in(sub_streams)
+                        sub_x = self._run_decode_stack(
+                            self.blocks[prelude_end:recurrent_end],
+                            sub_x,
+                            sub_tokens,
+                            empty_hist,
+                            cache.layers[cache_index : cache_index + n_rec],
+                            [loop_index == cache.num_loops - 1] * n_rec,
+                            "prefill",
+                        )
+                        cache_index += n_rec
+                        embedding_index = min(loop_index, 63)
+                        sub_out = sub_x + self.loop_hc.loop_embed.weight[embedding_index].astype(sub_x.dtype)
+                        sub_next = self.loop_hc.write_back(sub_streams, sub_out, post, residual)
+                        sub_g = mx.take(
+                            loop_gate[:, :, loop_index : loop_index + 1, None], idx_arr, axis=1
+                        ).astype(sub_streams.dtype)
+                        sub_updated = sub_streams + sub_g * (sub_next - sub_streams)
+                        streams = streams.at[:, idx_arr, :, :].add(sub_updated - sub_streams)
+                        continue
+
                 x, post, residual = self.loop_hc.project_in(streams)
                 x = self._run_decode_stack(
                     self.blocks[prelude_end:recurrent_end],
@@ -3031,7 +3312,12 @@ class MLXBitNet(nn.Module):
                 cache_index += n_rec
                 embedding_index = min(loop_index, 63)
                 output = x + self.loop_hc.loop_embed.weight[embedding_index].astype(x.dtype)
-                streams = self.loop_hc.write_back(streams, output, post, residual)
+                next_streams = self.loop_hc.write_back(streams, output, post, residual)
+                if loop_gate is not None:
+                    g = loop_gate[:, :, loop_index : loop_index + 1, None].astype(streams.dtype)
+                    streams = streams + g * (next_streams - streams)
+                else:
+                    streams = next_streams
             x = self.loop_hc.fold(streams)
         n_coda = len(self.blocks) - recurrent_end
         x = self._run_decode_stack(
@@ -3047,12 +3333,19 @@ class MLXBitNet(nn.Module):
         cache.position = tokens.shape[1]
         return self.norm(x)
 
-    def rfmoe_aux_losses(self, s: float, alpha: float):
+    def rfmoe_aux_losses(
+        self,
+        s: float,
+        alpha: float,
+        *,
+        layer_range: tuple[int, int] | None = None,
+    ):
         density = mx.array(0.0)
         locality = mx.array(0.0)
         diversity = mx.array(0.0)
         hard_densities = []
-        for block in self.blocks:
+        blocks = self.blocks[layer_range[0] : layer_range[1]] if layer_range is not None else self.blocks
+        for block in blocks:
             if block.moe is not None:
                 layer_density, layer_locality, layer_diversity = block.moe.aux_losses(s, alpha)
                 density = density + layer_density
@@ -3099,7 +3392,8 @@ class MLXBitNet(nn.Module):
     def _kimi_mode(self) -> bool:
         return self.config.attn_res_mode == "kimi"
 
-    def _new_attn_stream(self, seed: mx.array) -> MLXAttnResStream:
+    def _new_attn_stream(self, seed: mx.array, *, use_fused_decode: bool | None = None) -> MLXAttnResStream:
+        fused = (not self.training) if use_fused_decode is None else use_fused_decode
         for block in self.blocks:
             if block.attn_res_mix is not None and block.mlp_res_mix is not None:
                 return MLXAttnResStream.start(
@@ -3107,6 +3401,7 @@ class MLXBitNet(nn.Module):
                     group_size=int(self.config.attn_res_group_size),
                     attn_mix=block.attn_res_mix,
                     mlp_mix=block.mlp_res_mix,
+                    use_fused_decode=fused,
                 )
         raise RuntimeError("kimi AttnRes requires hybrid blocks with depth mixes")
 
@@ -3119,6 +3414,8 @@ class MLXBitNet(nn.Module):
         update_memory: bool,
         checkpoint: bool,
         cond: mx.array | None = None,
+        *,
+        persist_memory: bool = False,
     ) -> mx.array:
         """Run a stack of blocks; Kimi mode uses a fresh AttnRes stream from seed."""
         if not blocks:
@@ -3126,11 +3423,11 @@ class MLXBitNet(nn.Module):
         if not self._kimi_mode:
             x = seed
             for block in blocks:
-                x = block(x, tokens, segment_ids, update_memory, checkpoint, cond)
+                x = block(x, tokens, segment_ids, update_memory, checkpoint, cond, persist_memory=persist_memory)
             return x
         stream = self._new_attn_stream(seed)
         for block in blocks:
-            stream = block(stream, tokens, segment_ids, update_memory, checkpoint, cond)
+            stream = block(stream, tokens, segment_ids, update_memory, checkpoint, cond, persist_memory=persist_memory)
         return stream.hidden()
 
     def _run_decode_stack(
@@ -3174,6 +3471,7 @@ class MLXBitNet(nn.Module):
         inputs_embeds: mx.array | None = None,
         apply_input_norm: bool = True,
         cond: mx.array | None = None,
+        loop_gate: mx.array | None = None,
         flatten_loops: bool = False,
         layer_start: int | None = None,
         layer_end: int | None = None,
@@ -3204,6 +3502,7 @@ class MLXBitNet(nn.Module):
             raise ValueError("checkpoint_activations must be none, recurrent, or all")
 
         batch_size = tokens.shape[0] if tokens is not None else inputs_embeds.shape[0]
+        persist_memory = not reset_memory
         if reset_memory:
             self.reset_memory(batch_size)
         if inputs_embeds is not None:
@@ -3223,6 +3522,7 @@ class MLXBitNet(nn.Module):
                 True,
                 checkpoint_scope in ("recurrent", "all"),
                 cond,
+                persist_memory=persist_memory,
             )
             return self.norm(x)
         prelude_end = self.config.num_prelude_layers
@@ -3236,6 +3536,7 @@ class MLXBitNet(nn.Module):
             True,
             checkpoint_scope == "all",
             cond,
+            persist_memory=persist_memory,
         )
         if self.config.num_recurrent_layers:
             streams = self.loop_hc.expand(x)
@@ -3253,10 +3554,16 @@ class MLXBitNet(nn.Module):
                         loop_index == loops - 1,
                         checkpoint_scope in ("recurrent", "all"),
                         cond,
+                        persist_memory=persist_memory,
                     )
                     embedding_index = min(loop_index, 63)
                     output = x + self.loop_hc.loop_embed.weight[embedding_index].astype(x.dtype)
-                    streams = self.loop_hc.write_back(streams, output, post, residual)
+                    next_streams = self.loop_hc.write_back(streams, output, post, residual)
+                    if loop_gate is not None:
+                        g = loop_gate[:, :, loop_index : loop_index + 1, None].astype(streams.dtype)
+                        streams = streams + g * (next_streams - streams)
+                    else:
+                        streams = next_streams
             finally:
                 if cache_token is not None:
                     _effective_weight_cache.reset(cache_token)
@@ -3271,6 +3578,7 @@ class MLXBitNet(nn.Module):
             True,
             checkpoint_scope == "all",
             cond,
+            persist_memory=persist_memory,
         )
         return self.norm(x)
 
@@ -3285,8 +3593,13 @@ class MLXBitNet(nn.Module):
         sigma_f = sigma.astype(mx.float32)
         return 1.0 / mx.sqrt(sigma_f * sigma_f + data * data)
 
+    def _dblock_embed_scale(self) -> float:
+        # Scale unit-L2 embeddings to per-coordinate RMS == sigma_data so EDM's
+        # c_in(σ) = 1/sqrt(σ² + σ_data²) equalizes input variance across all σ and H.
+        return float(self.config.dblock_sigma_data) * math.sqrt(self.config.hidden_size)
+
     def dblock_clean_embeddings(self, tokens: mx.array) -> mx.array:
-        return _safe_normalize(self.embedding(tokens), axis=-1)
+        return _safe_normalize(self.embedding(tokens), axis=-1) * self._dblock_embed_scale()
 
     def _dblock_x(self, z: mx.array, sigma: mx.array, tokens: mx.array) -> mx.array:
         """Stack input: clean ``tokens`` plus ``noise_in(c_in · z)``, in the model dtype
@@ -3368,7 +3681,10 @@ class MLXBitNet(nn.Module):
         widths = {end - start for start, end in ranges}
         if not self._kimi_mode or len(set(block_ids)) != len(block_ids) or len(widths) != 1:
             return None
-        chunk_width = min(self.blocks[0].attn.fixed_block_width or self.config.path_window_size,
+        first_attn = next((b.attn for b in self.blocks if b.attn is not None), None)
+        if first_attn is None:
+            return None
+        chunk_width = min(first_attn.fixed_block_width or self.config.path_window_size,
                           self.config.path_window_size)
 
         def packed(layers: list[MLXHBitLinear]):
@@ -3475,10 +3791,16 @@ class MLXBitNet(nn.Module):
 
         def mix(weights: tuple[mx.array, mx.array], eps: float) -> mx.array:
             nonlocal stacked
+            if partial is not None:
+                if stacked is None or stacked.shape[1] != len(completed):
+                    stacked = mx.concatenate([c.reshape(groups, 1, hidden) for c in completed], axis=1)
+                return depth_attn_mix_m1(stacked, partial, weights[0], weights[1], eps)
+            if len(completed) > 1:
+                prefix = mx.concatenate([c.reshape(groups, 1, hidden) for c in completed[:-1]], axis=1)
+                return depth_attn_mix_m1(prefix, completed[-1], weights[0], weights[1], eps)
             if stacked is None or stacked.shape[1] != len(completed):
                 stacked = mx.concatenate([c.reshape(groups, 1, hidden) for c in completed], axis=1)
-            current = partial if partial is not None else completed[-1]
-            return depth_attn_mix_m1(stacked, current, weights[0], weights[1], eps)
+            return depth_attn_mix_m1(stacked, completed[-1], weights[0], weights[1], eps)
 
         def norm(h: mx.array, weights: tuple[mx.array, mx.array], eps: float) -> mx.array:
             # Folded AdaRMS per group: rms_norm(h) * g(1+s) + t, fp32 then rounded once.
@@ -3623,9 +3945,10 @@ class MLXBitNet(nn.Module):
         return self.logits_from(hidden)
 
     def dblock_denoise_table(self) -> mx.array:
-        """``Êᵀ`` (D, V): L2-normalized fp32 embedding rows, stored transposed (the
+        """``Êᵀ`` (D, V): RMS-calibrated (σ_data) fp32 embedding rows, stored transposed (the
         1×V @ V×D GEMV runs ~1.6× faster on contiguous V rows). Build once per generation."""
-        return mx.contiguous(_safe_normalize(self.embedding.weight.astype(mx.float32), axis=-1).T)
+        scaled = _safe_normalize(self.embedding.weight.astype(mx.float32), axis=-1) * self._dblock_embed_scale()
+        return mx.contiguous(scaled.T)
 
     def dblock_denoised(self, logits: mx.array, table: mx.array | None = None) -> mx.array:
         """Euler ``D``: expected clean embedding ``softmax(logits) @ Ê`` (official sampler)."""

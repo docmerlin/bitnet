@@ -75,9 +75,13 @@ def configure_mixed_precision(device: torch.device, precision: str) -> Tuple[boo
     if precision == "fp32":
         return False, None
     if precision == "bf16":
-        return device.type in {"cuda", "cpu"}, torch.bfloat16
+        if device.type == "cuda" and not torch.cuda.is_bf16_supported():
+            raise ValueError("bf16 precision requested but CUDA device does not support bfloat16")
+        return device.type in {"cuda", "cpu"}, torch.bfloat16 if device.type in {"cuda", "cpu"} else None
     if precision == "fp16":
-        return device.type == "cuda", torch.float16
+        return (True, torch.float16) if device.type == "cuda" else (False, None)
+    if precision != "auto":
+        raise ValueError(f"Unsupported precision: {precision!r}")
 
     if device.type == "cuda":
         return True, torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
@@ -167,6 +171,8 @@ def evaluate(
     device: torch.device,
     amp_enabled: bool,
     amp_dtype: Optional[torch.dtype],
+    *,
+    cached_batches: Optional[List[Dict[str, torch.Tensor]]] = None,
 ) -> Dict[str, float]:
     if args.validation_batches <= 0:
         return {}
@@ -176,22 +182,27 @@ def evaluate(
     reset_infini_memory(runner)
     runner.eval()
     try:
-        eval_stream = build_batch_stream(
-            mixture,
-            tokenizer,
-            seed=args.seed + 999,
-            shuffle=False,
-            shuffle_buffer_size=args.shuffle_buffer_size,
-            skip_examples=args.validation_offset_examples,
-            partition="validation",
-            restart_on_eof=True,
-            sequence_length=args.sequence_length,
-            max_document_tokens=args.max_document_tokens,
-            micro_batch_size=args.micro_batch_size,
-        )
+        if cached_batches is not None and len(cached_batches) > 0:
+            batches = cached_batches
+        else:
+            eval_stream = build_batch_stream(
+                mixture,
+                tokenizer,
+                seed=args.seed + 999,
+                shuffle=False,
+                shuffle_buffer_size=args.shuffle_buffer_size,
+                skip_examples=args.validation_offset_examples,
+                partition="validation",
+                restart_on_eof=True,
+                sequence_length=args.sequence_length,
+                max_document_tokens=args.max_document_tokens,
+                micro_batch_size=args.micro_batch_size,
+            )
+            batches = [next(eval_stream) for _ in range(args.validation_batches)]
+            if cached_batches is not None:
+                cached_batches.extend(batches)
         losses: List[float] = []
-        for _ in range(args.validation_batches):
-            batch = next(eval_stream)
+        for batch in batches:
             input_ids = batch["input_ids"].to(device)
             labels = batch["labels"].to(device)
             segment_ids = batch["segment_ids"].to(device)

@@ -132,7 +132,10 @@ def test_infini_memory_bridges_path_windows_without_cross_document_leak() -> Non
     second = attention(perturbed)
     assert not torch.allclose(first[:, 4:], second[:, 4:])
 
-    attention.reset_memory()
     segment_ids = torch.tensor([[0] * 4 + [1] * 4])
-    attention(baseline, segment_ids=segment_ids)
-    assert not bool(attention.memory_initialized.any())
+    attention.reset_memory()
+    packed_first = attention(baseline, segment_ids=segment_ids)
+    assert bool(attention.memory_initialized.all())
+    attention.reset_memory()
+    packed_second = attention(perturbed, segment_ids=segment_ids)
+    torch.testing.assert_close(packed_first[:, 4:], packed_second[:, 4:], atol=1e-5, rtol=1e-5)

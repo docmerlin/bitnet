@@ -1,0 +1,12 @@
+"""Ternary H-Net (Dynamic Chunking) package for end-to-end byte-level modeling.
+
+Implements:
+  "Dynamic Chunking for End-to-End Hierarchical Sequence Modeling"
+  (Sukjun Hwang, Brandon Wang, Albert Gu — arXiv:2507.07955, ICLR 2026).
+"""
+
+from hnet.config import TernaryHNetConfig
+
+__all__ = [
+    "TernaryHNetConfig",
+]
