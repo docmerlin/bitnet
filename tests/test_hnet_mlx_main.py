@@ -1116,6 +1116,407 @@ def test_mod_loop_compiled_training_checkpoint_and_streaming_generate(tmp_path) 
     assert streamed[0].tolist() == seq[0].tolist()
 
 
+@pytest.mark.parametrize("compiled", [False, True])
+def test_checkpointed_vs_ordinary_gradients_match_identity_path_and_mod(compiled: bool) -> None:
+    """P1 #1: Checkpointed backward must replay pointwise path_conv identically to eager."""
+    import mlx.nn as nn
+
+    cfg = _hnet_cfg()
+    main_cfg = main_config_for(cfg, num_loops=3, path_window_size=64)
+
+    def _build(ckpt):
+        mx.random.seed(211)
+        net = MLXBitNetMainNetwork(
+            cfg,
+            main_cfg,
+            checkpoint_activations=ckpt,
+            span_conditioning=True,
+            adaptive_looping=True,
+            identity_path_gate=True,
+            hard_concrete_gate=True,
+            mod_loop_capacity=0.5,
+            mod_loop_threshold=0.5,
+            hidden_loop_gate=True,
+        )
+        net.loop_hidden_gate.weight = mx.random.normal(net.loop_hidden_gate.weight.shape) * 0.4
+        for blk in net.backbone.blocks:
+            if blk.attn_gate is not None:
+                blk.attn_gate = mx.array([1.0], dtype=mx.float32)
+            if blk.attn is not None:
+                blk.attn.out.weight = blk.attn.out.weight * 20.0
+        mx.eval(net.parameters())
+        return net
+
+    net_plain = _build(False)
+    net_ckpt = _build("recurrent")
+    mx.random.seed(33)
+    chunks = mx.random.normal((2, 16, 64))
+    probs = mx.random.uniform(0.5, 1.0, (2, 16)).astype(mx.float32)
+    spans = mx.full((2, 16), 3, dtype=mx.int32)
+    probe = mx.random.normal(chunks.shape)
+    mx.eval(chunks, probs, spans, probe)
+
+    def make_step(m):
+        def loss_fn(model, x, p, s):
+            y, _, mod_r, _ = model(x, chunk_probs=p, prev_spans=s, use_static_capacity=True, return_mod_aux=True)
+            # Nonuniform cotangent avoids RMSNorm constant-norm gradient cancellation.
+            return mx.sum(y * probe) + 0.03 * mod_r
+
+        vg = nn.value_and_grad(m, loss_fn)
+        if compiled:
+            return mx.compile(lambda x, p, s: vg(m, x, p, s), inputs=[m.state], outputs=[m.state])
+        return lambda x, p, s: vg(m, x, p, s)
+
+    (l1, g1) = make_step(net_plain)(chunks, probs, spans)
+    (l2, g2) = make_step(net_ckpt)(chunks, probs, spans)
+    f1 = dict(tree_flatten(g1))
+    f2 = dict(tree_flatten(g2))
+    mx.eval(l1, l2, *f1.values(), *f2.values())
+
+    assert abs(float(l1.item()) - float(l2.item())) < 1e-5
+    for k in f1:
+        diff = float(mx.max(mx.abs(f1[k] - f2[k])).item())
+        assert diff < 1e-4, f"checkpointed grad mismatch on {k} (compiled={compiled}): {diff}"
+
+
+def test_mod_loop_forced_overflow_maintains_effective_nesting() -> None:
+    """P1 #2: Chunks dropped by loop-1 capacity must not re-enter loop 2."""
+    cfg = _hnet_cfg()
+    main_cfg = main_config_for(cfg, num_loops=3, path_window_size=64)
+    mx.random.seed(223)
+    backbone = MLXBitNet(main_cfg)
+    mx.eval(backbone.parameters())
+
+    chunks = mx.random.normal((1, 12, 64))
+    # All 12 chunks request loop 1; only chunks 6..11 request loop 2.
+    # With cap=0.5, align=1 -> loop 1 executes chunks 0..5 only; loop 2 must execute 0 chunks.
+    g0 = mx.ones((1, 12, 1), dtype=mx.float32)
+    g1 = mx.full((1, 12, 1), 0.9, dtype=mx.float32)
+    g2 = mx.array([[[0.0]] * 6 + [[0.9]] * 6], dtype=mx.float32)
+    loop_gate = mx.concatenate([g0, g1, g2], axis=-1)
+
+    aux: dict[str, mx.array] = {}
+    out = backbone.hidden_states(
+        inputs_embeds=chunks,
+        num_loops=3,
+        loop_gate=loop_gate,
+        identity_path_gate=True,
+        mod_loop_capacity=0.5,
+        mod_loop_threshold=0.5,
+        mod_static_capacity=True,
+        mod_capacity_align=1,
+        mod_aux_out=aux,
+    )
+    eff1, eff2 = aux["effective_masks"]
+    mx.eval(out, eff1, eff2)
+    e1 = eff1[0].tolist()
+    e2 = eff2[0].tolist()
+    assert sum(e1) == 6
+    assert all((not a2) or a1 for a1, a2 in zip(e1, e2)), f"overflowed chunk re-entered loop 2: {e1} -> {e2}"
+    assert sum(e2) == 0
+
+
+def test_infini_zero_gated_doc_isolation_and_multidoc_mod_guard() -> None:
+    """P1 #3: Zero-gated new doc must reset Infini bank, and multi-doc MoD must fail loudly."""
+    cfg = _hnet_cfg()
+    main_cfg = main_config_for(cfg, num_loops=2, path_window_size=4)
+    mx.random.seed(229)
+    backbone = MLXBitNet(main_cfg)
+    for blk in backbone.blocks:
+        if blk.attn_gate is not None:
+            blk.attn_gate = mx.array([1.0], dtype=mx.float32)
+        if blk.attn is not None:
+            blk.attn.out.weight = blk.attn.out.weight * 30.0
+    mx.eval(backbone.parameters())
+
+    # 3 windows of width 4: window 0 = doc A (active), window 1 = doc B (all g=0), window 2 = doc B (active).
+    seg = mx.array([[0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1]], dtype=mx.int32)
+    g0 = mx.ones((1, 12, 1), dtype=mx.float32)
+    g1 = mx.array([[[1.0]] * 4 + [[0.0]] * 4 + [[1.0]] * 4], dtype=mx.float32)
+    gate = mx.concatenate([g0, g1], axis=-1)
+
+    doc_b = mx.random.normal((1, 8, 64))
+    x1 = mx.concatenate([mx.random.normal((1, 4, 64)), doc_b], axis=1)
+    x2 = mx.concatenate([mx.random.normal((1, 4, 64)) * 5.0, doc_b], axis=1)
+
+    y1 = backbone.hidden_states(inputs_embeds=x1, segment_ids=seg, loop_gate=gate, identity_path_gate=True)
+    y2 = backbone.hidden_states(inputs_embeds=x2, segment_ids=seg, loop_gate=gate, identity_path_gate=True)
+    mx.eval(y1, y2)
+    doc_b_diff = float(mx.max(mx.abs(y1[:, 4:] - y2[:, 4:])).item())
+    assert doc_b_diff < 1e-5, f"Doc A Infini memory leaked into Doc B: {doc_b_diff}"
+
+    # Multi-doc segment_ids under MoD packing must fail loudly unless single-doc is guaranteed.
+    with pytest.raises(ValueError, match="multi-document packed segment_ids"):
+        backbone.hidden_states(
+            inputs_embeds=x1,
+            segment_ids=seg,
+            loop_gate=gate,
+            mod_loop_capacity=0.5,
+        )
+
+
+def test_batched_hard_skip_rejected_and_dense_batched_inference_matches_rows() -> None:
+    """P1 #4: B>1 hard-skip must raise; B>1 dense prefill+step must match per-row execution."""
+    cfg = _hnet_cfg()
+    main_cfg = main_config_for(cfg, num_loops=2, path_window_size=64)
+    mx.random.seed(233)
+    net_skip = MLXBitNetMainNetwork(
+        cfg, main_cfg, mod_loop_capacity=0.5, hidden_loop_gate=True
+    )
+    chunks2 = mx.random.normal((2, 6, 64))
+    probs2 = mx.full((2, 6), 0.8, dtype=mx.float32)
+    spans2 = mx.full((2, 6), 3, dtype=mx.int32)
+    with pytest.raises(ValueError, match="only supports batch_size=1"):
+        net_skip.prefill(chunks2, chunk_probs=probs2, prev_spans=spans2)
+
+    # Direct backbone rejection must happen BEFORE prelude runs so the cache stays untouched.
+    bb = net_skip.backbone
+    gate2 = mx.ones((2, 6, 2), dtype=mx.float32)
+    c_untouched = bb.new_inference_cache(batch_size=2, num_loops=2)
+    with pytest.raises(ValueError, match="only supports batch_size=1"):
+        bb.prefill(None, c_untouched, inputs_embeds=chunks2, loop_gate=gate2, loop_skip_threshold=0.5)
+    assert c_untouched.position == 0
+    assert all(layer.attention.open_len == 0 for layer in c_untouched.layers)
+
+    c_untouched_step = bb.new_inference_cache(batch_size=2, num_loops=2)
+    with pytest.raises(ValueError, match="only supports batch_size=1"):
+        bb.inference_step(
+            None, c_untouched_step, inputs_embeds=chunks2[:, :1], loop_gate=gate2[:, :1], loop_skip_threshold=0.5
+        )
+    assert c_untouched_step.position == 0
+    assert all(layer.attention.open_len == 0 for layer in c_untouched_step.layers)
+
+    mx.random.seed(233)
+    net_dense = MLXBitNetMainNetwork(cfg, main_cfg, loop_skip_threshold=0.0)
+    mx.eval(net_dense.parameters())
+    y_batched, c_batched = net_dense.prefill(chunks2[:, :4], chunk_probs=probs2[:, :4], prev_spans=spans2[:, :4])
+    s_batched, _ = net_dense.step(chunks2[:, 4:5], c_batched, chunk_probs=probs2[:, 4:5], prev_spans=spans2[:, 4:5])
+    for row in range(2):
+        yr, cr = net_dense.prefill(
+            chunks2[row : row + 1, :4], chunk_probs=probs2[row : row + 1, :4], prev_spans=spans2[row : row + 1, :4]
+        )
+        sr, _ = net_dense.step(
+            chunks2[row : row + 1, 4:5], cr, chunk_probs=probs2[row : row + 1, 4:5], prev_spans=spans2[row : row + 1, 4:5]
+        )
+        mx.eval(y_batched, s_batched, yr, sr)
+        assert float(mx.max(mx.abs(y_batched[row : row + 1] - yr)).item()) < 1e-4
+        assert float(mx.max(mx.abs(s_batched[row : row + 1] - sr)).item()) < 1e-4
+
+
+def test_mod_loop_with_topk_blocks_stays_causal() -> None:
+    """P1 #5: use_topk_blocks=True must not leak future routing/padding across prelude, loops, or coda."""
+    cfg = _hnet_cfg()
+    main_cfg = main_config_for(
+        cfg, num_loops=2, path_window_size=2, use_topk_blocks=True, topk_block_size=2, topk_blocks=1
+    )
+    mx.random.seed(241)
+    net = MLXBitNetMainNetwork(
+        cfg, main_cfg, mod_loop_capacity=0.5, mod_loop_threshold=0.5, mod_capacity_align=1
+    )
+    net.loop_gate_proj.weight = mx.array([[0.0, 10.0]], dtype=mx.float32)
+    net.loop_gate_proj.bias = mx.array([-3.0], dtype=mx.float32)
+    for blk in net.backbone.blocks:
+        if blk.attn_gate is not None:
+            blk.attn_gate = mx.array([1.0], dtype=mx.float32)
+        if blk.attn is not None:
+            blk.attn.out.weight = blk.attn.out.weight * 30.0
+    mx.eval(net.parameters())
+
+    # 12 chunks at cap=0.5 -> 6 packed slots across 3 width-2 PaTH windows (triggers top-k if unguarded).
+    chunks = mx.random.normal((1, 12, 64))
+    p1 = mx.array([[0.95, 0.95, 0.95, 0.95, 0.50, 0.50, 0.50, 0.50, 0.50, 0.50, 0.50, 0.50]], dtype=mx.float32)
+    p2 = mx.array([[0.95, 0.95, 0.95, 0.95, 0.50, 0.95, 0.95, 0.50, 0.50, 0.50, 0.50, 0.50]], dtype=mx.float32)
+    y1 = net(chunks, chunk_probs=p1, use_static_capacity=True)
+    y2 = net(chunks, chunk_probs=p2, use_static_capacity=True)
+    mx.eval(y1, y2)
+    assert float(mx.max(mx.abs(y1[:, :5] - y2[:, :5])).item()) < 1e-5
+
+    # End-to-end build_bitloom() suffix mutation: identical first 28 bytes must stay identical
+    # even when the last 20 bytes produce different static-capacity chunk counts.
+    mx.random.seed(247)
+    model = build_bitloom(
+        cfg, main_cfg, mod_loop_capacity=0.5, mod_loop_threshold=0.5, hidden_loop_gate=True
+    )
+    for blk in model.inner_main_network.backbone.blocks:
+        if blk.attn_gate is not None:
+            blk.attn_gate = mx.array([1.0], dtype=mx.float32)
+        if blk.attn is not None:
+            blk.attn.out.weight = blk.attn.out.weight * 30.0
+    mx.eval(model.parameters())
+    x1 = _tokens(1, 48, seed=71)
+    x2 = mx.concatenate([x1[:, :28], mx.full((1, 20), 42, dtype=mx.int32)], axis=1)
+    o1 = model(x1, use_static_capacity=True)
+    o2 = model(x2, use_static_capacity=True)
+    mx.eval(o1.logits, o2.logits)
+    assert float(mx.max(mx.abs(o1.logits[:, :28] - o2.logits[:, :28])).item()) < 1e-4
+
+
+def test_mod_loop_capacity_one_and_saturated_gate_recovery() -> None:
+    """P2 #6 & #7: capacity=1.0 never truncates or blows up loss; saturated gates still recover."""
+    import mlx.nn as nn
+
+    cfg = _hnet_cfg()
+    main_cfg = main_config_for(cfg, num_loops=3, path_window_size=64)
+    mx.random.seed(251)
+    net_full = MLXBitNetMainNetwork(cfg, main_cfg, mod_loop_capacity=1.0, mod_loop_threshold=0.5)
+    net_full.loop_gate_proj.bias = mx.array([-5.0, -5.0], dtype=mx.float32)
+    mx.eval(net_full.parameters())
+    chunks = mx.random.normal((1, 16, 64))
+    probs = mx.full((1, 16), 0.5, dtype=mx.float32)
+    _, _, mod_r, mod_ovf = net_full(chunks, chunk_probs=probs, use_static_capacity=True, return_mod_aux=True)
+    mx.eval(mod_r, mod_ovf)
+    assert float(mod_r.item()) == 0.0
+    assert float(mod_ovf.item()) == 0.0
+
+    # Saturated hard-concrete biases (-5.0 = exact 0.0, +5.0 = exact 1.0) must retain
+    # non-zero recovery gradients with the right sign on BOTH loop 1 and loop 2.
+    for bias_val, expected_sign in ((-5.0, -1.0), (5.0, 1.0)):
+        mx.random.seed(257)
+        net = MLXBitNetMainNetwork(
+            cfg, main_cfg, hard_concrete_gate=True, mod_loop_capacity=0.5, mod_loop_threshold=0.5
+        )
+        net.loop_gate_proj.weight = mx.zeros((2, 2), dtype=mx.float32)
+        net.loop_gate_proj.bias = mx.array([bias_val, bias_val], dtype=mx.float32)
+        mx.eval(net.parameters())
+
+        def ratio_only(m):
+            _, _, r_loss, _ = m(chunks, chunk_probs=probs, use_static_capacity=True, return_mod_aux=True)
+            return r_loss
+
+        _, grads = nn.value_and_grad(net, ratio_only)(net)
+        gb = grads["loop_gate_proj"]["bias"]
+        mx.eval(gb)
+        vals = gb.tolist()
+        assert all(v * expected_sign > 0.0 for v in vals), f"saturated bias={bias_val} lost recovery grad: {vals}"
+
+
+def test_mod_loop_multi_flush_final_loop_and_mixed_empty_batch() -> None:
+    """P2 #12: Multiple final-loop Infini flushes match train/prefill/step; empty batch row isolates."""
+    cfg = _hnet_cfg()
+    main_cfg = main_config_for(cfg, num_loops=3, path_window_size=4)
+    mx.random.seed(263)
+    net = MLXBitNetMainNetwork(
+        cfg,
+        main_cfg,
+        span_conditioning=True,
+        adaptive_looping=True,
+        identity_path_gate=True,
+        mod_loop_capacity=0.5,
+        mod_loop_threshold=0.5,
+        hidden_loop_gate=True,
+    )
+    net.loop_gate_proj.weight = mx.array([[0.0, 8.0], [0.0, 8.0]], dtype=mx.float32)
+    net.loop_gate_proj.bias = mx.array([-3.0, -3.0], dtype=mx.float32)
+    net.loop_hidden_gate.weight = mx.random.normal(net.loop_hidden_gate.weight.shape) * 0.2
+    for blk in net.backbone.blocks:
+        if blk.attn_gate is not None:
+            blk.attn_gate = mx.array([1.0], dtype=mx.float32)
+        if blk.attn is not None:
+            blk.attn.out.weight = blk.attn.out.weight * 25.0
+    mx.eval(net.parameters())
+
+    # 24 chunks with 12 active survivors -> 3 full width-4 Infini flushes in the final loop.
+    chunks = mx.random.normal((1, 24, 64))
+    probs = mx.array([[0.95 if i % 2 == 0 else 0.50 for i in range(24)]], dtype=mx.float32)
+    spans = mx.full((1, 24), 3, dtype=mx.int32)
+
+    y_train = net(chunks, chunk_probs=probs, prev_spans=spans, use_static_capacity=False)
+    y_pre, _ = net.prefill(chunks, chunk_probs=probs, prev_spans=spans)
+    y_p, cache = net.prefill(chunks[:, :10], chunk_probs=probs[:, :10], prev_spans=spans[:, :10])
+    steps = [y_p]
+    for t in range(10, 24):
+        yt, cache = net.step(
+            chunks[:, t : t + 1], cache, chunk_probs=probs[:, t : t + 1], prev_spans=spans[:, t : t + 1]
+        )
+        steps.append(yt)
+    y_stream = mx.concatenate(steps, axis=1)
+    mx.eval(y_train, y_pre, y_stream)
+    assert float(mx.max(mx.abs(y_train - y_pre)).item()) < 1e-4
+    assert float(mx.max(mx.abs(y_train - y_stream)).item()) < 1e-4
+
+    # Mixed batch where row 0 has active chunks and row 1 has zero active chunks.
+    c_mix = mx.concatenate([chunks[:, :12], mx.random.normal((1, 12, 64))], axis=0)
+    p_mix = mx.concatenate([probs[:, :12], mx.full((1, 12), 0.50, dtype=mx.float32)], axis=0)
+    s_mix = mx.full((2, 12), 3, dtype=mx.int32)
+    y_mix = net(c_mix, chunk_probs=p_mix, prev_spans=s_mix, use_static_capacity=True)
+    y_r0 = net(c_mix[0:1], chunk_probs=p_mix[0:1], prev_spans=s_mix[0:1], use_static_capacity=True)
+    y_r1 = net(c_mix[1:2], chunk_probs=p_mix[1:2], prev_spans=s_mix[1:2], use_static_capacity=True)
+    mx.eval(y_mix, y_r0, y_r1)
+    assert float(mx.max(mx.abs(y_mix[0:1] - y_r0)).item()) < 1e-5
+    assert float(mx.max(mx.abs(y_mix[1:2] - y_r1)).item()) < 1e-5
+
+
+def test_single_loop_compiled_decode_invoked_and_no_leaked_pins() -> None:
+    """P2 #10 & #11: num_loops=1 uses compiled decode, and pin_weights=False leaves zero pins."""
+    from mlx_model import MLXHBitLinear
+
+    cfg = _hnet_cfg()
+    mx.random.seed(271)
+    model = build_bitloom(
+        cfg,
+        main_config_for(cfg, num_loops=1, path_window_size=64),
+        identity_path_gate=True,
+    )
+    model.backbone.router.k_proj.weight = -model.backbone.router.k_proj.weight
+    mx.eval(model.parameters())
+
+    # 1. Verify num_loops=1 actually invokes _compiled_embed_inference_step!
+    assert model.inner_main_network.enable_compiled_decode() is True
+    backbone = model.inner_main_network.backbone
+    orig_compiled = backbone._compiled_embed_inference_step
+    calls = [0]
+
+    def _spy(*args, **kwargs):
+        calls[0] += 1
+        return orig_compiled(*args, **kwargs)
+
+    backbone._compiled_embed_inference_step = _spy
+    c_in = mx.random.normal((1, 4, 64))
+    _, cache = model.inner_main_network.prefill(c_in[:, :3])
+    y_step, _ = model.inner_main_network.step(c_in[:, 3:4], cache)
+    mx.eval(y_step)
+    model.inner_main_network.disable_compiled_decode()
+    assert calls[0] == 1, f"expected compiled embed step to be invoked for num_loops=1, got {calls[0]}"
+
+    # 2. generate(pin_weights=False, compile_decode=True) must not leave stale pinned backbone linears.
+    prompt = _tokens(1, 8, seed=19)
+    toks, _ = generate(model, prompt, max_new_bytes=6, eos_id=-1, pin_weights=False, compile_decode=True)
+    mx.eval(toks)
+    pinned_after = [
+        k
+        for k, m in backbone.named_modules()
+        if isinstance(m, MLXHBitLinear) and (m._pinned_dense is not None or m._pinned_packed is not None)
+    ]
+    assert pinned_after == [], f"leaked pinned backbone layers after generate(): {len(pinned_after)}"
+
+    # 3. Compiled token decode after a gated prefill must preserve cached key_gate and match eager.
+    tok_cfg = main_config_for(cfg, num_loops=2, path_window_size=4)
+    mx.random.seed(277)
+    bb_eager = MLXBitNet(tok_cfg)
+    mx.random.seed(277)
+    bb_comp = MLXBitNet(tok_cfg)
+    for bb_m in (bb_eager, bb_comp):
+        for blk in bb_m.blocks:
+            if blk.attn_gate is not None:
+                blk.attn_gate = mx.array([1.0], dtype=mx.float32)
+            if blk.attn is not None:
+                blk.attn.out.weight = blk.attn.out.weight * 30.0
+        mx.eval(bb_m.parameters())
+    bb_comp.enable_compiled_inference()
+    pre_toks = mx.array([[10, 20]], dtype=mx.int32)
+    pre_gate = mx.array([[[1.0, 0.0], [1.0, 0.7]]], dtype=mx.float32)
+    ce = bb_eager.new_inference_cache()
+    cc = bb_comp.new_inference_cache()
+    bb_eager.prefill(pre_toks, ce, loop_gate=pre_gate, identity_path_gate=True)
+    bb_comp.prefill(pre_toks, cc, loop_gate=pre_gate, identity_path_gate=True)
+    for nxt_id in (30, 40, 50):
+        step_tok = mx.array([[nxt_id]], dtype=mx.int32)
+        ye = bb_eager.inference_step(step_tok, ce, identity_path_gate=True)
+        yc = bb_comp.inference_step(step_tok, cc, identity_path_gate=True)
+        mx.eval(ye, yc)
+        assert float(mx.max(mx.abs(ye - yc)).item()) < 1e-4
+    bb_comp.disable_compiled_inference()
+
 
 
 

@@ -42,6 +42,7 @@ _recurrent_quantized_matmul: ContextVar[bool] = ContextVar("recurrent_quantized_
 _path_decode_mode: ContextVar[str] = ContextVar("path_decode_mode", default="last")
 _path_pointwise_mode: ContextVar[bool] = ContextVar("path_pointwise_mode", default=False)
 _path_token_gate: ContextVar[mx.array | None] = ContextVar("path_token_gate", default=None)
+_path_disable_topk: ContextVar[bool] = ContextVar("path_disable_topk", default=False)
 
 
 def _key_gate_logit_bias(key_gate: mx.array) -> mx.array:
@@ -1225,9 +1226,11 @@ class MLXPaTHAttention(nn.Module):
             keep_prior = (~reset_rows)[:, None, None, None]
             base_m = mx.where(keep_prior, memory_m, 0.0)
             base_z = mx.where((~reset_rows)[:, None, None], memory_z, 0.0)
+            init_base = mx.where(reset_rows, False, memory_initialized)
         else:
             base_m = memory_m
             base_z = memory_z
+            init_base = memory_initialized
         sk_raw = self._memory_features(keys.astype(mx.float32))
         sk = sk_raw
         if key_mask is not None:
@@ -1246,12 +1249,18 @@ class MLXPaTHAttention(nn.Module):
         z_update = mx.sum(sk, axis=2)
         write_rows = rows
         if key_weights is not None:
-            write_rows = write_rows & (mx.sum(key_weights.astype(mx.float32), axis=1) > 0.0)
-        rows_m = write_rows[:, None, None, None]
-        rows_z = write_rows[:, None, None]
-        next_m = mx.where(rows_m, base_m + m_update, memory_m)
-        next_z = mx.where(rows_z, base_z + z_update, memory_z)
-        return next_m, next_z, memory_initialized | write_rows
+            kw = key_weights.astype(mx.float32)
+            if key_mask is not None:
+                kw = mx.where(key_mask, kw, 0.0)
+            write_rows = write_rows & (mx.sum(kw, axis=1) > 0.0)
+        elif key_mask is not None:
+            write_rows = write_rows & mx.any(key_mask, axis=1)
+        apply_m = mx.where(write_rows[:, None, None, None], base_m + m_update, base_m)
+        apply_z = mx.where(write_rows[:, None, None], base_z + z_update, base_z)
+        next_m = mx.where(rows[:, None, None, None], apply_m, memory_m)
+        next_z = mx.where(rows[:, None, None], apply_z, memory_z)
+        next_init = mx.where(rows, init_base | write_rows, memory_initialized)
+        return next_m, next_z, next_init
 
     def _topk_context(
         self, q_chunk: mx.array, keys: mx.array, values: mx.array, start: int
@@ -1310,6 +1319,8 @@ class MLXPaTHAttention(nn.Module):
         x: mx.array,
         segment_ids: mx.array | None,
         prepared_x: mx.array | None = None,
+        *,
+        pointwise_path: bool = False,
     ):
         path_input = (
             self.path_down(x)
@@ -1317,7 +1328,7 @@ class MLXPaTHAttention(nn.Module):
             else self.path_down.forward_prepared(prepared_x)
         )
         projected = self.path_up(path_input)
-        if _path_pointwise_mode.get():
+        if pointwise_path or _path_pointwise_mode.get():
             convolved = projected * self.path_conv_weight[:, 2]
         else:
             convolved = (
@@ -1331,7 +1342,13 @@ class MLXPaTHAttention(nn.Module):
         vectors = _safe_normalize(convolved)
         return vectors, projected
 
-    def _project(self, x: mx.array, segment_ids: mx.array | None):
+    def _project(
+        self,
+        x: mx.array,
+        segment_ids: mx.array | None,
+        *,
+        pointwise_path: bool = False,
+    ):
         batch, length, _ = x.shape
         # Keep single-token fused projections; share preprocessing on training/prefill batches.
         prepared_x = self.qkv.prepare_input(x) if batch * length > 1 else None
@@ -1346,7 +1363,7 @@ class MLXPaTHAttention(nn.Module):
         q = self.q_norm(qkv[:, :, 0].transpose(0, 2, 1, 3))
         k = self.k_norm(qkv[:, :, 1].transpose(0, 2, 1, 3))
         v = qkv[:, :, 2].transpose(0, 2, 1, 3)
-        w, projected = self._path_vectors(x, segment_ids, prepared_x)
+        w, projected = self._path_vectors(x, segment_ids, prepared_x, pointwise_path=pointwise_path)
         beta = 2.0 * mx.sigmoid(self.path_beta(x).astype(mx.float32))
         forget_logits = self.path_forget(x).astype(mx.float32)
         log_forget = -mx.logaddexp(mx.zeros_like(forget_logits), -forget_logits)
@@ -2031,9 +2048,11 @@ class MLXPaTHAttention(nn.Module):
         memory_initialized: mx.array,
         update_memory: bool,
         token_gate: mx.array | None = None,
+        pointwise_path: bool = False,
+        allow_topk: bool = True,
     ):
         batch, length, hidden = x.shape
-        q, k, v, w, beta, log_forget, _ = self._project(x, segment_ids)
+        q, k, v, w, beta, log_forget, _ = self._project(x, segment_ids, pointwise_path=pointwise_path)
         if token_gate is not None:
             g_f = token_gate.astype(mx.float32)
             beta = beta * g_f[:, :, None]
@@ -2081,7 +2100,7 @@ class MLXPaTHAttention(nn.Module):
                 local = mx.where(read_mask[:, None, :, None], mixed, local)
             else:
                 local = mx.where(memory_initialized[:, None, None, None], mixed, local)
-            if self.config.use_topk_blocks:
+            if self.config.use_topk_blocks and allow_topk:
                 retrieved = self._topk_context(q[:, :, start:end], k, v, start)
                 if retrieved is not None:
                     topk_gate = mx.sigmoid(self.topk_gate)[None, :, None, None]
@@ -2150,11 +2169,13 @@ class MLXPaTHAttention(nn.Module):
             self.memory_initialized,
         )
         token_gate = _path_token_gate.get()
+        pointwise_path = _path_pointwise_mode.get()
+        allow_topk = not _path_disable_topk.get()
         if checkpoint_activations:
             run = activation_checkpoint(self, self.forward_arrays)
         else:
             run = self.forward_arrays
-        if token_gate is None:
+        if token_gate is None and not pointwise_path and allow_topk:
             output, memory_m, memory_z, memory_initialized = run(
                 x,
                 segment_ids,
@@ -2168,6 +2189,8 @@ class MLXPaTHAttention(nn.Module):
                 *memory,
                 update_memory,
                 token_gate,
+                pointwise_path,
+                allow_topk,
             )
         # Default: do not write new memory tensors into Module state. Callers that
         # need inspectable buffers (unit tests, eager single-layer use) pass
@@ -2800,6 +2823,17 @@ class MLXBitNet(nn.Module):
         finally:
             _recurrent_quantized_matmul.reset(token)
 
+    def clear_pinned_inference_weights(self) -> None:
+        """Clear any pinned dense/packed weights and cached decode packs."""
+        def clear(_, module):
+            if isinstance(module, MLXHBitLinear):
+                module.clear_pinned_inference_weight()
+            elif isinstance(module, MLXPaTHAttention):
+                module._merged_projection = None
+                module._decode_head_pack = None
+
+        self.apply_to_modules(clear)
+
     def set_path_decode_mode(self, mode: str) -> None:
         if mode not in {"last", "recompute"}:
             raise ValueError("path decode mode must be 'last' or 'recompute'")
@@ -2849,18 +2883,33 @@ class MLXBitNet(nn.Module):
         if cache is None:
             raise ValueError("inference_step requires an inference cache")
         with self._inference_weight_context(cache):
+            effective_id_gate = bool(
+                identity_path_gate
+                and cache.num_loops > 1
+                and self.config.num_recurrent_layers > 0
+                and (loop_gate is not None or loop_gate_fn is not None)
+            )
+            effective_skip = (
+                loop_skip_threshold
+                if (
+                    cache.num_loops > 1
+                    and self.config.num_recurrent_layers > 0
+                    and (loop_gate is not None or loop_gate_fn is not None)
+                )
+                else 0.0
+            )
+            has_key_gate = any(
+                layer.attention is not None and layer.attention.key_gate is not None
+                for layer in cache.layers
+            )
             if inputs_embeds is not None:
                 embed_step = getattr(self, "_compiled_embed_inference_step", None)
-                has_key_gate = any(
-                    layer.attention is not None and layer.attention.key_gate is not None
-                    for layer in cache.layers
-                )
                 if (
                     embed_step is not None
                     and exec_loops is None
                     and loop_gate_fn is None
-                    and loop_skip_threshold <= 0.0
-                    and not identity_path_gate
+                    and effective_skip <= 0.0
+                    and not effective_id_gate
                     and not has_key_gate
                 ):
                     return embed_step(inputs_embeds, cache, loop_gate=loop_gate)
@@ -2871,18 +2920,18 @@ class MLXBitNet(nn.Module):
                     loop_gate=loop_gate,
                     loop_gate_fn=loop_gate_fn,
                     exec_loops=exec_loops,
-                    loop_skip_threshold=loop_skip_threshold,
-                    identity_path_gate=identity_path_gate,
+                    loop_skip_threshold=effective_skip,
+                    identity_path_gate=effective_id_gate,
                 )
             step = getattr(self, "_compiled_inference_step", None)
             no_opts = (
                 loop_gate is None
                 and loop_gate_fn is None
                 and exec_loops is None
-                and loop_skip_threshold <= 0.0
-                and not identity_path_gate
+                and effective_skip <= 0.0
+                and not effective_id_gate
             )
-            if step is not None and no_opts:
+            if step is not None and no_opts and not has_key_gate:
                 return step(tokens, cache)
             if no_opts:
                 return self._inference_step(tokens, cache)
@@ -2893,8 +2942,8 @@ class MLXBitNet(nn.Module):
                 loop_gate=loop_gate,
                 loop_gate_fn=loop_gate_fn,
                 exec_loops=exec_loops,
-                loop_skip_threshold=loop_skip_threshold,
-                identity_path_gate=identity_path_gate,
+                loop_skip_threshold=effective_skip,
+                identity_path_gate=effective_id_gate,
             )
 
     def _cache_layout(self, cache: MLXInferenceCache) -> list[bool]:
@@ -3030,6 +3079,9 @@ class MLXBitNet(nn.Module):
         self._compiled_inference_step = None
         self._compiled_embed_inference_step = None
         self._compiled_by_open_len = None
+        if getattr(self, "_compiled_owned_pins", False):
+            self.clear_pinned_inference_weights()
+            self._compiled_owned_pins = False
 
     def enable_compiled_inference(self) -> bool:
 
@@ -3042,7 +3094,18 @@ class MLXBitNet(nn.Module):
         try:
             # Packed pins: every M=1 packed linear runs the custom GEMV kernel, which
             # compiles (ternary_quantized_linear's custom VJP would not).
-            self.pin_inference_weights(self.norm.weight.dtype)
+            hbit_modules = [
+                module for _, module in self.named_modules() if isinstance(module, MLXHBitLinear)
+            ]
+            already_pinned = bool(hbit_modules) and all(
+                module._pinned_dense is not None or module._pinned_packed is not None
+                for module in hbit_modules
+            )
+            if not already_pinned:
+                self._compiled_owned_pins = True
+                self.pin_inference_weights(self.norm.weight.dtype)
+            else:
+                self._compiled_owned_pins = False
             loops = getattr(self, "inference_num_loops", self.config.num_loops)
             path_attn = next((b.attn for b in self.blocks if b.attn is not None), None)
             default_w = self.config.path_window_size
@@ -3124,7 +3187,8 @@ class MLXBitNet(nn.Module):
                     mx.eval(result)
                 except Exception:
                     self.disable_compiled_inference()
-                    self.pin_inference_weights(prefer_packed=True)
+                    if already_pinned:
+                        self.pin_inference_weights(prefer_packed=True)
                     return self._inference_step(tokens, cache)
                 hidden = result[0]
                 self._apply_flat_to_inference_cache(cache, list(result[1:]))
@@ -3164,7 +3228,8 @@ class MLXBitNet(nn.Module):
                     mx.eval(result)
                 except Exception:
                     self._compiled_embed_inference_step = None
-                    self.pin_inference_weights(prefer_packed=True)
+                    if already_pinned:
+                        self.pin_inference_weights(prefer_packed=True)
                     return self._inference_step(None, cache, inputs_embeds=inputs_embeds, loop_gate=loop_gate)
                 hidden = result[0]
                 self._apply_flat_to_inference_cache(cache, list(result[1:]))
@@ -3201,11 +3266,26 @@ class MLXBitNet(nn.Module):
                 )
             if inputs_embeds.ndim != 3 or inputs_embeds.shape[1] != 1:
                 raise ValueError("inference_step requires one embedding step per batch row")
-            x = self.subln(inputs_embeds)
-            tokens = mx.zeros((inputs_embeds.shape[0], 1), dtype=mx.int32)
+            batch_size = inputs_embeds.shape[0]
         else:
             if tokens.ndim != 2 or tokens.shape[1] != 1:
                 raise ValueError("inference_step requires one token per batch row")
+            batch_size = tokens.shape[0]
+        if (
+            self.config.num_recurrent_layers
+            and loop_skip_threshold > 0.0
+            and cache.num_loops > 1
+            and batch_size != 1
+            and (loop_gate is not None or loop_gate_fn is not None)
+        ):
+            raise ValueError(
+                f"hard loop skipping (loop_skip_threshold={loop_skip_threshold}) only supports batch_size=1, "
+                f"got batch_size={batch_size}"
+            )
+        if inputs_embeds is not None:
+            x = self.subln(inputs_embeds)
+            tokens = mx.zeros((batch_size, 1), dtype=mx.int32)
+        else:
             x = self.subln(self.embedding(tokens))
         prelude_end = self.config.num_prelude_layers
         recurrent_end = prelude_end + self.config.num_recurrent_layers
@@ -3265,7 +3345,8 @@ class MLXBitNet(nn.Module):
                 executed_loops += 1
                 if loop_index == 0:
                     if loop_gate_fn is not None:
-                        loop_gate = loop_gate_fn(self.loop_hc.fold(streams))
+                        gate_res = loop_gate_fn(self.loop_hc.fold(streams))
+                        loop_gate = gate_res[0] if isinstance(gate_res, tuple) else gate_res
                     if (
                         exec_loops is None
                         and loop_skip_threshold > 0.0
@@ -3412,11 +3493,26 @@ class MLXBitNet(nn.Module):
                 )
             if inputs_embeds.ndim != 3 or inputs_embeds.shape[1] < 1:
                 raise ValueError("prefill requires a non-empty rank-3 embedding array")
-            x = self.subln(inputs_embeds)
-            tokens = mx.zeros((inputs_embeds.shape[0], inputs_embeds.shape[1]), dtype=mx.int32)
+            batch_size = inputs_embeds.shape[0]
         else:
             if tokens.ndim != 2 or tokens.shape[1] < 1:
                 raise ValueError("prefill requires a non-empty rank-2 token array")
+            batch_size = tokens.shape[0]
+        if (
+            self.config.num_recurrent_layers
+            and loop_skip_threshold > 0.0
+            and cache.num_loops > 1
+            and batch_size != 1
+            and (loop_gate is not None or loop_gate_fn is not None)
+        ):
+            raise ValueError(
+                f"hard loop skipping (loop_skip_threshold={loop_skip_threshold}) only supports batch_size=1, "
+                f"got batch_size={batch_size}"
+            )
+        if inputs_embeds is not None:
+            x = self.subln(inputs_embeds)
+            tokens = mx.zeros((batch_size, inputs_embeds.shape[1]), dtype=mx.int32)
+        else:
             x = self.subln(self.embedding(tokens))
         prelude_end = self.config.num_prelude_layers
         recurrent_end = prelude_end + self.config.num_recurrent_layers
@@ -3526,7 +3622,8 @@ class MLXBitNet(nn.Module):
                 else:
                     streams = next_streams
                 if loop_index == 0 and loop_gate_fn is not None:
-                    loop_gate = loop_gate_fn(self.loop_hc.fold(streams))
+                    gate_res = loop_gate_fn(self.loop_hc.fold(streams))
+                    loop_gate = gate_res[0] if isinstance(gate_res, tuple) else gate_res
             x = self.loop_hc.fold(streams)
         n_coda = len(self.blocks) - recurrent_end
         x = self._run_decode_stack(
@@ -3688,6 +3785,8 @@ class MLXBitNet(nn.Module):
         mod_static_capacity: bool = True,
         mod_capacity_align: int = 8,
         mod_valid_mask: mx.array | None = None,
+        mod_single_doc: bool = False,
+        mod_soft_gate: mx.array | None = None,
         mod_aux_out: dict[str, mx.array] | None = None,
         flatten_loops: bool = False,
         layer_start: int | None = None,
@@ -3718,6 +3817,15 @@ class MLXBitNet(nn.Module):
         if checkpoint_scope not in ("none", "recurrent", "all"):
             raise ValueError("checkpoint_activations must be none, recurrent, or all")
 
+        if (
+            mod_loop_capacity is not None
+            and segment_ids is not None
+            and not mod_single_doc
+        ):
+            raise ValueError(
+                "mod_loop_capacity does not yet support multi-document packed segment_ids; "
+                "use single-document rows (pass mod_valid_mask for trailing padding) or mod_loop_capacity=None"
+            )
         batch_size = tokens.shape[0] if tokens is not None else inputs_embeds.shape[0]
         persist_memory = not reset_memory
         if reset_memory:
@@ -3744,109 +3852,173 @@ class MLXBitNet(nn.Module):
             return self.norm(x)
         prelude_end = self.config.num_prelude_layers
         recurrent_end = prelude_end + self.config.num_recurrent_layers
-        # Prelude: one AttnRes segment (or sandwich stack).
-        x = self._run_block_stack(
-            self.blocks[:prelude_end],
-            x,
-            tokens,
-            segment_ids,
-            True,
-            checkpoint_scope == "all",
-            cond,
-            persist_memory=persist_memory,
-        )
-        if self.config.num_recurrent_layers:
-            streams = self.loop_hc.expand(x)
-            cache_token = _effective_weight_cache.set({}) if self.reuse_recurrent_weights and loops > 1 else None
-            quantized_token = _recurrent_quantized_matmul.set(self.recurrent_quantized_matmul)
-            prev_active: mx.array | None = None
-            mod_ratio_terms: list[mx.array] = []
-            mod_overflow_terms: list[mx.array] = []
-            mod_active_terms: list[mx.array] = []
-            try:
-                for loop_index in range(loops):
-                    if (
-                        loop_index > 0
-                        and mod_loop_capacity is not None
-                        and loop_gate is not None
-                    ):
-                        batch_n, seq_m = streams.shape[0], streams.shape[1]
-                        valid_mask = (
-                            mod_valid_mask.astype(mx.bool_)
-                            if mod_valid_mask is not None
-                            else mx.ones((batch_n, seq_m), dtype=mx.bool_)
-                        )
-                        g_r = loop_gate[:, :, loop_index].astype(mx.float32)
-                        if prev_active is None:
-                            prev_active = valid_mask
-                        active_r = mx.stop_gradient(prev_active & (g_r >= mod_loop_threshold))
-                        prev_active = active_r
-
-                        target_frac = min(max(float(mod_loop_capacity) ** loop_index, 1e-3), 0.999)
-                        valid_f = valid_mask.astype(mx.float32)
-                        denom = mx.maximum(mx.sum(valid_f), mx.array(1.0, dtype=mx.float32))
-                        f_r = mx.stop_gradient(mx.sum(active_r.astype(mx.float32) * valid_f) / denom)
-                        g_mean_r = mx.sum(g_r * valid_f) / denom
-                        inv_c = 1.0 / target_frac
-                        ratio_r = (inv_c / max(inv_c - 1.0, 1e-6)) * (
-                            (inv_c - 1.0) * f_r * g_mean_r + (1.0 - f_r) * (1.0 - g_mean_r)
-                        )
-                        mod_ratio_terms.append(ratio_r)
-                        mod_active_terms.append(f_r)
-
-                        if mod_static_capacity:
-                            raw_cap = max(1, math.ceil(seq_m * target_frac))
-                            align = max(1, int(mod_capacity_align))
-                            cap = min(seq_m, ((raw_cap + align - 1) // align) * align)
-                        else:
-                            max_c = int(mx.max(mx.sum(active_r.astype(mx.int32), axis=1)).item())
-                            if max_c == 0:
-                                mod_overflow_terms.append(mx.array(0.0, dtype=mx.float32))
-                                continue
-                            cap = max_c
-
-                        raw_pos = mx.cumsum(active_r.astype(mx.int32), axis=1) - 1
-                        effective_a = mx.stop_gradient(active_r & (raw_pos < cap))
-                        req_counts = mx.sum(active_r.astype(mx.int32), axis=1)
-                        eff_counts = mx.sum(effective_a.astype(mx.int32), axis=1)
-                        dropped = mx.sum((req_counts - eff_counts).astype(mx.float32))
-                        req_tot = mx.maximum(
-                            mx.sum(req_counts.astype(mx.float32)), mx.array(1.0, dtype=mx.float32)
-                        )
-                        mod_overflow_terms.append(mx.stop_gradient(dropped / req_tot))
-
-                        positions = mx.arange(seq_m, dtype=mx.int32)[None, :]
-                        slots = mx.where(effective_a, raw_pos, cap)
-                        row_idx = mx.arange(batch_n, dtype=mx.int32)[:, None]
-                        table = mx.zeros((batch_n, cap + 1), dtype=mx.int32)
-                        order = mx.stop_gradient(
-                            table.at[row_idx, slots].add(mx.where(effective_a, positions, 0))[:, :cap]
-                        )
-                        sub_mask = mx.arange(cap, dtype=mx.int32)[None, :] < eff_counts[:, None]
-                        sub_streams = mx.take_along_axis(streams, order[:, :, None, None], axis=1)
-                        sub_streams = mx.where(sub_mask[:, :, None, None], sub_streams, 0.0)
-                        sub_g = mx.take_along_axis(g_r, order, axis=1)
-                        sub_g = mx.where(sub_mask, sub_g, 0.0)
-                        if segment_ids is not None:
-                            g_seg = mx.take_along_axis(segment_ids, order, axis=1)
-                            sub_seg = mx.where(sub_mask, g_seg, mx.array(-1, dtype=segment_ids.dtype))
-                        else:
-                            sub_seg = mx.where(
-                                sub_mask,
-                                mx.zeros((batch_n, cap), dtype=mx.int32),
-                                mx.full((batch_n, cap), -1, dtype=mx.int32),
+        # Trailing static-capacity pad segments make full-row `row_single_doc`
+        # top-k eligibility depend on future chunk counts, so disable top-k across
+        # the whole padded/MoD forward (prelude, all loops, and coda).
+        disable_topk_all = mod_loop_capacity is not None or (mod_single_doc and segment_ids is not None)
+        outer_tk_tok = _path_disable_topk.set(True) if disable_topk_all else None
+        try:
+            # Prelude: one AttnRes segment (or sandwich stack).
+            x = self._run_block_stack(
+                self.blocks[:prelude_end],
+                x,
+                tokens,
+                segment_ids,
+                True,
+                checkpoint_scope == "all",
+                cond,
+                persist_memory=persist_memory,
+            )
+            if self.config.num_recurrent_layers:
+                streams = self.loop_hc.expand(x)
+                cache_token = _effective_weight_cache.set({}) if self.reuse_recurrent_weights and loops > 1 else None
+                quantized_token = _recurrent_quantized_matmul.set(self.recurrent_quantized_matmul)
+                prev_active: mx.array | None = None
+                prev_requested: mx.array | None = None
+                soft_gate: mx.array | None = mod_soft_gate
+                mod_ratio_terms: list[mx.array] = []
+                mod_overflow_terms: list[mx.array] = []
+                mod_active_terms: list[mx.array] = []
+                mod_effective_masks: list[mx.array] = []
+                try:
+                    for loop_index in range(loops):
+                        if (
+                            loop_index > 0
+                            and mod_loop_capacity is not None
+                            and loop_gate is not None
+                        ):
+                            batch_n, seq_m = streams.shape[0], streams.shape[1]
+                            valid_mask = (
+                                mod_valid_mask.astype(mx.bool_)
+                                if mod_valid_mask is not None
+                                else mx.ones((batch_n, seq_m), dtype=mx.bool_)
                             )
-                        sub_tokens = None if tokens is None else mx.take_along_axis(tokens, order, axis=1)
+                            g_r = loop_gate[:, :, loop_index].astype(mx.float32)
+                            s_r = (
+                                soft_gate[:, :, loop_index].astype(mx.float32)
+                                if soft_gate is not None
+                                else g_r
+                            )
+                            if prev_active is None:
+                                prev_active = valid_mask
+                            if prev_requested is None:
+                                prev_requested = valid_mask
+                            # Execution nesting: only chunks that actually executed loop r-1
+                            # remain eligible for loop r (overflowed chunks cannot re-enter).
+                            eligible_r = mx.stop_gradient(prev_active & (g_r >= mod_loop_threshold))
+                            # Demand for load-balancing ratio loss tracks unconstrained routing demand.
+                            demand_r = mx.stop_gradient(prev_requested & (g_r >= mod_loop_threshold))
+                            prev_requested = demand_r
 
-                        sub_x, post, residual = self.loop_hc.project_in(sub_streams)
-                        pw_tok = _path_pointwise_mode.set(True) if identity_path_gate else None
-                        tg_tok = _path_token_gate.set(sub_g) if identity_path_gate else None
+                            raw_target = float(mod_loop_capacity) ** loop_index
+                            valid_f = valid_mask.astype(mx.float32)
+                            denom = mx.maximum(mx.sum(valid_f), mx.array(1.0, dtype=mx.float32))
+                            f_r = mx.stop_gradient(mx.sum(demand_r.astype(mx.float32) * valid_f) / denom)
+                            mod_active_terms.append(f_r)
+                            if raw_target >= 1.0:
+                                # Endpoint capacity=1.0: never truncate chunks and skip singular ratio loss.
+                                mod_ratio_terms.append(mx.array(0.0, dtype=mx.float32))
+                            else:
+                                target_c = min(max(raw_target, 1e-3), 1.0 - 1e-3)
+                                g_mean_r = mx.sum(s_r * valid_f) / denom
+                                inv_c = 1.0 / target_c
+                                ratio_r = (inv_c / max(inv_c - 1.0, 1e-6)) * (
+                                    (inv_c - 1.0) * f_r * g_mean_r + (1.0 - f_r) * (1.0 - g_mean_r)
+                                )
+                                mod_ratio_terms.append(ratio_r)
+
+                            if mod_static_capacity:
+                                if raw_target >= 1.0:
+                                    cap = seq_m
+                                else:
+                                    raw_cap = max(1, math.ceil(seq_m * raw_target))
+                                    align = max(1, int(mod_capacity_align))
+                                    cap = min(seq_m, ((raw_cap + align - 1) // align) * align)
+                            else:
+                                max_c = int(mx.max(mx.sum(eligible_r.astype(mx.int32), axis=1)).item())
+                                if max_c == 0:
+                                    prev_active = eligible_r
+                                    mod_overflow_terms.append(mx.array(0.0, dtype=mx.float32))
+                                    mod_effective_masks.append(eligible_r)
+                                    continue
+                                cap = max_c
+
+                            raw_pos = mx.cumsum(eligible_r.astype(mx.int32), axis=1) - 1
+                            effective_a = mx.stop_gradient(eligible_r & (raw_pos < cap))
+                            prev_active = effective_a
+                            mod_effective_masks.append(effective_a)
+
+                            req_counts = mx.sum(eligible_r.astype(mx.int32), axis=1)
+                            eff_counts = mx.sum(effective_a.astype(mx.int32), axis=1)
+                            dropped = mx.sum((req_counts - eff_counts).astype(mx.float32))
+                            req_tot = mx.maximum(
+                                mx.sum(req_counts.astype(mx.float32)), mx.array(1.0, dtype=mx.float32)
+                            )
+                            mod_overflow_terms.append(mx.stop_gradient(dropped / req_tot))
+
+                            positions = mx.arange(seq_m, dtype=mx.int32)[None, :]
+                            slots = mx.where(effective_a, raw_pos, cap)
+                            row_idx = mx.arange(batch_n, dtype=mx.int32)[:, None]
+                            table = mx.zeros((batch_n, cap + 1), dtype=mx.int32)
+                            order = mx.stop_gradient(
+                                table.at[row_idx, slots].add(mx.where(effective_a, positions, 0))[:, :cap]
+                            )
+                            sub_mask = mx.arange(cap, dtype=mx.int32)[None, :] < eff_counts[:, None]
+                            sub_streams = mx.take_along_axis(streams, order[:, :, None, None], axis=1)
+                            sub_streams = mx.where(sub_mask[:, :, None, None], sub_streams, 0.0)
+                            sub_g = mx.take_along_axis(g_r, order, axis=1)
+                            sub_g = mx.where(sub_mask, sub_g, 0.0)
+                            if segment_ids is not None:
+                                g_seg = mx.take_along_axis(segment_ids, order, axis=1)
+                                sub_seg = mx.where(sub_mask, g_seg, mx.array(-1, dtype=segment_ids.dtype))
+                            else:
+                                sub_seg = mx.where(
+                                    sub_mask,
+                                    mx.zeros((batch_n, cap), dtype=mx.int32),
+                                    mx.full((batch_n, cap), -1, dtype=mx.int32),
+                                )
+                            sub_tokens = None if tokens is None else mx.take_along_axis(tokens, order, axis=1)
+
+                            sub_x, post, residual = self.loop_hc.project_in(sub_streams)
+                            pw_tok = _path_pointwise_mode.set(True) if identity_path_gate else None
+                            tg_tok = _path_token_gate.set(sub_g) if identity_path_gate else None
+                            try:
+                                sub_x = self._run_block_stack(
+                                    self.blocks[prelude_end:recurrent_end],
+                                    sub_x,
+                                    sub_tokens,
+                                    sub_seg,
+                                    loop_index == loops - 1,
+                                    checkpoint_scope in ("recurrent", "all"),
+                                    cond,
+                                    persist_memory=persist_memory,
+                                )
+                            finally:
+                                if pw_tok is not None:
+                                    _path_pointwise_mode.reset(pw_tok)
+                                if tg_tok is not None:
+                                    _path_token_gate.reset(tg_tok)
+                            embedding_index = min(loop_index, 63)
+                            sub_out = sub_x + self.loop_hc.loop_embed.weight[embedding_index].astype(sub_x.dtype)
+                            sub_next = self.loop_hc.write_back(sub_streams, sub_out, post, residual)
+                            sub_delta = sub_g[:, :, None, None].astype(sub_streams.dtype) * (sub_next - sub_streams)
+                            sub_delta = mx.where(sub_mask[:, :, None, None], sub_delta, 0.0)
+                            safe_pos = mx.stop_gradient(mx.clip(raw_pos, 0, cap - 1))
+                            unpacked_delta = mx.take_along_axis(sub_delta, safe_pos[:, :, None, None], axis=1)
+                            streams = mx.where(effective_a[:, :, None, None], streams + unpacked_delta, streams)
+                            continue
+
+                        # Reset AttnRes history each Hyperloop iteration (HC owns cross-loop mix).
+                        x, post, residual = self.loop_hc.project_in(streams)
+                        use_id_gate = identity_path_gate and loop_index > 0 and loop_gate is not None
+                        pw_tok = _path_pointwise_mode.set(True) if use_id_gate else None
+                        tg_tok = _path_token_gate.set(loop_gate[:, :, loop_index]) if use_id_gate else None
                         try:
-                            sub_x = self._run_block_stack(
+                            x = self._run_block_stack(
                                 self.blocks[prelude_end:recurrent_end],
-                                sub_x,
-                                sub_tokens,
-                                sub_seg,
+                                x,
+                                tokens,
+                                segment_ids,
                                 loop_index == loops - 1,
                                 checkpoint_scope in ("recurrent", "all"),
                                 cond,
@@ -3858,67 +4030,44 @@ class MLXBitNet(nn.Module):
                             if tg_tok is not None:
                                 _path_token_gate.reset(tg_tok)
                         embedding_index = min(loop_index, 63)
-                        sub_out = sub_x + self.loop_hc.loop_embed.weight[embedding_index].astype(sub_x.dtype)
-                        sub_next = self.loop_hc.write_back(sub_streams, sub_out, post, residual)
-                        sub_delta = sub_g[:, :, None, None].astype(sub_streams.dtype) * (sub_next - sub_streams)
-                        sub_delta = mx.where(sub_mask[:, :, None, None], sub_delta, 0.0)
-                        safe_pos = mx.stop_gradient(mx.clip(raw_pos, 0, cap - 1))
-                        unpacked_delta = mx.take_along_axis(sub_delta, safe_pos[:, :, None, None], axis=1)
-                        streams = mx.where(effective_a[:, :, None, None], streams + unpacked_delta, streams)
-                        continue
-
-                    # Reset AttnRes history each Hyperloop iteration (HC owns cross-loop mix).
-                    x, post, residual = self.loop_hc.project_in(streams)
-                    use_id_gate = identity_path_gate and loop_index > 0 and loop_gate is not None
-                    pw_tok = _path_pointwise_mode.set(True) if use_id_gate else None
-                    tg_tok = _path_token_gate.set(loop_gate[:, :, loop_index]) if use_id_gate else None
-                    try:
-                        x = self._run_block_stack(
-                            self.blocks[prelude_end:recurrent_end],
-                            x,
-                            tokens,
-                            segment_ids,
-                            loop_index == loops - 1,
-                            checkpoint_scope in ("recurrent", "all"),
-                            cond,
-                            persist_memory=persist_memory,
-                        )
-                    finally:
-                        if pw_tok is not None:
-                            _path_pointwise_mode.reset(pw_tok)
-                        if tg_tok is not None:
-                            _path_token_gate.reset(tg_tok)
-                    embedding_index = min(loop_index, 63)
-                    output = x + self.loop_hc.loop_embed.weight[embedding_index].astype(x.dtype)
-                    next_streams = self.loop_hc.write_back(streams, output, post, residual)
-                    if loop_gate is not None and (loop_index > 0 or loop_gate_fn is None):
-                        g = loop_gate[:, :, loop_index : loop_index + 1, None].astype(streams.dtype)
-                        streams = streams + g * (next_streams - streams)
-                    else:
-                        streams = next_streams
-                    if loop_index == 0 and loop_gate_fn is not None:
-                        loop_gate = loop_gate_fn(self.loop_hc.fold(streams))
-            finally:
-                if cache_token is not None:
-                    _effective_weight_cache.reset(cache_token)
-                _recurrent_quantized_matmul.reset(quantized_token)
-            if mod_aux_out is not None and mod_ratio_terms:
-                mod_aux_out["ratio_loss"] = sum(mod_ratio_terms) / float(len(mod_ratio_terms))
-                mod_aux_out["overflow_fraction"] = sum(mod_overflow_terms) / float(len(mod_overflow_terms))
-                mod_aux_out["active_fraction"] = sum(mod_active_terms) / float(len(mod_active_terms))
-            x = self.loop_hc.fold(streams)
-        # Coda: fresh AttnRes segment after HC fold.
-        x = self._run_block_stack(
-            self.blocks[recurrent_end:],
-            x,
-            tokens,
-            segment_ids,
-            True,
-            checkpoint_scope == "all",
-            cond,
-            persist_memory=persist_memory,
-        )
-        return self.norm(x)
+                        output = x + self.loop_hc.loop_embed.weight[embedding_index].astype(x.dtype)
+                        next_streams = self.loop_hc.write_back(streams, output, post, residual)
+                        if loop_gate is not None and (loop_index > 0 or loop_gate_fn is None):
+                            g = loop_gate[:, :, loop_index : loop_index + 1, None].astype(streams.dtype)
+                            streams = streams + g * (next_streams - streams)
+                        else:
+                            streams = next_streams
+                        if loop_index == 0 and loop_gate_fn is not None:
+                            gate_res = loop_gate_fn(self.loop_hc.fold(streams))
+                            if isinstance(gate_res, tuple):
+                                loop_gate, soft_gate = gate_res
+                            else:
+                                loop_gate = gate_res
+                finally:
+                    if cache_token is not None:
+                        _effective_weight_cache.reset(cache_token)
+                    _recurrent_quantized_matmul.reset(quantized_token)
+                if mod_aux_out is not None and mod_ratio_terms:
+                    mod_aux_out["ratio_loss"] = sum(mod_ratio_terms) / float(len(mod_ratio_terms))
+                    mod_aux_out["overflow_fraction"] = sum(mod_overflow_terms) / float(len(mod_overflow_terms))
+                    mod_aux_out["active_fraction"] = sum(mod_active_terms) / float(len(mod_active_terms))
+                    mod_aux_out["effective_masks"] = mod_effective_masks
+                x = self.loop_hc.fold(streams)
+            # Coda: fresh AttnRes segment after HC fold.
+            x = self._run_block_stack(
+                self.blocks[recurrent_end:],
+                x,
+                tokens,
+                segment_ids,
+                True,
+                checkpoint_scope == "all",
+                cond,
+                persist_memory=persist_memory,
+            )
+            return self.norm(x)
+        finally:
+            if outer_tk_tok is not None:
+                _path_disable_topk.reset(outer_tk_tok)
 
     def _broadcast_sigma(self, sigma: mx.array, like: mx.array) -> mx.array:
         value = sigma.astype(like.dtype)

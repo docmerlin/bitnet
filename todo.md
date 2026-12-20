@@ -1095,21 +1095,23 @@ val BPB 8.29 → 4.00, learned compression 2.02x → 3.42x (target 4.0x), stream
 - [x] **Nested MoD-Loop via prefix-sum chunk packing (#4: sparse training + inference loop parity).**
   Added `mod_loop_capacity` (e.g. `0.5`), `mod_loop_threshold` (`0.5`), and loop-0 hidden-state
   routing `hidden_loop_gate=True` (`loop_hidden_gate: Linear(main_dim, extra_loops)` conditioned
-  on loop-0 folded state `h_0`, routed to AdamW fallback in `HNetCMUD`) across `mlx_model.py`,
+  on loop-0 folded state `h_0`, routed to C-Lion fallback in `HNetCMUD`) across `mlx_model.py`,
   `hnet/mlx_main.py`, `hnet/mlx_model.py`, and `hnet/mlx_train.py`. In loops `r >= 1`, training
-  physically packs only active chunks (`g_r >= threshold`, monotonic across loops) into fixed
-  static capacity `align(ceil(M * cap^r))` via O(M) zero-sync prefix-sum gather + O(M) gather-unpack
-  (100% `mx.compile`-friendly, zero scatter-add, strictly causal) balanced by an H-Net-style
-  `mod_ratio_loss` (`--mod-ratio-loss-weight 0.03`). Inference (`prefill`/`step`) automatically
-  applies `mod_loop_threshold` so training and inference execute the identical active subsequence
-  (verified `< 1e-4` parity across multiple `path_window_size` Infini flushes for both
-  `identity_path_gate=True` and `False`, plus exact greedy streaming `generate()` match).
+  physically packs only active chunks (`g_r >= threshold`, monotonic effective nesting across
+  loops) into fixed static capacity `align(ceil(M * cap^r))` via O(M) zero-sync prefix-sum index
+  table (`.at[].add` on int32 indices) + gather-based float unpack (100% `mx.compile`-friendly,
+  strictly causal), balanced by an H-Net-style `mod_ratio_loss` over smooth unclipped sigmoid
+  surrogates (`--mod-ratio-loss-weight 0.03`). Inference (`prefill`/`step`, `batch_size=1`)
+  automatically applies `mod_loop_threshold`, matching training `< 1e-4` in FP32 (and `< 1e-2` in
+  BF16) across multiple `path_window_size` Infini flushes whenever thresholds/packing match and
+  there is no static capacity overflow (verified for both `identity_path_gate=True` and `False`,
+  plus exact greedy streaming `generate()` match).
   Controlled 4-arm A/B (M1 Max, BF16, 150 steps, `B=4, L=512`, seed 42, `README.md` val):
-  - `R=2`: Dense `#2` `15,888 B/s` (`20.35s`, `0.75 GiB`, `4.383 bpb`) → MoD-Loop `#4` (`cap=0.5`, `h0-gate`):
-    **`19,115 B/s`** (**+20.3%**), **`16.48s`**, **`0.66 GiB`** (**-12%**), `4.404 bpb`, `gate=0.499`, `ovf=2.1%`
-  - `R=4`: Dense `#2` `11,696 B/s` (`26.95s`, `1.01 GiB`, `4.352 bpb`) → MoD-Loop `#4` (`cap=0.5`, `h0-gate`):
-    **`17,051 B/s`** (**+45.8%**, faster than dense `R=2`!), **`18.61s`**, **`0.74 GiB`** (**-27%**), `4.404 bpb`, `gate=0.431`, `ovf=5.2%`
-- [x] **Algebraic Identity-Transition PaTH (#2: zero train–inference mismatch for hard loop skipping).**
+  - `R=2`: Dense `#2` `15,871 B/s` (`19.73s`, `0.75 GiB`, `4.357 bpb`) → MoD-Loop `#4` (`cap=0.5`, `h0-gate`):
+    **`19,238 B/s`** (**+21.2%**), **`16.29s`**, **`0.66 GiB`** (**-12%**), `4.399 bpb`, `gate=0.500`, `ovf=2.0%`
+  - `R=4`: Dense `#2` `10,569 B/s` (`29.38s`, `1.01 GiB`, `4.414 bpb`) → MoD-Loop `#4` (`cap=0.5`, `h0-gate`):
+    **`17,573 B/s`** (**+66.3%**, faster than dense `R=2`!), **`17.71s`**, **`0.74 GiB`** (**-27%**), **`4.356 bpb`**, `gate=0.455`, `ovf=2.1%`
+- [x] **Algebraic Identity-Transition PaTH (#2: zero train–inference mismatch within a PaTH window).**
   In loops `r >= 1` (`identity_path_gate=True`, `hard_concrete_gate=True`, default on in
   `MLXBitNetMainNetwork` / `build_bitloom`), driving a chunk's stretched hard-sigmoid monotonic
   gate `g_{m,r} -> 0.0` collapses all 6 stateful PaTH-FoX + Infini + Hyperloop transitions to

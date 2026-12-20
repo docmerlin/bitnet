@@ -381,7 +381,7 @@ class MLXHNetStage(nn.Module):
         use_static_capacity: bool = True,
         num_loops: int | None = None,
         capacity_factor_override: float | None = None,
-    ) -> tuple[mx.array, list[MLXStageMetrics], mx.array | None]:
+    ) -> tuple[mx.array, list[MLXStageMetrics], mx.array | None, mx.array | None, mx.array | None]:
         enc = self.encoder(hidden, attention_mask=attention_mask)
         routing = self.router(enc, attention_mask=attention_mask)
 

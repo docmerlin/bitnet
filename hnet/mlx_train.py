@@ -167,6 +167,16 @@ class MLXHNetTrainer:
             float(self.optimizer.fallback_learning_rate),
         ]
         inner_main = self.model.inner_main_network
+        if (
+            self.config.compile_step
+            and hasattr(inner_main, "main_config")
+            and getattr(inner_main.main_config, "use_rfmoe", False)
+            and getattr(inner_main.main_config, "rfmoe_backend", "auto") != "metal"
+        ):
+            raise ValueError(
+                "compiled RFMoE training requires rfmoe_backend='metal' "
+                f"(got {inner_main.main_config.rfmoe_backend!r}, which syncs to CPU)"
+            )
         self._max_loops = (
             int(inner_main.main_config.num_loops)
             if hasattr(inner_main, "main_config")
@@ -519,11 +529,16 @@ class MLXHNetTrainer:
                     if metrics.get("overflow_fraction", 0.0) > 0.0
                     else ""
                 )
+                mod_ovf_str = (
+                    f" mod_ovf={metrics['mod_overflow_fraction'] * 100:.1f}%"
+                    if metrics.get("mod_overflow_fraction", 0.0) > 0.0
+                    else ""
+                )
                 log_fn(
                     f"step {step_index + 1}/{self.config.steps} | "
                     f"loss={metrics['loss']:.4f} (ce={metrics['ce_loss']:.4f}, "
                     f"ratio={metrics['ratio_loss']:.4f}) | "
-                    f"comp={metrics['compression_ratio']:.2f}x{ovf_str} | "
+                    f"comp={metrics['compression_ratio']:.2f}x{ovf_str}{mod_ovf_str} | "
                     f"B/s={metrics['bytes_per_second']:.0f}"
                 )
         return history
@@ -686,6 +701,7 @@ def main() -> None:
             block_size=args.bitnet_block_size,
             path_window_size=args.bitnet_path_window,
             use_rfmoe=args.bitnet_rfmoe,
+            **({"rfmoe_backend": "metal"} if args.bitnet_rfmoe and not args.no_compile else {}),
         )
         main_network = MLXBitNetMainNetwork(
             cfg,
