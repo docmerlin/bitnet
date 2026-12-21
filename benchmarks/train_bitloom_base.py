@@ -298,9 +298,10 @@ def main() -> None:
     parser.add_argument("--seq-len", type=int, default=1024)
     parser.add_argument("--n-layers-main", type=int, default=6)
     parser.add_argument("--num-loops", type=int, default=4)
-    parser.add_argument("--lr", type=float, default=2e-3)
-    parser.add_argument("--fallback-lr", type=float, default=4e-4)
-    parser.add_argument("--warmup-steps", type=int, default=400)
+    parser.add_argument("--lr", type=float, default=8e-4)
+    parser.add_argument("--fallback-lr", type=float, default=3e-4)
+    parser.add_argument("--weight-decay", type=float, default=0.05)
+    parser.add_argument("--warmup-steps", type=int, default=500)
     parser.add_argument("--log-every", type=int, default=100)
     parser.add_argument("--eval-every", type=int, default=1000)
     parser.add_argument("--seed", type=int, default=42)
@@ -370,7 +371,7 @@ def main() -> None:
         batch_size=args.batch_size,
         learning_rate=args.lr,
         fallback_learning_rate=args.fallback_lr,
-        weight_decay=0.01,
+        weight_decay=args.weight_decay,
         warmup_steps=args.warmup_steps,
         grad_clip=1.0,
         mud_eight_bit=True,
@@ -516,12 +517,17 @@ def main() -> None:
             is_best = v["overall_bpb"] < best_val_bpb
             if is_best:
                 best_val_bpb = v["overall_bpb"]
+            max_w = max(
+                float(mx.max(mx.abs(v.astype(mx.float32))).item())
+                for _, v in tree_flatten(model.parameters())
+                if v.size > 0
+            )
             print(
                 f"  >>> EVAL step {step_num:5d} ({mb_seen:6.2f} MB) | "
                 f"VAL={v['overall_bpb']:.3f}{'*' if is_best else ' '} "
                 f"(T={d['text']['bpb']:.3f} M={d['math']['bpb']:.3f} C={d['code']['bpb']:.3f}) | "
                 f"early={v['early_bpb']:.3f} late={v['late_bpb']:.3f} (gain={v['context_gain_bpb']:+.3f}) | "
-                f"comp={v['overall_total_comp']:.2f}x ({sc})",
+                f"comp={v['overall_total_comp']:.2f}x ({sc}) | max_w={max_w:.2f}",
                 flush=True,
             )
 
