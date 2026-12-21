@@ -9,9 +9,16 @@ import pytest
 from blt.mlx_data import ByteCorpus, write_byte_corpus
 from hnet.config import TernaryHNetConfig
 from hnet.mlx_generate import generate
-from hnet.mlx_main import MLXBitNetMainNetwork, build_bitloom, build_hnet_bitnet, main_config_for
+from hnet.mlx_main import MLXBitNetMainNetwork, bitloom_config, build_bitloom, build_hnet_bitnet, main_config_for
 from hnet.mlx_model import MLXTernaryHNetModel
-from hnet.mlx_train import HNetCMUD, HNetTrainingConfig, MLXHNetTrainer, load_hnet_model
+from hnet.mlx_train import (
+    HNetCMUD,
+    HNetTrainingConfig,
+    MLXHNetTrainer,
+    _build_cli_parser,
+    _resolve_cli_configs,
+    load_hnet_model,
+)
 from mlx.utils import tree_flatten
 from mlx_model import MLXBitNet, MLXBitNetConfig
 
@@ -135,18 +142,27 @@ def test_padding_isolation_with_block_size_one() -> None:
     assert pad_norm == 0.0
 
 
-@pytest.mark.parametrize("stages", [1, 2])
+@pytest.mark.parametrize("stages", [1, 2, 3])
 @pytest.mark.parametrize("num_loops", [1, 2])
 def test_hnet_bitnet_forward_and_causality(stages: int, num_loops: int) -> None:
     if stages == 1:
         cfg = _hnet_cfg()
-    else:
+    elif stages == 2:
         cfg = _hnet_cfg(
             stage_dims=(32, 48, 64),
             encoder_layers=(1, 1),
             decoder_layers=(1, 1),
             target_ratios=(2.0, 2.0),
             mamba_head_dim=16,
+        )
+    else:
+        cfg = _hnet_cfg(
+            stage_dims=(32, 40, 48, 64),
+            encoder_layers=(1, 1, 1),
+            decoder_layers=(1, 1, 1),
+            target_ratios=(2.0, 2.0, 2.0),
+            mamba_head_dim=16,
+            capacity_factor=1.2,
         )
     mx.random.seed(11)
     main_cfg = main_config_for(cfg, num_loops=num_loops, path_window_size=64)
@@ -165,17 +181,26 @@ def test_hnet_bitnet_forward_and_causality(stages: int, num_loops: int) -> None:
     assert max_prefix_diff < 1e-4, f"causality violated: {max_prefix_diff}"
 
 
-@pytest.mark.parametrize("stages", [1, 2])
+@pytest.mark.parametrize("stages", [1, 2, 3])
 def test_hnet_bitnet_streaming_generate_matches_naive(stages: int) -> None:
     if stages == 1:
         cfg = _hnet_cfg()
-    else:
+    elif stages == 2:
         cfg = _hnet_cfg(
             stage_dims=(32, 48, 64),
             encoder_layers=(1, 1),
             decoder_layers=(1, 1),
             target_ratios=(2.0, 2.0),
             mamba_head_dim=16,
+        )
+    else:
+        cfg = _hnet_cfg(
+            stage_dims=(32, 40, 48, 64),
+            encoder_layers=(1, 1, 1),
+            decoder_layers=(1, 1, 1),
+            target_ratios=(2.0, 2.0, 2.0),
+            mamba_head_dim=16,
+            capacity_factor=1.2,
         )
     mx.random.seed(17)
     model = build_hnet_bitnet(cfg, main_config_for(cfg, num_loops=2, path_window_size=64))
@@ -1518,6 +1543,131 @@ def test_single_loop_compiled_decode_invoked_and_no_leaked_pins() -> None:
     bb_comp.disable_compiled_inference()
 
 
+def test_bitloom_default_is_three_stage_mod_loop() -> None:
+    """BitLoom default preset & zero-arg builder use 3-stage H-Net + 4-loop MoD-Loop."""
+    cfg3 = bitloom_config()
+    assert cfg3.num_stages == 3
+    assert cfg3.stage_dims == (256, 320, 384, 512)
+    assert cfg3.encoder_layers == (2, 1, 1)
+    assert cfg3.decoder_layers == (2, 1, 1)
+    assert cfg3.target_ratios == (2.5, 2.5, 2.5)
+    assert cfg3.capacity_factor == pytest.approx(1.2)
+    assert cfg3.capacity_align == 8
+
+    cfg2 = bitloom_config(num_stages=2)
+    assert cfg2.num_stages == 2
+    assert cfg2.target_ratios == (3.0, 3.0)
+    assert cfg2.capacity_factor == pytest.approx(1.25)
+
+    cfg1 = bitloom_config(num_stages=1)
+    assert cfg1.num_stages == 1
+    assert cfg1.target_ratios == (4.5,)
+
+    with pytest.raises(ValueError, match="num_stages must be one of"):
+        bitloom_config(num_stages=4)
+
+    # Zero-arg build_bitloom() creates the canonical 3-stage 4-loop MoD-Loop stack.
+    model = build_bitloom()
+    assert model.config.num_stages == 3
+    inner = model.inner_main_network
+    assert inner.main_config.num_loops == 4
+    assert inner.mod_loop_capacity == pytest.approx(0.5)
+    assert inner.hidden_loop_gate is True
+
+    # Explicit overrides on default builder must be respected.
+    dense_model = build_bitloom(mod_loop_capacity=None, hidden_loop_gate=False)
+    assert dense_model.config.num_stages == 3
+    assert dense_model.inner_main_network.mod_loop_capacity is None
+    assert dense_model.inner_main_network.hidden_loop_gate is False
 
 
+def test_three_stage_bitloom_compiled_train_and_reload(tmp_path) -> None:
+    """3-stage BitLoom with MoD-Loop compiles, logs cumulative compression, and reloads."""
+    cfg = bitloom_config(
+        num_stages=3,
+        stage_dims=(32, 40, 48, 64),
+        encoder_layers=(1, 1, 1),
+        decoder_layers=(1, 1, 1),
+        target_ratios=(2.0, 2.0, 2.0),
+        mamba_d_state=8,
+        mamba_head_dim=16,
+        mamba_chunk_size=16,
+        n_layers_main=3,
+        n_heads_main=4,
+        ffn_multiplier_main=2.0,
+    )
+    main_cfg = main_config_for(cfg, num_loops=3, path_window_size=64)
+    mx.random.seed(311)
+    model = build_bitloom(
+        cfg,
+        main_cfg,
+        mod_loop_capacity=0.5,
+        hidden_loop_gate=True,
+    )
+    mx.eval(model.parameters())
+
+    raw = (b"def fibonacci(n):\n    return n if n < 2 else fibonacci(n-1) + fibonacci(n-2)\n" * 64)
+    corpus_path = write_byte_corpus(tmp_path / "code.txt", raw)
+    corpus = ByteCorpus([corpus_path], seq_len=128, offset=cfg.offset)
+    trainer = MLXHNetTrainer(
+        model,
+        corpus,
+        HNetTrainingConfig(
+            steps=3,
+            batch_size=2,
+            compile_step=True,
+            seed=7,
+            log_every=10,
+        ),
+    )
+    history = trainer.train(log_fn=lambda _: None)
+    assert len(history) == 3
+    for row in history:
+        assert np.isfinite(row["loss"])
+        assert np.isfinite(row["ce_loss"])
+        # Cumulative 3-stage compression should exceed single-stage baseline (~2x).
+        assert row["compression_ratio"] > 2.0
+
+    ckpt = trainer.save(tmp_path / "ckpt_3s")
+    reloaded = load_hnet_model(ckpt, dtype=mx.float32)
+    assert reloaded.config.num_stages == 3
+    assert reloaded.inner_main_network.mod_loop_capacity == pytest.approx(0.5)
+    assert reloaded.inner_main_network.hidden_loop_gate is True
+
+    probe = _tokens(1, 64, seed=13)
+    y1 = model(probe, use_static_capacity=False).logits
+    y2 = reloaded(probe, use_static_capacity=False).logits
+    mx.eval(y1, y2)
+    assert float(mx.max(mx.abs(y1 - y2)).item()) < 1e-4
+
+
+def test_hnet_train_cli_defaults_bitnet_vs_transformer() -> None:
+    """CLI defaults --main-backend bitnet to 3-stage + MoD-Loop while preserving transformer 1-stage."""
+    parser = _build_cli_parser()
+
+    args_bitnet = parser.parse_args(["--corpus", "dummy.txt", "--main-backend", "bitnet"])
+    cfg_b, seq_b, opts_b = _resolve_cli_configs(args_bitnet)
+    assert cfg_b.num_stages == 3
+    assert cfg_b.target_ratios == (2.5, 2.5, 2.5)
+    assert cfg_b.capacity_factor == pytest.approx(1.2)
+    assert seq_b == 1024
+    assert opts_b == {"bitnet_loops": 4, "mod_loop_capacity": 0.5, "hidden_loop_gate": True}
+
+    args_2s = parser.parse_args([
+        "--corpus", "dummy.txt", "--main-backend", "bitnet", "--bitloom-stages", "2", "--no-mod-loop"
+    ])
+    cfg_2, seq_2, opts_2 = _resolve_cli_configs(args_2s)
+    assert cfg_2.num_stages == 2
+    assert cfg_2.target_ratios == (3.0, 3.0)
+    assert cfg_2.capacity_factor == pytest.approx(1.25)
+    assert seq_2 == 1024
+    assert opts_2 == {"bitnet_loops": 4, "mod_loop_capacity": None, "hidden_loop_gate": False}
+
+    args_xfmr = parser.parse_args(["--corpus", "dummy.txt", "--main-backend", "transformer"])
+    cfg_x, seq_x, opts_x = _resolve_cli_configs(args_xfmr)
+    assert cfg_x.num_stages == 1
+    assert cfg_x.target_ratios == (4.5,)
+    assert cfg_x.capacity_factor == pytest.approx(1.5)
+    assert seq_x == 512
+    assert opts_x == {"bitnet_loops": 1, "mod_loop_capacity": None, "hidden_loop_gate": False}
 

@@ -238,9 +238,12 @@ class MLXHNetTrainer:
                 total = total + self.config.mtp_loss_coef * mtp_loss
 
             stage0 = output.stage_metrics[0]
-            comp_ratio = stage0.compression_ratio
-            b_frac = stage0.boundary_fraction
+            comp_ratio = mx.array(1.0, dtype=mx.float32)
             overflow_frac = stage0.overflow_fraction
+            for sm in output.stage_metrics:
+                comp_ratio = comp_ratio * sm.compression_ratio
+                overflow_frac = mx.maximum(overflow_frac, sm.overflow_fraction)
+            b_frac = stage0.boundary_fraction
             max_b_count = stage0.max_boundary_count
             return total, (
                 ce_loss,
@@ -632,20 +635,21 @@ def load_hnet_model(directory: str | Path, *, dtype=mx.bfloat16) -> MLXTernaryHN
     return model
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Train a ternary H-Net byte-level model on MLX.")
+def _build_cli_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Train a ternary H-Net / BitLoom byte-level model on MLX.")
     parser.add_argument("--corpus", type=str, nargs="+", required=True, help="Raw byte file(s)")
-    parser.add_argument("--seq-len", type=int, default=512)
+    parser.add_argument("--seq-len", type=int, default=None, help="Sequence length (default: 1024 for bitnet, 512 for transformer)")
     parser.add_argument("--steps", type=int, default=200)
     parser.add_argument("--batch-size", type=int, default=4)
-    parser.add_argument("--stage-dims", type=int, nargs="+", default=[256, 512])
-    parser.add_argument("--encoder-layers", type=int, nargs="+", default=[4])
-    parser.add_argument("--decoder-layers", type=int, nargs="+", default=[4])
-    parser.add_argument("--target-ratios", type=float, nargs="+", default=[4.5])
+    parser.add_argument("--bitloom-stages", type=int, choices=(1, 2, 3), default=3, help="Default H-Net stage count for --main-backend bitnet (default: 3)")
+    parser.add_argument("--stage-dims", type=int, nargs="+", default=None)
+    parser.add_argument("--encoder-layers", type=int, nargs="+", default=None)
+    parser.add_argument("--decoder-layers", type=int, nargs="+", default=None)
+    parser.add_argument("--target-ratios", type=float, nargs="+", default=None)
     parser.add_argument("--n-layers-main", type=int, default=8)
     parser.add_argument("--n-heads-main", type=int, default=8)
     parser.add_argument("--main-backend", choices=("transformer", "bitnet"), default="transformer")
-    parser.add_argument("--bitnet-loops", type=int, default=1)
+    parser.add_argument("--bitnet-loops", type=int, default=None, help="Recurrent loops for BitNet core (default: 4 for bitnet)")
     parser.add_argument("--bitnet-min-loops", type=int, default=None)
     parser.add_argument("--bitnet-loop-curriculum-ratio", type=float, default=0.0)
     parser.add_argument("--bitnet-block-size", type=int, default=1)
@@ -658,13 +662,15 @@ def main() -> None:
     parser.add_argument("--no-identity-path-gate", action="store_true")
     parser.add_argument("--no-hard-concrete-gate", action="store_true")
     parser.add_argument("--gate-temperature", type=float, default=1.0)
-    parser.add_argument("--mod-loop-capacity", type=float, default=None)
+    parser.add_argument("--mod-loop-capacity", type=float, default=None, help="MoD-Loop capacity per extra loop (default: 0.5 for bitnet)")
+    parser.add_argument("--no-mod-loop", action="store_true", help="Disable MoD-Loop sparse packing for --main-backend bitnet")
     parser.add_argument("--mod-loop-threshold", type=float, default=0.5)
-    parser.add_argument("--hidden-loop-gate", action="store_true")
+    parser.add_argument("--hidden-loop-gate", action="store_true", default=None)
+    parser.add_argument("--no-hidden-loop-gate", action="store_true", help="Disable loop-0 hidden-state routing gate")
     parser.add_argument("--mod-ratio-loss-weight", type=float, default=0.03)
     parser.add_argument("--loop-gate-coef", type=float, default=0.0)
     parser.add_argument("--loop-gate-warmup-steps", type=int, default=0)
-    parser.add_argument("--capacity-factor", type=float, default=1.5)
+    parser.add_argument("--capacity-factor", type=float, default=None)
     parser.add_argument("--capacity-anneal-factor", type=float, default=None)
     parser.add_argument("--capacity-anneal-after", type=float, default=0.25)
     parser.add_argument("--capacity-buckets", type=float, nargs="+", default=None)
@@ -678,18 +684,63 @@ def main() -> None:
     parser.add_argument("--lr", type=float, default=2e-3)
     parser.add_argument("--save-dir", type=str, default=None)
     parser.add_argument("--no-compile", action="store_true")
-    args = parser.parse_args()
+    return parser
+
+
+def _resolve_cli_configs(args: argparse.Namespace) -> tuple[TernaryHNetConfig, int, dict]:
+    """Resolve H-Net config, seq_len, and BitLoom main-network options from CLI args.
+
+    ``--main-backend bitnet`` defaults to BitLoom's 3-stage hierarchy + 4-loop
+    MoD-Loop (``--bitloom-stages 3``, ``target_ratios=(2.5, 2.5, 2.5)``,
+    ``capacity_factor=1.2``, ``seq_len=1024``, ``mod_loop_capacity=0.5``,
+    ``hidden_loop_gate=True``), while ``--main-backend transformer`` preserves
+    the 1-stage H-Net defaults. Any explicitly passed flag overrides the preset.
+    """
+    if args.main_backend == "bitnet":
+        from hnet.mlx_main import bitloom_config
+
+        base_cfg = bitloom_config(num_stages=args.bitloom_stages)
+        seq_len = 1024 if args.seq_len is None else int(args.seq_len)
+        bitnet_loops = 4 if args.bitnet_loops is None else int(args.bitnet_loops)
+        if args.no_mod_loop:
+            mod_cap = None
+        else:
+            mod_cap = 0.5 if args.mod_loop_capacity is None else float(args.mod_loop_capacity)
+        if args.no_hidden_loop_gate:
+            hidden_gate = False
+        elif args.hidden_loop_gate is True:
+            hidden_gate = True
+        else:
+            hidden_gate = mod_cap is not None
+    else:
+        base_cfg = TernaryHNetConfig()
+        seq_len = 512 if args.seq_len is None else int(args.seq_len)
+        bitnet_loops = 1 if args.bitnet_loops is None else int(args.bitnet_loops)
+        mod_cap = None if args.no_mod_loop else args.mod_loop_capacity
+        hidden_gate = False if args.no_hidden_loop_gate else bool(args.hidden_loop_gate)
 
     cfg = TernaryHNetConfig(
-        stage_dims=tuple(args.stage_dims),
-        encoder_layers=tuple(args.encoder_layers),
-        decoder_layers=tuple(args.decoder_layers),
-        target_ratios=tuple(args.target_ratios),
+        stage_dims=tuple(args.stage_dims) if args.stage_dims is not None else base_cfg.stage_dims,
+        encoder_layers=tuple(args.encoder_layers) if args.encoder_layers is not None else base_cfg.encoder_layers,
+        decoder_layers=tuple(args.decoder_layers) if args.decoder_layers is not None else base_cfg.decoder_layers,
+        target_ratios=tuple(args.target_ratios) if args.target_ratios is not None else base_cfg.target_ratios,
         n_layers_main=args.n_layers_main,
         n_heads_main=args.n_heads_main,
-        capacity_factor=args.capacity_factor,
+        capacity_factor=args.capacity_factor if args.capacity_factor is not None else base_cfg.capacity_factor,
+        capacity_align=base_cfg.capacity_align,
         mixer=args.mixer,
     )
+    bitloom_opts = {
+        "bitnet_loops": bitnet_loops,
+        "mod_loop_capacity": mod_cap,
+        "hidden_loop_gate": hidden_gate,
+    }
+    return cfg, seq_len, bitloom_opts
+
+
+def main() -> None:
+    args = _build_cli_parser().parse_args()
+    cfg, seq_len, bitloom_opts = _resolve_cli_configs(args)
     dtype = {"bfloat16": mx.bfloat16, "float16": mx.float16, "float32": mx.float32}[args.dtype]
     main_network = None
     if args.main_backend == "bitnet":
@@ -697,7 +748,7 @@ def main() -> None:
 
         main_cfg = main_config_for(
             cfg,
-            num_loops=args.bitnet_loops,
+            num_loops=bitloom_opts["bitnet_loops"],
             block_size=args.bitnet_block_size,
             path_window_size=args.bitnet_path_window,
             use_rfmoe=args.bitnet_rfmoe,
@@ -713,15 +764,15 @@ def main() -> None:
             identity_path_gate=not args.no_identity_path_gate,
             hard_concrete_gate=not args.no_hard_concrete_gate,
             gate_temperature=args.gate_temperature,
-            mod_loop_capacity=args.mod_loop_capacity,
+            mod_loop_capacity=bitloom_opts["mod_loop_capacity"],
             mod_loop_threshold=args.mod_loop_threshold,
-            hidden_loop_gate=args.hidden_loop_gate,
+            hidden_loop_gate=bitloom_opts["hidden_loop_gate"],
         )
     model = MLXTernaryHNetModel(cfg, main_network=main_network)
     model.set_dtype(dtype)
     mx.eval(model.parameters())
 
-    corpus = ByteCorpus(args.corpus, seq_len=args.seq_len, offset=cfg.offset)
+    corpus = ByteCorpus(args.corpus, seq_len=seq_len, offset=cfg.offset)
     train_cfg = HNetTrainingConfig(
         steps=args.steps,
         batch_size=args.batch_size,

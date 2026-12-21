@@ -9,4 +9,14 @@ from hnet.config import TernaryHNetConfig
 
 __all__ = [
     "TernaryHNetConfig",
+    "bitloom_config",
+    "build_bitloom",
 ]
+
+
+def __getattr__(name: str):
+    if name in ("bitloom_config", "build_bitloom"):
+        from hnet import mlx_main
+
+        return getattr(mlx_main, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

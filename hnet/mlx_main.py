@@ -45,6 +45,52 @@ from mlx_model import MLXBitNet, MLXBitNetConfig, MLXInferenceCache
 
 _TORCH_FLOAT32_EPS = 1.1920928955078125e-07
 
+# Canonical BitLoom H-Net hierarchy presets (default: 3-stage, chosen from
+# 24.6 MB multi-domain Text/Math/Code long-horizon A/B: -0.006 bpb equal-bytes,
+# -0.048 bpb equal-wall-clock, +25% train speed, -7% memory, +44% streaming B/s
+# vs parameter-matched 2-stage).
+_BITLOOM_STAGE_PRESETS: dict[int, dict] = {
+    1: dict(
+        stage_dims=(256, 512),
+        encoder_layers=(4,),
+        decoder_layers=(4,),
+        target_ratios=(4.5,),
+        capacity_factor=1.5,
+        capacity_align=16,
+    ),
+    2: dict(
+        stage_dims=(256, 384, 512),
+        encoder_layers=(2, 1),
+        decoder_layers=(2, 1),
+        target_ratios=(3.0, 3.0),
+        capacity_factor=1.25,
+        capacity_align=8,
+    ),
+    3: dict(
+        stage_dims=(256, 320, 384, 512),
+        encoder_layers=(2, 1, 1),
+        decoder_layers=(2, 1, 1),
+        target_ratios=(2.5, 2.5, 2.5),
+        capacity_factor=1.2,
+        capacity_align=8,
+    ),
+}
+
+
+def bitloom_config(*, num_stages: int = 3, **overrides) -> TernaryHNetConfig:
+    """Return a :class:`TernaryHNetConfig` configured with BitLoom's default hierarchy.
+
+    Defaults to a **3-stage** Mamba-2 H-Net (``target_ratios=(2.5, 2.5, 2.5)`` →
+    ~15.6× cumulative compression, ``capacity_factor=1.2`` to avoid cubic static
+    padding inflation). Pass ``num_stages=2`` or ``num_stages=1`` (or explicit
+    ``TernaryHNetConfig`` keyword overrides) for shallower hierarchies.
+    """
+    if num_stages not in _BITLOOM_STAGE_PRESETS:
+        raise ValueError(f"num_stages must be one of {sorted(_BITLOOM_STAGE_PRESETS)}, got {num_stages}")
+    settings = dict(_BITLOOM_STAGE_PRESETS[num_stages])
+    settings.update(overrides)
+    return TernaryHNetConfig(**settings)
+
 
 def main_config_for(
     config: TernaryHNetConfig,
@@ -583,10 +629,14 @@ class MLXBitNetMainNetwork(nn.Module):
             self.backbone.disable_compiled_inference()
 
 
+_UNSET = object()
+
+
 def build_bitloom(
-    hnet_config: TernaryHNetConfig,
+    hnet_config: TernaryHNetConfig | None = None,
     main_config: MLXBitNetConfig | None = None,
     *,
+    num_stages: int = 3,
     backbone: MLXBitNet | None = None,
     checkpoint_activations: bool | str = False,
     recurrent_quantized_matmul: bool = False,
@@ -596,17 +646,42 @@ def build_bitloom(
     identity_path_gate: bool = True,
     hard_concrete_gate: bool = True,
     gate_temperature: float = 1.0,
-    mod_loop_capacity: float | None = None,
+    mod_loop_capacity: float | None | object = _UNSET,
     mod_loop_threshold: float = 0.5,
     mod_capacity_align: int = 8,
-    hidden_loop_gate: bool = False,
+    hidden_loop_gate: bool | object = _UNSET,
 ):
-    """Build a BitLoom model: H-Net dynamic chunking wrapping looped :class:`MLXBitNet`."""
+    """Build a BitLoom model: H-Net dynamic chunking wrapping looped :class:`MLXBitNet`.
+
+    When ``hnet_config`` is omitted, builds BitLoom's default **3-stage** H-Net
+    (:func:`bitloom_config`, ``target_ratios=(2.5, 2.5, 2.5)``, ``capacity_factor=1.2``).
+    When ``main_config`` and ``backbone`` are also omitted with no explicit
+    ``hnet_config``, defaults to a 4-loop MoD-Loop core (``num_loops=4``,
+    ``mod_loop_capacity=0.5``, ``hidden_loop_gate=True`` unless explicitly overridden).
+    """
     from hnet.mlx_model import MLXTernaryHNetModel
 
+    using_default_hnet = hnet_config is None
+    resolved_hnet = bitloom_config(num_stages=num_stages) if using_default_hnet else hnet_config
+    resolved_main = main_config
+    use_default_mod = using_default_hnet and resolved_main is None and backbone is None
+    if use_default_mod:
+        resolved_main = main_config_for(resolved_hnet, num_loops=4)
+
+    resolved_mod_cap = (
+        (0.5 if use_default_mod else None)
+        if mod_loop_capacity is _UNSET
+        else mod_loop_capacity
+    )
+    resolved_hidden_gate = (
+        bool(use_default_mod and resolved_mod_cap is not None)
+        if hidden_loop_gate is _UNSET
+        else bool(hidden_loop_gate)
+    )
+
     main_network = MLXBitNetMainNetwork(
-        hnet_config,
-        main_config,
+        resolved_hnet,
+        resolved_main,
         backbone=backbone,
         checkpoint_activations=checkpoint_activations,
         recurrent_quantized_matmul=recurrent_quantized_matmul,
@@ -616,12 +691,12 @@ def build_bitloom(
         identity_path_gate=identity_path_gate,
         hard_concrete_gate=hard_concrete_gate,
         gate_temperature=gate_temperature,
-        mod_loop_capacity=mod_loop_capacity,
+        mod_loop_capacity=resolved_mod_cap,
         mod_loop_threshold=mod_loop_threshold,
         mod_capacity_align=mod_capacity_align,
-        hidden_loop_gate=hidden_loop_gate,
+        hidden_loop_gate=resolved_hidden_gate,
     )
-    return MLXTernaryHNetModel(hnet_config, main_network=main_network)
+    return MLXTernaryHNetModel(resolved_hnet, main_network=main_network)
 
 
 # Alias kept for backwards compatibility with existing callers/tests.

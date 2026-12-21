@@ -1126,6 +1126,23 @@ val BPB 8.29 → 4.00, learned compression 2.02x → 3.42x (target 4.0x), stream
   Strictly causal `prev_spans` (`order[m] - order[m-1]`, tracked via `last_boundary_offset`
   in streaming `MLXStageCache`) + router boundary prob `p_t` feed a zero-initialized 2-layer
   residual MLP (`2 -> 32 -> main_dim`) before `MLXBitNet`.
+- [x] **3-Stage H-Net + MoD-Loop as BitLoom default (`bitloom_config`, `build_bitloom`, CLI `--main-backend bitnet`).**
+  - Short multi-domain 1- vs 2- vs 3-stage A/B (`4.10 MB`, `B=4×1024`, MoD `R=4`, M1 Max):
+    - 1-Stage (`4.0×`, `5.31M`): `2.746 bpb`, `3.74×` comp, `21.6 KB/s` (`194.5s`, `1.14 GiB`), `166 B/s` gen
+    - 2-Stage (`3.0²`, `5.89M`): `2.721 bpb`, `10.79×` comp, `31.6 KB/s` (`130.7s`, `1.01 GiB`), `256 B/s` gen
+    - 3-Stage (`2.5³`, `6.29M`): **`2.707 bpb`**, **`17.59×`** comp, **`44.3 KB/s`** (`93.1s`, `0.99 GiB`), **`595 B/s`** gen
+  - Long-horizon parameter-matched 2- vs 3-stage decision A/B (`24.58 MB`, `3,000 steps × B=8×1024`,
+    `73.7 KB` disjoint Text/Math/Code val, `runs/bitloom_2v3_horizon/`):
+    - 2-Stage (`6.09M`, `(128,224,256)`, `3.0²`): `2.371 bpb` (`T 2.166 / M 2.578 / C 2.368`),
+      late-pos `2.382`, `9.67×` comp, `43.7 KB/s` (`572.0s`, `1.89 GiB`), `383.5 B/s` real-byte stream
+    - 3-Stage (`6.29M`, `(128,160,192,256)`, `2.5³`): **`2.365 bpb`** (**−0.006** equal-bytes, **−0.048**
+      equal-wall-clock @ 458s; `T 2.153 / M 2.583 / C 2.360`), late-pos **`2.374`**, **`17.96×`** comp,
+      **`54.6 KB/s`** (+25%, `458.1s`, `1.76 GiB`), **`553.5 B/s`** (+44%, ~2× on Math/Code) real-byte stream
+  - Promoted 3-Stage (`stage_dims=(256, 320, 384, 512)`, `enc/dec=(2, 1, 1)`, `target_ratios=(2.5, 2.5, 2.5)`,
+    `capacity_factor=1.2`, `capacity_align=8`) + 4-loop MoD-Loop (`cap=0.5, hidden_loop_gate=True`) to
+    BitLoom's default in `hnet/mlx_main.py` (`bitloom_config`, `build_bitloom`) and `hnet/mlx_train.py`
+    (`--main-backend bitnet`, `--bitloom-stages {1,2,3}`), plus cumulative multi-stage compression/overflow
+    logging in `MLXHNetTrainer`.
 
 Controlled 3-arm A/B (2026-12-14, same 4.3M BitLoom setup, 200 steps, seed 42, `README.md` val):
 
