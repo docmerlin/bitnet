@@ -76,6 +76,8 @@ class HNetCMUD(CMUD):
             or path.endswith(".span_cond_out.weight")
             or path.endswith(".loop_gate_proj.weight")
             or path.endswith(".loop_hidden_gate.weight")
+            or path.endswith(".dechunker.offset_scale")
+            or path.endswith(".dechunker.offset_shift")
         ):
             return False
         return CMUD._is_mud_parameter(path, parameter)
@@ -671,6 +673,12 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--loop-gate-coef", type=float, default=0.0)
     parser.add_argument("--loop-gate-warmup-steps", type=int, default=0)
     parser.add_argument("--capacity-factor", type=float, default=None)
+    parser.add_argument("--router-calibrated", action="store_true", default=None)
+    parser.add_argument("--no-router-calibrated", action="store_true")
+    parser.add_argument("--dechunk-offset-conditioning", action="store_true", default=None)
+    parser.add_argument("--no-dechunk-offset-conditioning", action="store_true")
+    parser.add_argument("--mtp-depth", type=int, default=None)
+    parser.add_argument("--mtp-loss-coef", type=float, default=0.3)
     parser.add_argument("--capacity-anneal-factor", type=float, default=None)
     parser.add_argument("--capacity-anneal-after", type=float, default=0.25)
     parser.add_argument("--capacity-buckets", type=float, nargs="+", default=None)
@@ -729,6 +737,21 @@ def _resolve_cli_configs(args: argparse.Namespace) -> tuple[TernaryHNetConfig, i
         capacity_factor=args.capacity_factor if args.capacity_factor is not None else base_cfg.capacity_factor,
         capacity_align=base_cfg.capacity_align,
         mixer=args.mixer,
+        router_calibrated=(
+            False
+            if args.no_router_calibrated
+            else (True if args.router_calibrated else base_cfg.router_calibrated)
+        ),
+        dechunk_offset_conditioning=(
+            False
+            if args.no_dechunk_offset_conditioning
+            else (
+                True
+                if args.dechunk_offset_conditioning
+                else base_cfg.dechunk_offset_conditioning
+            )
+        ),
+        mtp_depth=int(args.mtp_depth) if args.mtp_depth is not None else base_cfg.mtp_depth,
     )
     bitloom_opts = {
         "bitnet_loops": bitnet_loops,
@@ -782,6 +805,7 @@ def main() -> None:
         mud_momentum_warmup=args.mud_momentum_warmup,
         clion_interval=args.clion_interval,
         mud_master_dtype=args.mud_master_dtype,
+        mtp_loss_coef=args.mtp_loss_coef,
         mod_ratio_loss_weight=args.mod_ratio_loss_weight,
         loop_gate_coef=args.loop_gate_coef,
         loop_gate_warmup_steps=args.loop_gate_warmup_steps,

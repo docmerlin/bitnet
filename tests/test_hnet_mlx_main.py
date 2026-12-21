@@ -1553,6 +1553,8 @@ def test_bitloom_default_is_three_stage_mod_loop() -> None:
     assert cfg3.target_ratios == (2.5, 2.5, 2.5)
     assert cfg3.capacity_factor == pytest.approx(1.2)
     assert cfg3.capacity_align == 8
+    assert cfg3.router_calibrated is True
+    assert cfg3.dechunk_offset_conditioning is True
 
     cfg2 = bitloom_config(num_stages=2)
     assert cfg2.num_stages == 2
@@ -1670,4 +1672,111 @@ def test_hnet_train_cli_defaults_bitnet_vs_transformer() -> None:
     assert cfg_x.capacity_factor == pytest.approx(1.5)
     assert seq_x == 512
     assert opts_x == {"bitnet_loops": 1, "mod_loop_capacity": None, "hidden_loop_gate": False}
+
+
+def test_calibrated_router_and_dechunk_offset_causality_and_streaming_parity(tmp_path) -> None:
+    """Calibrated router + dechunk offset FiLM + MTP-3 on 3-stage preserve causality,
+    exact compiled/speculative streaming parity, C-Lion routing, and checkpoint reload."""
+    cfg = bitloom_config(
+        num_stages=3,
+        stage_dims=(32, 40, 48, 64),
+        encoder_layers=(1, 1, 1),
+        decoder_layers=(1, 1, 1),
+        target_ratios=(2.0, 2.0, 2.0),
+        mamba_d_state=8,
+        mamba_head_dim=16,
+        mamba_chunk_size=16,
+        n_layers_main=3,
+        n_heads_main=4,
+        ffn_multiplier_main=2.0,
+        router_calibrated=True,
+        dechunk_offset_conditioning=True,
+        dechunk_max_offset=16,
+        mtp_depth=3,
+    )
+    main_cfg = main_config_for(cfg, num_loops=2, path_window_size=64)
+    mx.random.seed(401)
+    model = build_bitloom(cfg, main_cfg, mod_loop_capacity=None, hidden_loop_gate=False)
+    # Perturb router calibration & dechunk offset FiLM away from zero/identity
+    # so every new path actively contributes to logits.
+    node = model.backbone
+    s_idx = 0
+    while hasattr(node, "router"):
+        node.router.logit_bias = mx.array([0.25 - 0.1 * s_idx], dtype=mx.float32)
+        node.router.log_scale = mx.array([0.4 + 0.2 * s_idx], dtype=mx.float32)
+        node.dechunker.offset_scale = mx.random.normal(node.dechunker.offset_scale.shape) * 0.15
+        node.dechunker.offset_shift = mx.random.normal(node.dechunker.offset_shift.shape) * 0.15
+        node = node.main_network
+        s_idx += 1
+    mx.eval(model.parameters())
+
+    # 1. HNetCMUD must route router calibration & dechunk offset params to fallback C-Lion.
+    for path, param in tree_flatten(model.trainable_parameters()):
+        if any(
+            path.endswith(suf)
+            for suf in (".logit_bias", ".log_scale", ".offset_scale", ".offset_shift")
+        ):
+            assert HNetCMUD._is_mud_parameter(path, param) is False, f"{path} routed to MUD"
+
+    # 2. Strict causality check across all 3 calibrated/offset stages.
+    x = _tokens(1, 40, seed=21)
+    x_mut = mx.concatenate([x[:, :20], mx.full((1, 20), 77, dtype=mx.int32)], axis=1)
+    y1 = model(x, use_static_capacity=False).logits
+    y2 = model(x_mut, use_static_capacity=False).logits
+    mx.eval(y1, y2)
+    assert float(mx.max(mx.abs(y1[:, :20] - y2[:, :20])).item()) < 1e-4
+
+    # 3. Exact greedy streaming parity: naive == eager == compiled == compiled+MTP-3 speculative.
+    prompt = _tokens(1, 14, seed=23)
+    n_new = 12
+    seq = prompt
+    for _ in range(n_new):
+        out = model(seq, use_static_capacity=False)
+        nxt = mx.argmax(out.logits[:, -1:], axis=-1).astype(mx.int32)
+        seq = mx.concatenate([seq, nxt], axis=1)
+        mx.eval(seq)
+    expected = seq[0].tolist()
+
+    for compile_dec, spec in [(False, False), (True, False), (True, True)]:
+        gen, stats = generate(
+            model,
+            prompt,
+            max_new_bytes=n_new,
+            eos_id=-1,
+            compile_decode=compile_dec,
+            speculative=spec,
+        )
+        mx.eval(gen)
+        assert stats.bytes_generated == n_new
+        assert gen[0].tolist() == expected, (
+            f"parity mismatch for compile={compile_dec}, speculative={spec}"
+        )
+
+    # 4. Compiled training step with MTP-3 + checkpoint save/reload roundtrip.
+    raw = (b"def solve(x):\n    return x * x + 2 * x + 1\n" * 64)
+    corpus_path = write_byte_corpus(tmp_path / "mtp3.txt", raw)
+    corpus = ByteCorpus([corpus_path], seq_len=128, offset=cfg.offset)
+    trainer = MLXHNetTrainer(
+        model,
+        corpus,
+        HNetTrainingConfig(
+            steps=2,
+            batch_size=2,
+            compile_step=True,
+            mtp_loss_coef=0.3,
+            seed=9,
+            log_every=10,
+        ),
+    )
+    hist = trainer.train(log_fn=lambda _: None)
+    assert all(np.isfinite(r["loss"]) for r in hist)
+    ckpt = trainer.save(tmp_path / "ckpt_cal_off")
+    reloaded = load_hnet_model(ckpt, dtype=mx.float32)
+    assert reloaded.config.router_calibrated is True
+    assert reloaded.config.dechunk_offset_conditioning is True
+    assert reloaded.config.mtp_depth == 3
+    p1 = model(prompt, use_static_capacity=False).logits
+    p2 = reloaded(prompt, use_static_capacity=False).logits
+    mx.eval(p1, p2)
+    assert float(mx.max(mx.abs(p1 - p2)).item()) < 1e-4
 

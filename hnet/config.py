@@ -75,6 +75,11 @@ class TernaryHNetConfig:
     capacity_factor: float | None = 1.5
     capacity_align: int = 16
     router_eps: float = 1e-6
+    # Optional learned router calibration (scale + bias on cosine similarity)
+    # and causal intra-chunk offset FiLM conditioning in DeChunkLayer.
+    router_calibrated: bool = False
+    dechunk_offset_conditioning: bool = False
+    dechunk_max_offset: int = 32
 
     # Ternary quantization (matches BLT/BitNet conventions).
     use_hadamard: bool = True
@@ -162,6 +167,8 @@ class TernaryHNetConfig:
             raise ValueError("capacity_factor must be >= 1.0 or None")
         if self.capacity_align <= 0:
             raise ValueError("capacity_align must be positive")
+        if self.dechunk_max_offset <= 0:
+            raise ValueError("dechunk_max_offset must be positive")
         if self.mid_fixed_scale is not None and self.mid_fixed_scale <= 0:
             raise ValueError("mid_fixed_scale must be positive")
         if self.mtp_depth < 0:

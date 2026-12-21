@@ -87,7 +87,11 @@ def bitloom_config(*, num_stages: int = 3, **overrides) -> TernaryHNetConfig:
     """
     if num_stages not in _BITLOOM_STAGE_PRESETS:
         raise ValueError(f"num_stages must be one of {sorted(_BITLOOM_STAGE_PRESETS)}, got {num_stages}")
-    settings = dict(_BITLOOM_STAGE_PRESETS[num_stages])
+    settings = dict(
+        _BITLOOM_STAGE_PRESETS[num_stages],
+        router_calibrated=True,
+        dechunk_offset_conditioning=True,
+    )
     settings.update(overrides)
     return TernaryHNetConfig(**settings)
 

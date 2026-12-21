@@ -391,19 +391,37 @@ class MLXRoutingOutput:
 class MLXRoutingModule(nn.Module):
     """H-Net Cosine-Similarity Routing Module (arXiv:2507.07955 Eq. 1-2).
 
-    Computes ``p_t = 0.5 * (1 - cos(W_q h_{t-1}, W_k h_t))`` with ``p_0 = 1``.
-    ``W_q`` and ``W_k`` are identity-initialized (matching ``goombalab/hnet``)
-    so cosine similarity starts calibrated from step 0.
+    Computes ``p_t = 0.5 * (1 - cos(W_q h_{t-1}, W_k h_t))`` with ``p_0 = 1``,
+    or when ``calibrated=True``, ``p_t = sigmoid(scale * (-cos) + bias)`` with
+    identity-calibrated initialization (``scale = 1, bias = 0``, keeping
+    ``cos = 0 -> p = 0.5`` at step 0). ``W_q`` and ``W_k`` are identity-initialized
+    (matching ``goombalab/hnet``) so cosine similarity starts calibrated from step 0.
     """
 
-    def __init__(self, dim: int, *, eps: float = 1e-6) -> None:
+    def __init__(self, dim: int, *, eps: float = 1e-6, calibrated: bool = False) -> None:
         super().__init__()
         self.dim = dim
         self.eps = eps
+        self.calibrated = bool(calibrated)
         self.q_proj = nn.Linear(dim, dim, bias=False)
         self.k_proj = nn.Linear(dim, dim, bias=False)
         self.q_proj.weight = mx.eye(dim, dtype=mx.float32)
         self.k_proj.weight = mx.eye(dim, dtype=mx.float32)
+        if self.calibrated:
+            self.logit_bias = mx.zeros((1,), dtype=mx.float32)
+            self.log_scale = mx.zeros((1,), dtype=mx.float32)
+        else:
+            self.logit_bias = None
+            self.log_scale = None
+
+    def prob_from_cos(self, cos_sim: mx.array) -> mx.array:
+        """Map adjacent cosine similarity in ``[-1, 1]`` to boundary prob in ``[0, 1]``."""
+        cos_f = cos_sim.astype(mx.float32)
+        if self.calibrated and self.logit_bias is not None and self.log_scale is not None:
+            scale = mx.exp(mx.clip(self.log_scale.astype(mx.float32), -2.0, 2.5))
+            bias = self.logit_bias.astype(mx.float32)
+            return mx.sigmoid(scale * (-cos_f) + bias)
+        return mx.clip(0.5 * (1.0 - cos_f), 0.0, 1.0)
 
     @staticmethod
     def _l2_normalize(x: mx.array, eps: float) -> mx.array:
@@ -430,7 +448,7 @@ class MLXRoutingModule(nn.Module):
             q = self._l2_normalize(self.q_proj(hidden[:, :-1]), self.eps)
             k = self._l2_normalize(self.k_proj(hidden[:, 1:]), self.eps)
             cos_sim = mx.sum(q * k, axis=-1)  # [B, L - 1]
-            p_rest = mx.clip(0.5 * (1.0 - cos_sim), 0.0, 1.0)
+            p_rest = self.prob_from_cos(cos_sim)
             p = mx.concatenate([ones_first, p_rest], axis=1)
 
         if attention_mask is not None:
@@ -461,7 +479,7 @@ class MLXRoutingModule(nn.Module):
         else:
             k_cur = self._l2_normalize(self.k_proj(hidden_step), self.eps)
             cos_sim = mx.sum(prev_q_norm * k_cur, axis=-1)  # [B, 1]
-            p = mx.clip(0.5 * (1.0 - cos_sim), 0.0, 1.0)
+            p = self.prob_from_cos(cos_sim)
         b = p >= 0.5
         selected = mx.where(b, p, 1.0 - p)
         return p, b, selected, next_q
@@ -567,7 +585,65 @@ class MLXDeChunkLayer(nn.Module):
       ``z_bar[k] = p_k * z_hat[k] + (1 - p_k) * z_bar[k - 1]``
     using an FP32 recurrence scan, then plugs smoothed
     chunk states back into each byte's causal chunk index ``token_chunk_idx``.
+
+    When ``offset_conditioning=True``, applies a zero-initialized causal FiLM
+    modulation ``z * (1 + scale[off]) + shift[off]`` indexed by the elapsed
+    positions since the active chunk's boundary (clamped to ``[0, max_offset - 1]``)
+    so the outer decoder can unpack multi-byte chunks without spending state
+    capacity counting offsets.
     """
+
+    def __init__(
+        self,
+        dim: int | None = None,
+        *,
+        offset_conditioning: bool = False,
+        max_offset: int = 32,
+    ) -> None:
+        super().__init__()
+        self.offset_conditioning = bool(offset_conditioning)
+        self.max_offset = int(max_offset)
+        if self.offset_conditioning:
+            if dim is None or dim <= 0:
+                raise ValueError("MLXDeChunkLayer(offset_conditioning=True) requires positive dim")
+            self.offset_scale = mx.zeros((self.max_offset, dim), dtype=mx.float32)
+            self.offset_shift = mx.zeros((self.max_offset, dim), dtype=mx.float32)
+        else:
+            self.offset_scale = None
+            self.offset_shift = None
+
+    @staticmethod
+    def compute_rel_offsets(chunk_positions: mx.array, token_chunk_idx: mx.array) -> mx.array:
+        """Compute strictly causal intra-chunk offsets ``t - chunk_start(t)`` in ``[B, L]``."""
+        seq_len = token_chunk_idx.shape[1]
+        chunk_starts = mx.take_along_axis(chunk_positions, mx.stop_gradient(token_chunk_idx), axis=1)
+        pos = mx.arange(seq_len, dtype=mx.int32)[None, :]
+        return mx.stop_gradient(mx.maximum(pos - chunk_starts, mx.array(0, dtype=mx.int32)))
+
+    def apply_offset(self, expanded: mx.array, rel_offsets: mx.array | None) -> mx.array:
+        """Apply zero-init causal intra-chunk FiLM modulation when enabled."""
+        if (
+            not self.offset_conditioning
+            or rel_offsets is None
+            or self.offset_scale is None
+            or self.offset_shift is None
+        ):
+            return expanded
+        idx = mx.clip(rel_offsets.astype(mx.int32), 0, self.max_offset - 1)
+        if idx.size <= 4:
+            scale = mx.take(self.offset_scale, idx, axis=0).astype(expanded.dtype)
+            shift = mx.take(self.offset_shift, idx, axis=0).astype(expanded.dtype)
+        else:
+            # Single dense one-hot GEMM avoids Metal atomic_add contention in
+            # mx.take's backward scatter when thousands of positions collide on offsets 0..3.
+            oh = (idx[..., None] == mx.arange(self.max_offset, dtype=mx.int32)).astype(expanded.dtype)
+            film = mx.matmul(
+                oh,
+                mx.concatenate([self.offset_scale, self.offset_shift], axis=-1).astype(expanded.dtype),
+            )
+            dim = expanded.shape[-1]
+            scale, shift = film[..., :dim], film[..., dim:]
+        return expanded * (1.0 + scale) + shift
 
     def __call__(
         self,
@@ -577,6 +653,7 @@ class MLXDeChunkLayer(nn.Module):
         *,
         chunk_mask: mx.array | None = None,
         attention_mask: mx.array | None = None,
+        chunk_positions: mx.array | None = None,
     ) -> mx.array:
         dtype = chunk_hidden.dtype
         z = chunk_hidden.astype(mx.float32)
@@ -595,6 +672,9 @@ class MLXDeChunkLayer(nn.Module):
         z_bar = parallel_linear_recurrence(a, u, axis=1).astype(dtype)  # [B, M, D]
 
         expanded = mx.take_along_axis(z_bar, mx.stop_gradient(token_chunk_idx)[:, :, None], axis=1)
+        if self.offset_conditioning and chunk_positions is not None:
+            rel_offsets = self.compute_rel_offsets(chunk_positions, token_chunk_idx)
+            expanded = self.apply_offset(expanded, rel_offsets)
         if attention_mask is not None:
             expanded = mx.where(attention_mask.astype(mx.bool_)[..., None], expanded, 0.0)
         return expanded

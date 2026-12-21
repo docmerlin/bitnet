@@ -268,9 +268,17 @@ class MLXHNetStage(nn.Module):
             num_heads=num_heads,
             config=config,
         )
-        self.router = MLXRoutingModule(self.dim, eps=config.router_eps)
+        self.router = MLXRoutingModule(
+            self.dim,
+            eps=config.router_eps,
+            calibrated=config.router_calibrated,
+        )
         self.chunker = MLXChunkLayer()
-        self.dechunker = MLXDeChunkLayer()
+        self.dechunker = MLXDeChunkLayer(
+            self.dim,
+            offset_conditioning=config.dechunk_offset_conditioning,
+            max_offset=config.dechunk_max_offset,
+        )
 
         # Zero-initialized residual projection (matching goombalab/hnet).
         self.residual_proj = nn.Linear(self.dim, self.dim, bias=False)
@@ -349,10 +357,11 @@ class MLXHNetStage(nn.Module):
 
     def _get_compiled_dec(self):
         if self._compiled_dec is None:
-            def _dec(enc: mx.array, ema_f32: mx.array, *flat_dec: mx.array):
+            def _dec(enc: mx.array, ema_f32: mx.array, rel_offset: mx.array, *flat_dec: mx.array):
                 dec_states = self._unflatten_mamba_states(list(flat_dec))
                 residual = self.residual_proj(enc.astype(self.residual_proj.weight.dtype)).astype(enc.dtype)
-                dec_in = residual + ema_f32.astype(enc.dtype)
+                dechunk_in = self.dechunker.apply_offset(ema_f32.astype(enc.dtype), rel_offset)
+                dec_in = residual + dechunk_in
                 dec_out, next_dec_states = self.decoder.step(dec_in, dec_states, offset=0)
                 return (dec_out, *self._flatten_mamba_states(next_dec_states))
 
@@ -444,6 +453,7 @@ class MLXHNetStage(nn.Module):
             chunked.token_chunk_idx,
             chunk_mask=chunked.chunk_mask,
             attention_mask=attention_mask,
+            chunk_positions=chunked.chunk_positions,
         )
 
         # Confidence-weighted STE residual (arXiv:2507.07955 Eq. 8).
@@ -524,6 +534,9 @@ class MLXHNetStage(nn.Module):
         ema_state = z_bar_f32[:, -1:]  # [1, 1, D] fp32
         z_bar = z_bar_f32.astype(inner_out.dtype)
         dechunked = mx.take_along_axis(z_bar, chunked.token_chunk_idx[:, :, None], axis=1)
+        if self.dechunker.offset_conditioning:
+            rel_offsets = self.dechunker.compute_rel_offsets(chunked.chunk_positions, chunked.token_chunk_idx)
+            dechunked = self.dechunker.apply_offset(dechunked, rel_offsets)
 
         residual = self.residual_proj(enc.astype(self.residual_proj.weight.dtype)).astype(enc.dtype)
         dec_in = residual + dechunked  # ste_ones == 1.0 in forward
@@ -594,15 +607,17 @@ class MLXHNetStage(nn.Module):
             next_ema = self.dechunker.step(inner_out, p, cache.ema_state)
 
         assert next_ema is not None
+        rel_off_arr = mx.array([[cache.offset - next_last_boundary_offset]], dtype=mx.int32)
         if self._compiled_decode:
             dec_res = self._get_compiled_dec()(
-                enc, next_ema, *self._flatten_mamba_states(cache.dec_states)
+                enc, next_ema, rel_off_arr, *self._flatten_mamba_states(cache.dec_states)
             )
             dec_out = dec_res[0]
             next_dec_states = self._unflatten_mamba_states(list(dec_res[1:]))
         else:
             residual = self.residual_proj(enc.astype(self.residual_proj.weight.dtype)).astype(enc.dtype)
-            dec_in = residual + next_ema.astype(enc.dtype)
+            dechunk_in = self.dechunker.apply_offset(next_ema.astype(enc.dtype), rel_off_arr)
+            dec_in = residual + dechunk_in
             dec_out, next_dec_states = self.decoder.step(dec_in, cache.dec_states, offset=cache.offset)
 
         return dec_out, MLXStageCache(
@@ -678,7 +693,7 @@ class MLXTernaryHNetModel(nn.Module):
                 k_all = router._l2_normalize(router.k_proj(enc), router.eps)
                 prev_qs = mx.concatenate([prev_q, q_all[:, :-1]], axis=1) if steps > 1 else prev_q
                 cos_all = mx.sum(prev_qs * k_all, axis=-1)
-                p_all = mx.clip(0.5 * (1.0 - cos_all), 0.0, 1.0)
+                p_all = router.prob_from_cos(cos_all)
                 b_all = p_all >= 0.5
                 flat_snaps: list[mx.array] = []
                 for snap in enc_snaps:
@@ -694,10 +709,11 @@ class MLXTernaryHNetModel(nn.Module):
         if fn is None:
             stage0 = self.backbone
 
-            def _ext_dec(enc: mx.array, ema_all: mx.array, *flat_dec: mx.array):
+            def _ext_dec(enc: mx.array, ema_all: mx.array, rel_offsets: mx.array, *flat_dec: mx.array):
                 dec_states = stage0._unflatten_mamba_states(list(flat_dec))
                 residual = stage0.residual_proj(enc.astype(stage0.residual_proj.weight.dtype)).astype(enc.dtype)
-                dec_in = residual + ema_all.astype(enc.dtype)
+                dechunk_in = stage0.dechunker.apply_offset(ema_all.astype(enc.dtype), rel_offsets)
+                dec_in = residual + dechunk_in
                 dec_out, dec_snaps = stage0.decoder.extend_with_snapshots(dec_in, dec_states, offset=0)
                 dec_hidden = self.output_norm(dec_out)
                 logits = self.output_head(dec_hidden)
@@ -728,10 +744,11 @@ class MLXTernaryHNetModel(nn.Module):
         if self._compiled_top_dec_head is None:
             stage0 = self.backbone
 
-            def _top_dec(enc: mx.array, ema_f32: mx.array, *flat_dec: mx.array):
+            def _top_dec(enc: mx.array, ema_f32: mx.array, rel_offset: mx.array, *flat_dec: mx.array):
                 dec_states = stage0._unflatten_mamba_states(list(flat_dec))
                 residual = stage0.residual_proj(enc.astype(stage0.residual_proj.weight.dtype)).astype(enc.dtype)
-                dec_in = residual + ema_f32.astype(enc.dtype)
+                dechunk_in = stage0.dechunker.apply_offset(ema_f32.astype(enc.dtype), rel_offset)
+                dec_in = residual + dechunk_in
                 dec_out, next_dec_states = stage0.decoder.step(dec_in, dec_states, offset=0)
                 dec_hidden = self.output_norm(dec_out)
                 logits = self.output_head(dec_hidden)
@@ -852,8 +869,9 @@ class MLXTernaryHNetModel(nn.Module):
                 next_ema = stage0.dechunker.step(inner_out, p, cache.ema_state)
 
             assert next_ema is not None
+            rel_off_arr = mx.array([[cache.offset - next_last_boundary_offset]], dtype=mx.int32)
             dec_res = self._get_compiled_top_dec_head()(
-                enc, next_ema, *stage0._flatten_mamba_states(cache.dec_states)
+                enc, next_ema, rel_off_arr, *stage0._flatten_mamba_states(cache.dec_states)
             )
             logits, dec_hidden = dec_res[0], dec_res[1]
             next_dec_states = stage0._unflatten_mamba_states(list(dec_res[2:]))
@@ -912,14 +930,14 @@ class MLXTernaryHNetModel(nn.Module):
             if cache.prev_q is None:
                 if steps > 1:
                     cos_rest = mx.sum(q_all[:, :-1] * k_all[:, 1:], axis=-1)
-                    p_rest = mx.clip(0.5 * (1.0 - cos_rest), 0.0, 1.0)
+                    p_rest = router.prob_from_cos(cos_rest)
                     p_all = mx.concatenate([mx.ones((1, 1), dtype=mx.float32), p_rest], axis=1)
                 else:
                     p_all = mx.ones((1, 1), dtype=mx.float32)
             else:
                 prev_qs = mx.concatenate([cache.prev_q, q_all[:, :-1]], axis=1) if steps > 1 else cache.prev_q
                 cos_all = mx.sum(prev_qs * k_all, axis=-1)
-                p_all = mx.clip(0.5 * (1.0 - cos_all), 0.0, 1.0)
+                p_all = router.prob_from_cos(cos_all)
             b_all = p_all >= 0.5
         mx.eval(b_all)
         b_list = b_all[0].tolist()
@@ -928,6 +946,7 @@ class MLXTernaryHNetModel(nn.Module):
         cur_ema = cache.ema_state
         cur_last_b = cache.last_boundary_offset
         ema_list: list[mx.array] = []
+        rel_off_list: list[int] = []
         main_cache_snaps: list = []
         ema_snaps: list[mx.array] = []
         last_b_snaps: list[int] = []
@@ -966,15 +985,17 @@ class MLXTernaryHNetModel(nn.Module):
 
             assert cur_ema is not None
             ema_list.append(cur_ema)
+            rel_off_list.append((cache.offset + t) - cur_last_b)
             main_cache_snaps.append(cur_main_cache)
             ema_snaps.append(cur_ema)
             last_b_snaps.append(cur_last_b)
 
         ema_all = mx.concatenate(ema_list, axis=1)
+        rel_offsets = mx.array([rel_off_list], dtype=mx.int32)
         if use_comp:
             n_dec_arr = 2 * len(cache.dec_states)
             dres = self._get_compiled_ext_dec_head(steps)(
-                enc, ema_all, *stage0._flatten_mamba_states(cache.dec_states)
+                enc, ema_all, rel_offsets, *stage0._flatten_mamba_states(cache.dec_states)
             )
             logits, dec_hidden = dres[0], dres[1]
             flat_dec_snaps = list(dres[2:])
@@ -984,7 +1005,8 @@ class MLXTernaryHNetModel(nn.Module):
             ]
         else:
             residual = stage0.residual_proj(enc.astype(stage0.residual_proj.weight.dtype)).astype(enc.dtype)
-            dec_in = residual + ema_all.astype(enc.dtype)
+            dechunk_in = stage0.dechunker.apply_offset(ema_all.astype(enc.dtype), rel_offsets)
+            dec_in = residual + dechunk_in
             dec_out, dec_snaps = stage0.decoder.extend_with_snapshots(dec_in, cache.dec_states, offset=cache.offset)
             dec_hidden = self.output_norm(dec_out)
             logits = self.output_head(dec_hidden)

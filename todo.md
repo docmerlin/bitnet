@@ -1143,6 +1143,12 @@ val BPB 8.29 → 4.00, learned compression 2.02x → 3.42x (target 4.0x), stream
     BitLoom's default in `hnet/mlx_main.py` (`bitloom_config`, `build_bitloom`) and `hnet/mlx_train.py`
     (`--main-backend bitnet`, `--bitloom-stages {1,2,3}`), plus cumulative multi-stage compression/overflow
     logging in `MLXHNetTrainer`.
+- [x] **Calibrated router + causal intra-chunk offset FiLM in 3-Stage BitLoom (`router_calibrated=True`, `dechunk_offset_conditioning=True`).**
+  - Controlled 3-arm A/B (`8.19 MB`, `B=8×1024`, 3-Stage MoD `R=4`, `runs/bitloom_3s_upgrades_ab/`):
+    - Baseline 3-Stage (`6.29M`): `2.598 bpb` (`T 2.348 / M 2.828 / C 2.619`), comp `20.34±1.89×`
+    - `+CalRouter +OffsetFiLM` (`6.32M`): **`2.590 bpb`** (**−0.008** overall, beats all 3 domains: `T 2.341 / M 2.813 / C 2.617`; −0.033 to −0.041 early), comp `17.41±1.87×` (closer to `15.6×` target)
+    - `+MTP-3` (`6.37M`, `mtp_loss_coef=0.3`): `2.601 bpb`, `54.4%` greedy acceptance (`0.78×` vs greedy) at 6M scale — kept opt-in (`--mtp-depth 3`, default `0`) until larger 30–50M models reach ≥70% acceptance.
+  - Caught and eliminated a **−27% Metal `mx.take` backward atomic-contention bottleneck** (`37.1 → 54.0+ KB/s`) by replacing `mx.take` with a fused one-hot GEMM in `MLXDeChunkLayer.apply_offset` for `size > 4`. Promoted both flags to `bitloom_config()` defaults.
 
 Controlled 3-arm A/B (2026-12-14, same 4.3M BitLoom setup, 200 steps, seed 42, `README.md` val):
 
