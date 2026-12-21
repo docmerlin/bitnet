@@ -522,7 +522,14 @@ class MLXChunkLayer(nn.Module):
 
         if capacity is None:
             counts = mx.sum(b_safe.astype(mx.int32), axis=1)
-            cap = max(1, int(mx.max(counts).item()))
+            raw_cap = max(1, int(mx.max(counts).item()))
+            # For batched (B > 1) dynamic chunking, pad to a multiple of 8 to avoid
+            # an MLX 0.32 Metal heap-corruption bug on unaligned batched PaTH lengths.
+            # B == 1 stays exact for streaming prefill (no trailing pad chunks).
+            if batch_size > 1:
+                cap = min(seq_len, ((raw_cap + 7) // 8) * 8)
+            else:
+                cap = raw_cap
         else:
             cap = min(max(1, int(capacity)), seq_len)
 

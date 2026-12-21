@@ -26,6 +26,7 @@ _SCAN = mx.fast.metal_kernel(
         uint lane = thread_position_in_grid.x;
         uint row = thread_position_in_grid.y;
         uint length = u_shape[1], width = u_shape[2], coeffs = a_shape[2];
+        if (lane >= width) return;
         ulong i = ulong(row) * length * width + lane;
         ulong j = ulong(row) * length * coeffs + lane / (width / coeffs);
         float state = u[i];
@@ -47,6 +48,7 @@ _SCAN_VJP = mx.fast.metal_kernel(
         uint lane = thread_position_in_grid.x;
         uint row = thread_position_in_grid.y;
         uint length = y_shape[1], width = y_shape[2], coeffs = a_shape[2];
+        if (lane >= width) return;
         ulong i = ulong(row + 1) * length * width - width + lane;
         ulong j = ulong(row + 1) * length * coeffs - coeffs + lane / (width / coeffs);
         float carry = 0.0f;

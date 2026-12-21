@@ -3941,7 +3941,11 @@ class MLXBitNet(nn.Module):
                                     mod_overflow_terms.append(mx.array(0.0, dtype=mx.float32))
                                     mod_effective_masks.append(eligible_r)
                                     continue
-                                cap = max_c
+                                if batch_n > 1:
+                                    align = max(1, int(mod_capacity_align))
+                                    cap = min(seq_m, ((max_c + align - 1) // align) * align)
+                                else:
+                                    cap = max_c
 
                             raw_pos = mx.cumsum(eligible_r.astype(mx.int32), axis=1) - 1
                             effective_a = mx.stop_gradient(eligible_r & (raw_pos < cap))
