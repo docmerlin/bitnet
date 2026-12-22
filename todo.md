@@ -1156,6 +1156,13 @@ val BPB 8.29 → 4.00, learned compression 2.02x → 3.42x (target 4.0x), stream
     - **`#1+#3` (`ffn_subln` + `mud_max_row_rms=0.5`)**: Val@500 **`2.699`**, Val@1000 **`2.447`** (**−0.042 bpb** across all 3 domains), Val@1500 **`2.348`** (`T 2.147 / M 2.571 / C 2.327`), `blk.0..5.up` `row_rms` pinned cleanly at `<= 0.500` (`max 1.45–3.31`, zero speed overhead, fused into M=1 `mid.fused_decode`)
     - `#1+#3+#2` (`+ per_tensor_weight_scale`): Val@1000 `2.497`, Val@1500 `2.378` (`+0.030–0.050` worse, no steady-state speedup, slower decode `376` vs `446 B/s`) — kept opt-in (`False` default).
   - Promoted `ffn_subln=True` and `mud_max_row_rms=0.5` to BitLoom defaults (`main_config_for`, `--main-backend bitnet`, `train_bitloom_base.py`).
+- [x] **Wire RFMoE auxiliary losses, adaptive density controller, Zipfian curriculum, and checkpoint filtering into BitLoom (`hnet/mlx_train.py`).**
+  - Added `rfmoe_density_target/eta/lambda_init`, `rfmoe_locality_coef`, `rfmoe_diversity_coef`, `rfmoe_zipf_s`, `rfmoe_uniform_alpha`, `rfmoe_curriculum_ratio` to `HNetTrainingConfig` and CLI (`--rfmoe-*`), passing `mx.array` scalars into the compiled step for zero recompilations. Filtered transient `.last_gate/.last_usage/.last_density` buffers on `save()`/`load_hnet_model()` while preserving `usage_ema`. Verified compiled 3-stage MoD-Loop + Metal RFMoE training, checkpoint roundtrip, and exact streaming `generate()` parity (**101/101** tests).
+  - Controlled 3-arm A/B (`runs/bitloom_rfmoe_ab/`, `8.19 MB`, `1,000 steps × B=8×1024`, 3-Stage MoD `R=4`, `mud_max_row_rms=0.5`):
+    - Dense BitLoom (`6.32M`, `ffn_subln`): `2.602 bpb` (`T 2.342 / M 2.847 / C 2.618`), **`52.8 KB/s`**, `1.72 GiB`, **`636.0 B/s`** stream
+    - RFMoE Density-Only (`9.53M`, `E=8`, `d=0.25`, `metal`): **`2.589 bpb`** (**−0.013**, beats Dense on all 3 domains: `T 2.335 / M 2.822 / C 2.611`), `12.6 KB/s`, `1.89 GiB`, `468.2 B/s` stream; density overshot `0.71 → 0.21 → 0.000` once `lam` peaked at `0.263` (zero-grad collapse after ReLU gate cutoff)
+    - RFMoE + Zipf + Div (`9.53M`, `loc=0.02`, `div=0.01`, `curr=0.3`): `2.704 bpb`, `12.9 KB/s`, `1.94 GiB`, `347.2 B/s` stream; prevented full collapse (`d=0.125`, 1/8 expert active) but `loc=0.02` over-concentrated usage (`top2=96.4%`, `top4=97.9%`).
+  - Follow-ups before making RFMoE a default: (1) fuse/optimize Metal `masked_grouped_linear` (currently ~4.2× slower than dense on small compressed core sequences), (2) damp adaptive-λ overshoot + tune gentler `locality_coef` (`~1e-3–5e-3`) or leaky gate recovery so density holds cleanly near `0.25`.
 
 Controlled 3-arm A/B (2026-12-14, same 4.3M BitLoom setup, 200 steps, seed 42, `README.md` val):
 

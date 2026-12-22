@@ -114,6 +114,14 @@ class HNetTrainingConfig:
     capacity_anneal_after: float = 0.25
     capacity_buckets: tuple[float, ...] | None = None
     capacity_overflow_tolerance: float = 0.02
+    rfmoe_density_target: float = 0.25
+    rfmoe_density_eta: float = 0.01
+    rfmoe_density_lambda_init: float = 1e-3
+    rfmoe_locality_coef: float = 0.0
+    rfmoe_diversity_coef: float = 0.0
+    rfmoe_zipf_s: float = 1.0
+    rfmoe_uniform_alpha: float = 0.1
+    rfmoe_curriculum_ratio: float = 0.0
 
 
 def learning_rate_at(step: int, config: HNetTrainingConfig) -> float:
@@ -171,10 +179,14 @@ class MLXHNetTrainer:
             float(self.optimizer.fallback_learning_rate),
         ]
         inner_main = self.model.inner_main_network
+        self._use_rfmoe = bool(
+            hasattr(inner_main, "main_config")
+            and getattr(inner_main.main_config, "use_rfmoe", False)
+        )
+        self.rfmoe_density_lambda = float(self.config.rfmoe_density_lambda_init)
         if (
             self.config.compile_step
-            and hasattr(inner_main, "main_config")
-            and getattr(inner_main.main_config, "use_rfmoe", False)
+            and self._use_rfmoe
             and getattr(inner_main.main_config, "rfmoe_backend", "auto") != "metal"
         ):
             raise ValueError(
@@ -191,6 +203,9 @@ class MLXHNetTrainer:
             tokens: mx.array,
             mask: mx.array,
             gate_coef: mx.array,
+            rfmoe_lam: mx.array,
+            rfmoe_s: mx.array,
+            rfmoe_alpha: mx.array,
             mtp_index: int | None = None,
             active_loops: int | None = None,
             cap_factor: float | None = None,
@@ -241,6 +256,22 @@ class MLXHNetTrainer:
                 )
                 total = total + self.config.mtp_loss_coef * mtp_loss
 
+            rf_hard_density = mx.array(0.0, dtype=mx.float32)
+            rf_locality = mx.array(0.0, dtype=mx.float32)
+            rf_diversity = mx.array(0.0, dtype=mx.float32)
+            if self._use_rfmoe:
+                rf_density, rf_locality, rf_diversity, rf_hard_density = (
+                    inner_main.backbone.rfmoe_aux_losses(rfmoe_s, rfmoe_alpha)
+                )
+                rf_hard_density = rf_hard_density.astype(mx.float32)
+                rf_locality = rf_locality.astype(mx.float32)
+                rf_diversity = rf_diversity.astype(mx.float32)
+                total = total + rfmoe_lam * rf_density.astype(mx.float32)
+                if self.config.rfmoe_locality_coef > 0.0:
+                    total = total + self.config.rfmoe_locality_coef * rf_locality
+                if self.config.rfmoe_diversity_coef > 0.0:
+                    total = total + self.config.rfmoe_diversity_coef * rf_diversity
+
             stage0 = output.stage_metrics[0]
             comp_ratio = mx.array(1.0, dtype=mx.float32)
             overflow_frac = stage0.overflow_fraction
@@ -260,6 +291,9 @@ class MLXHNetTrainer:
                 max_b_count,
                 mod_ratio_loss,
                 mod_overflow,
+                rf_hard_density,
+                rf_locality,
+                rf_diversity,
             )
 
         self._raw_loss_and_grad = nn.value_and_grad(self.model, loss_fn)
@@ -316,6 +350,17 @@ class MLXHNetTrainer:
         frac = min(step_index / max(self.config.loop_gate_warmup_steps, 1), 1.0)
         return float(self.config.loop_gate_coef) * frac
 
+    def rfmoe_schedule_at(self, step_index: int) -> tuple[float, float]:
+        """Flat-to-skew Zipfian locality curriculum ``(s, alpha)`` for RFMoE."""
+        if self.config.rfmoe_curriculum_ratio <= 0.0:
+            rf_fraction = 1.0
+        else:
+            progress = step_index / max(self.config.steps, 1)
+            rf_fraction = min(progress / max(self.config.rfmoe_curriculum_ratio, 1e-8), 1.0)
+        rf_s = rf_fraction * self.config.rfmoe_zipf_s
+        rf_alpha = 1.0 + rf_fraction * (self.config.rfmoe_uniform_alpha - 1.0)
+        return float(rf_s), float(rf_alpha)
+
     def _capacity_for_factor(self, factor: float) -> int:
         seq_len = self.corpus.seq_len
         ratio = self.model.config.target_ratios[0]
@@ -366,14 +411,32 @@ class MLXHNetTrainer:
         cap_factor: float | None,
     ):
         if not self.config.compile_step:
-            return lambda tokens, mask, gate_coef: self._raw_loss_and_grad(
-                tokens, mask, gate_coef, mtp_index, active_loops, cap_factor
+            return lambda tokens, mask, gate_coef, rfmoe_lam, rfmoe_s, rfmoe_alpha: self._raw_loss_and_grad(
+                tokens,
+                mask,
+                gate_coef,
+                rfmoe_lam,
+                rfmoe_s,
+                rfmoe_alpha,
+                mtp_index,
+                active_loops,
+                cap_factor,
             )
         key = (mtp_index, active_loops, cap_factor)
         fn = self._compiled_steps.get(key)
         if fn is None:
-            def _step(tokens, mask, gate_coef):
-                return self._raw_loss_and_grad(tokens, mask, gate_coef, mtp_index, active_loops, cap_factor)
+            def _step(tokens, mask, gate_coef, rfmoe_lam, rfmoe_s, rfmoe_alpha):
+                return self._raw_loss_and_grad(
+                    tokens,
+                    mask,
+                    gate_coef,
+                    rfmoe_lam,
+                    rfmoe_s,
+                    rfmoe_alpha,
+                    mtp_index,
+                    active_loops,
+                    cap_factor,
+                )
 
             fn = mx.compile(_step, inputs=[self.model.state], outputs=[self.model.state])
             self._compiled_steps[key] = fn
@@ -391,6 +454,10 @@ class MLXHNetTrainer:
         cap_factor = self.active_capacity_factor_at(step_index)
         gate_coef_val = self.loop_gate_coef_at(step_index)
         gate_coef_arr = mx.array(gate_coef_val, dtype=mx.float32)
+        rf_s_val, rf_alpha_val = self.rfmoe_schedule_at(step_index)
+        rf_lam_arr = mx.array(self.rfmoe_density_lambda, dtype=mx.float32)
+        rf_s_arr = mx.array(rf_s_val, dtype=mx.float32)
+        rf_alpha_arr = mx.array(rf_alpha_val, dtype=mx.float32)
 
         total_grad = None
         loss_acc = mx.array(0.0, dtype=mx.float32)
@@ -403,6 +470,9 @@ class MLXHNetTrainer:
         max_b_acc = mx.array(0, dtype=mx.int32)
         mod_ratio_acc = mx.array(0.0, dtype=mx.float32)
         mod_ovf_acc = mx.array(0.0, dtype=mx.float32)
+        rf_density_acc = mx.array(0.0, dtype=mx.float32)
+        rf_locality_acc = mx.array(0.0, dtype=mx.float32)
+        rf_diversity_acc = mx.array(0.0, dtype=mx.float32)
 
         for micro in range(accum):
             tokens, mask = self.sample_batch()
@@ -412,7 +482,7 @@ class MLXHNetTrainer:
                 else None
             )
             (loss, aux), grads = self._get_grad_step(mtp_idx, active_loops, cap_factor)(
-                tokens, mask, gate_coef_arr
+                tokens, mask, gate_coef_arr, rf_lam_arr, rf_s_arr, rf_alpha_arr
             )
             (
                 ce_loss,
@@ -425,6 +495,9 @@ class MLXHNetTrainer:
                 max_b_count,
                 mod_ratio_loss,
                 mod_overflow,
+                rf_hard_density,
+                rf_locality,
+                rf_diversity,
             ) = aux
             if total_grad is None:
                 total_grad = grads
@@ -440,6 +513,9 @@ class MLXHNetTrainer:
             max_b_acc = mx.maximum(max_b_acc, max_b_count)
             mod_ratio_acc = mod_ratio_acc + mod_ratio_loss
             mod_ovf_acc = mod_ovf_acc + mod_overflow
+            rf_density_acc = rf_density_acc + rf_hard_density
+            rf_locality_acc = rf_locality_acc + rf_locality
+            rf_diversity_acc = rf_diversity_acc + rf_diversity
             # Async launch across microbatches keeps peak memory bounded with zero CPU sync.
             if accum > 1 and micro + 1 < accum:
                 mx.async_eval(total_grad)
@@ -456,6 +532,9 @@ class MLXHNetTrainer:
             overflow_acc = overflow_acc * inv_accum
             mod_ratio_acc = mod_ratio_acc * inv_accum
             mod_ovf_acc = mod_ovf_acc * inv_accum
+            rf_density_acc = rf_density_acc * inv_accum
+            rf_locality_acc = rf_locality_acc * inv_accum
+            rf_diversity_acc = rf_diversity_acc * inv_accum
 
         lr = learning_rate_at(step_index, self.config)
         lr_scale = lr / max(self.config.learning_rate, 1e-12)
@@ -478,7 +557,7 @@ class MLXHNetTrainer:
                 self.optimizer.update_mud_only(self.model, clipped)
 
         mx.eval(
-            self.model.parameters(),
+            self.model.state,
             self.optimizer.state,
             grad_norm,
             loss_acc,
@@ -491,11 +570,24 @@ class MLXHNetTrainer:
             max_b_acc,
             mod_ratio_acc,
             mod_ovf_acc,
+            rf_density_acc,
+            rf_locality_acc,
+            rf_diversity_acc,
         )
         overflow_val = float(overflow_acc.item())
         max_b_val = int(max_b_acc.item())
+        rf_density_val = float(rf_density_acc.item())
+        rf_locality_val = float(rf_locality_acc.item())
+        rf_diversity_val = float(rf_diversity_acc.item())
         self._recent_overflows.append(overflow_val)
         self._recent_max_boundaries.append(max_b_val)
+
+        if self._use_rfmoe:
+            factor = 1.0 + self.config.rfmoe_density_eta
+            if rf_density_val > self.config.rfmoe_density_target:
+                self.rfmoe_density_lambda = min(self.rfmoe_density_lambda * factor, 1e3)
+            elif rf_density_val < self.config.rfmoe_density_target:
+                self.rfmoe_density_lambda = max(self.rfmoe_density_lambda / factor, 1e-6)
 
         return {
             "step": float(step_index),
@@ -509,6 +601,10 @@ class MLXHNetTrainer:
             "loop_gate_mean": float(gate_acc.item()),
             "mod_ratio_loss": float(mod_ratio_acc.item()),
             "mod_overflow_fraction": float(mod_ovf_acc.item()),
+            "rfmoe_density": rf_density_val,
+            "rfmoe_lambda": float(self.rfmoe_density_lambda),
+            "rfmoe_locality": rf_locality_val,
+            "rfmoe_diversity": rf_diversity_val,
             "active_loops": float(active_loops or 1),
             "mud_momentum": float(mud_mom),
             "grad_norm": float(grad_norm.item()),
@@ -541,11 +637,16 @@ class MLXHNetTrainer:
                     if metrics.get("mod_overflow_fraction", 0.0) > 0.0
                     else ""
                 )
+                rf_str = (
+                    f" | rf_d={metrics['rfmoe_density']:.3f} lam={metrics['rfmoe_lambda']:.2e}"
+                    if self._use_rfmoe
+                    else ""
+                )
                 log_fn(
                     f"step {step_index + 1}/{self.config.steps} | "
                     f"loss={metrics['loss']:.4f} (ce={metrics['ce_loss']:.4f}, "
                     f"ratio={metrics['ratio_loss']:.4f}) | "
-                    f"comp={metrics['compression_ratio']:.2f}x{ovf_str}{mod_ovf_str} | "
+                    f"comp={metrics['compression_ratio']:.2f}x{ovf_str}{mod_ovf_str}{rf_str} | "
                     f"B/s={metrics['bytes_per_second']:.0f}"
                 )
         return history
@@ -581,10 +682,12 @@ class MLXHNetTrainer:
 
 
 _MEMORY_STATE_NAMES = (".memory_m", ".memory_z", ".memory_initialized")
+_RFMOE_RUNTIME_STATE_NAMES = (".last_gate", ".last_usage", ".last_density")
+_TRANSIENT_STATE_NAMES = _MEMORY_STATE_NAMES + _RFMOE_RUNTIME_STATE_NAMES
 
 
 def _is_transient_memory_state(name: str) -> bool:
-    return name.endswith(_MEMORY_STATE_NAMES)
+    return name.endswith(_TRANSIENT_STATE_NAMES)
 
 
 def load_hnet_model(directory: str | Path, *, dtype=mx.bfloat16) -> MLXTernaryHNetModel:
@@ -659,6 +762,19 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--bitnet-block-size", type=int, default=1)
     parser.add_argument("--bitnet-path-window", type=int, default=256)
     parser.add_argument("--bitnet-rfmoe", action="store_true")
+    parser.add_argument("--rfmoe-num-experts", type=int, default=8)
+    parser.add_argument("--rfmoe-expert-dim", type=int, default=None)
+    parser.add_argument("--rfmoe-rank", type=int, default=None)
+    parser.add_argument("--rfmoe-theta", type=float, default=0.01)
+    parser.add_argument("--rfmoe-backend", choices=("auto", "metal", "hybrid", "host"), default="auto")
+    parser.add_argument("--rfmoe-density-target", type=float, default=0.25)
+    parser.add_argument("--rfmoe-density-eta", type=float, default=0.01)
+    parser.add_argument("--rfmoe-density-lambda-init", type=float, default=1e-3)
+    parser.add_argument("--rfmoe-locality-coef", type=float, default=0.0)
+    parser.add_argument("--rfmoe-diversity-coef", type=float, default=0.0)
+    parser.add_argument("--rfmoe-zipf-s", type=float, default=1.0)
+    parser.add_argument("--rfmoe-uniform-alpha", type=float, default=0.1)
+    parser.add_argument("--rfmoe-curriculum-ratio", type=float, default=0.0)
     parser.add_argument("--bitnet-ffn-subln", action="store_true", default=None)
     parser.add_argument("--no-bitnet-ffn-subln", action="store_true")
     parser.add_argument("--per-tensor-weight-scale", action="store_true")
@@ -764,12 +880,16 @@ def _resolve_cli_configs(args: argparse.Namespace) -> tuple[TernaryHNetConfig, i
         mtp_depth=int(args.mtp_depth) if args.mtp_depth is not None else base_cfg.mtp_depth,
         per_tensor_weight_scale=bool(args.per_tensor_weight_scale) or base_cfg.per_tensor_weight_scale,
     )
+    rfmoe_backend = args.rfmoe_backend
+    if args.bitnet_rfmoe and not args.no_compile and rfmoe_backend == "auto":
+        rfmoe_backend = "metal"
     bitloom_opts = {
         "bitnet_loops": bitnet_loops,
         "mod_loop_capacity": mod_cap,
         "hidden_loop_gate": hidden_gate,
         "ffn_subln": ffn_subln,
         "mud_max_row_rms": mud_max_row_rms,
+        "rfmoe_backend": rfmoe_backend,
     }
     return cfg, seq_len, bitloom_opts
 
@@ -788,9 +908,13 @@ def main() -> None:
             block_size=args.bitnet_block_size,
             path_window_size=args.bitnet_path_window,
             use_rfmoe=args.bitnet_rfmoe,
+            rfmoe_num_experts=args.rfmoe_num_experts,
+            rfmoe_expert_dim=args.rfmoe_expert_dim,
+            rfmoe_rank=args.rfmoe_rank,
+            rfmoe_theta=args.rfmoe_theta,
+            rfmoe_backend=bitloom_opts["rfmoe_backend"],
             ffn_subln=bitloom_opts["ffn_subln"],
             per_tensor_weight_scale=args.per_tensor_weight_scale,
-            **({"rfmoe_backend": "metal"} if args.bitnet_rfmoe and not args.no_compile else {}),
         )
         main_network = MLXBitNetMainNetwork(
             cfg,
@@ -830,6 +954,14 @@ def main() -> None:
         capacity_anneal_factor=args.capacity_anneal_factor,
         capacity_anneal_after=args.capacity_anneal_after,
         capacity_buckets=tuple(args.capacity_buckets) if args.capacity_buckets else None,
+        rfmoe_density_target=args.rfmoe_density_target,
+        rfmoe_density_eta=args.rfmoe_density_eta,
+        rfmoe_density_lambda_init=args.rfmoe_density_lambda_init,
+        rfmoe_locality_coef=args.rfmoe_locality_coef,
+        rfmoe_diversity_coef=args.rfmoe_diversity_coef,
+        rfmoe_zipf_s=args.rfmoe_zipf_s,
+        rfmoe_uniform_alpha=args.rfmoe_uniform_alpha,
+        rfmoe_curriculum_ratio=args.rfmoe_curriculum_ratio,
         compile_step=not args.no_compile,
     )
     trainer = MLXHNetTrainer(model, corpus, train_cfg)

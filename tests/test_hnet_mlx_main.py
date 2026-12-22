@@ -1659,6 +1659,7 @@ def test_hnet_train_cli_defaults_bitnet_vs_transformer() -> None:
         "hidden_loop_gate": True,
         "ffn_subln": True,
         "mud_max_row_rms": 0.5,
+        "rfmoe_backend": "auto",
     }
 
     args_2s = parser.parse_args([
@@ -1675,6 +1676,7 @@ def test_hnet_train_cli_defaults_bitnet_vs_transformer() -> None:
         "hidden_loop_gate": False,
         "ffn_subln": True,
         "mud_max_row_rms": 0.5,
+        "rfmoe_backend": "auto",
     }
 
     args_xfmr = parser.parse_args(["--corpus", "dummy.txt", "--main-backend", "transformer"])
@@ -1689,6 +1691,7 @@ def test_hnet_train_cli_defaults_bitnet_vs_transformer() -> None:
         "hidden_loop_gate": False,
         "ffn_subln": False,
         "mud_max_row_rms": None,
+        "rfmoe_backend": "auto",
     }
 
 
@@ -1923,4 +1926,172 @@ def test_ffn_subln_per_tensor_scale_and_mud_max_row_rms(tmp_path) -> None:
     assert reloaded.inner_main_network.main_config.ffn_subln is True
     assert reloaded.inner_main_network.main_config.per_tensor_weight_scale is True
     assert reloaded.config.per_tensor_weight_scale is True
+
+
+def test_bitloom_rfmoe_compiled_aux_losses_checkpoint_and_streaming(tmp_path) -> None:
+    """Compiled 3-stage MoD-Loop BitLoom + Metal RFMoE: aux losses, adaptive density
+    controller, flat->skew curriculum, checkpoint roundtrip, and streaming parity."""
+    cfg = bitloom_config(
+        num_stages=3,
+        stage_dims=(32, 40, 48, 64),
+        encoder_layers=(1, 1, 1),
+        decoder_layers=(1, 1, 1),
+        target_ratios=(2.0, 2.0, 2.0),
+        capacity_factor=1.5,
+        capacity_align=8,
+        mamba_d_state=8,
+        mamba_head_dim=16,
+        mamba_chunk_size=16,
+        n_layers_main=3,
+        n_heads_main=4,
+        ffn_multiplier_main=2.0,
+    )
+    main_cfg = main_config_for(
+        cfg,
+        num_loops=3,
+        path_window_size=64,
+        use_rfmoe=True,
+        rfmoe_num_experts=4,
+        rfmoe_expert_dim=32,
+        rfmoe_rank=16,
+        rfmoe_theta=0.01,
+        rfmoe_backend="metal",
+    )
+    mx.random.seed(607)
+    model = build_bitloom(
+        cfg,
+        main_cfg,
+        mod_loop_capacity=0.5,
+        mod_loop_threshold=0.5,
+        hidden_loop_gate=True,
+    )
+    model.set_dtype(mx.bfloat16)
+    mx.eval(model.parameters())
+
+    raw = b"def fib(n):\n    return n if n < 2 else fib(n-1) + fib(n-2)\n" * 64
+    cpath = write_byte_corpus(tmp_path / "rfmoe.txt", raw)
+    corpus = ByteCorpus([cpath], seq_len=128, offset=cfg.offset)
+    tcfg = HNetTrainingConfig(
+        steps=6,
+        batch_size=2,
+        learning_rate=2e-3,
+        fallback_learning_rate=5e-4,
+        warmup_steps=1,
+        mud_max_row_rms=0.5,
+        rfmoe_density_target=0.25,
+        rfmoe_density_eta=0.1,
+        rfmoe_density_lambda_init=1e-3,
+        rfmoe_locality_coef=0.05,
+        rfmoe_diversity_coef=0.05,
+        rfmoe_zipf_s=1.0,
+        rfmoe_uniform_alpha=0.1,
+        rfmoe_curriculum_ratio=0.5,
+        compile_step=True,
+        log_every=100,
+        seed=7,
+    )
+    trainer = MLXHNetTrainer(model, corpus, tcfg)
+    assert trainer._use_rfmoe is True
+
+    # Flat -> skew curriculum check
+    s0, a0 = trainer.rfmoe_schedule_at(0)
+    s_mid, a_mid = trainer.rfmoe_schedule_at(3)
+    s_end, a_end = trainer.rfmoe_schedule_at(5)
+    assert s0 == pytest.approx(0.0) and a0 == pytest.approx(1.0)
+    assert s_mid == pytest.approx(1.0) and a_mid == pytest.approx(0.1)
+    assert s_end == pytest.approx(1.0) and a_end == pytest.approx(0.1)
+
+    logs: list[str] = []
+    hist = trainer.train(log_fn=logs.append)
+    assert len(hist) == 6
+    for row in hist:
+        assert np.isfinite(row["loss"])
+        assert np.isfinite(row["ce_loss"])
+        assert 0.0 <= row["rfmoe_density"] <= 1.0
+        assert np.isfinite(row["rfmoe_locality"]) and row["rfmoe_locality"] >= -1e-5
+        assert np.isfinite(row["rfmoe_diversity"]) and row["rfmoe_diversity"] >= -1e-5
+        assert row["rfmoe_lambda"] > 0.0
+    assert any("rf_d=" in line and "lam=" in line for line in logs)
+
+    # Adaptive controller must move lambda in the expected direction on step 0
+    if hist[0]["rfmoe_density"] > tcfg.rfmoe_density_target:
+        assert hist[0]["rfmoe_lambda"] > tcfg.rfmoe_density_lambda_init
+    elif hist[0]["rfmoe_density"] < tcfg.rfmoe_density_target:
+        assert hist[0]["rfmoe_lambda"] < tcfg.rfmoe_density_lambda_init
+
+    # usage_ema updated away from uniform init
+    ema0 = model.inner_main_network.backbone.blocks[0].moe.usage_ema
+    mx.eval(ema0)
+    assert float(mx.max(mx.abs(ema0.astype(mx.float32) - 0.25)).item()) > 1e-5
+
+    # Checkpoint save must strip transient RFMoE buffers while preserving usage_ema
+    ckpt_dir = trainer.save(tmp_path / "rfmoe_ckpt")
+    saved_keys = set(mx.load(str(ckpt_dir / "model.safetensors")).keys())
+    assert not any(k.endswith((".last_gate", ".last_usage", ".last_density")) for k in saved_keys)
+    assert any(k.endswith(".usage_ema") for k in saved_keys)
+
+    reloaded = load_hnet_model(ckpt_dir, dtype=mx.float32)
+    assert reloaded.inner_main_network.main_config.use_rfmoe is True
+    assert reloaded.inner_main_network.main_config.rfmoe_num_experts == 4
+    model.set_dtype(mx.float32)
+    mx.eval(model.parameters(), reloaded.parameters())
+
+    probe = _tokens(1, 24, seed=19)
+    model.eval()
+    reloaded.eval()
+    out_orig = model(probe, use_static_capacity=False).logits
+    out_load = reloaded(probe, use_static_capacity=False).logits
+    mx.eval(out_orig, out_load)
+    assert float(mx.max(mx.abs(out_orig - out_load)).item()) < 1e-4
+
+    # Streaming generate() must match naive full-prefix decode bit-for-bit
+    prompt = _tokens(1, 14, seed=43)
+    streamed, stats = generate(reloaded, prompt, max_new_bytes=8, eos_id=-1, compile_decode=True)
+    seq = prompt
+    for _ in range(8):
+        nxt = mx.argmax(reloaded(seq, use_static_capacity=False).logits[:, -1:], axis=-1).astype(mx.int32)
+        seq = mx.concatenate([seq, nxt], axis=1)
+        mx.eval(seq)
+    mx.eval(streamed)
+    assert stats.bytes_generated == 8
+    assert streamed[0].tolist() == seq[0].tolist()
+
+
+def test_bitloom_rfmoe_cli_flag_resolution() -> None:
+    """CLI resolves RFMoE backend to metal when compiled and passes through all knobs."""
+    from hnet.mlx_train import _build_cli_parser, _resolve_cli_configs
+
+    parser = _build_cli_parser()
+    args_compiled = parser.parse_args(
+        [
+            "--corpus", "dummy.bin",
+            "--main-backend", "bitnet",
+            "--bitnet-rfmoe",
+            "--rfmoe-num-experts", "6",
+            "--rfmoe-expert-dim", "128",
+            "--rfmoe-rank", "24",
+            "--rfmoe-theta", "0.02",
+            "--rfmoe-density-target", "0.3",
+            "--rfmoe-density-eta", "0.02",
+            "--rfmoe-locality-coef", "0.05",
+            "--rfmoe-diversity-coef", "0.02",
+            "--rfmoe-curriculum-ratio", "0.4",
+        ]
+    )
+    _, _, opts_c = _resolve_cli_configs(args_compiled)
+    assert opts_c["rfmoe_backend"] == "metal"
+    assert args_compiled.rfmoe_num_experts == 6
+    assert args_compiled.rfmoe_expert_dim == 128
+    assert args_compiled.rfmoe_rank == 24
+    assert args_compiled.rfmoe_theta == pytest.approx(0.02)
+    assert args_compiled.rfmoe_density_target == pytest.approx(0.3)
+    assert args_compiled.rfmoe_locality_coef == pytest.approx(0.05)
+    assert args_compiled.rfmoe_diversity_coef == pytest.approx(0.02)
+    assert args_compiled.rfmoe_curriculum_ratio == pytest.approx(0.4)
+
+    args_eager = parser.parse_args(
+        ["--corpus", "dummy.bin", "--main-backend", "bitnet", "--bitnet-rfmoe", "--no-compile"]
+    )
+    _, _, opts_e = _resolve_cli_configs(args_eager)
+    assert opts_e["rfmoe_backend"] == "auto"
 
