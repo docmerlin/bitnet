@@ -125,6 +125,7 @@ class MLXHBitLinear(nn.Module):
         self.in_features = in_features
         self.out_features = out_features
         self.use_hadamard = bool(config.use_hadamard) and in_features & (in_features - 1) == 0
+        self.per_tensor_weight_scale = bool(getattr(config, "per_tensor_weight_scale", False))
 
         # kaiming_uniform_(a=sqrt(5)) reduces to U(-1/sqrt(fan_in), 1/sqrt(fan_in)).
         bound = 1.0 / math.sqrt(in_features)
@@ -149,7 +150,10 @@ class MLXHBitLinear(nn.Module):
             normalized = weight / self.fixed_scale
             ternary = mx.where(normalized > 0.5, 1.0, mx.where(normalized < -0.5, -1.0, 0.0)).astype(weight.dtype)
             return mx.stop_gradient(ternary) + (weight - mx.stop_gradient(weight))
-        scale = mx.maximum(mx.mean(mx.abs(mx.stop_gradient(weight)), axis=-1, keepdims=True), 1e-5)
+        if self.per_tensor_weight_scale:
+            scale = mx.maximum(mx.mean(mx.abs(mx.stop_gradient(weight))), 1e-5)
+        else:
+            scale = mx.maximum(mx.mean(mx.abs(mx.stop_gradient(weight)), axis=-1, keepdims=True), 1e-5)
         normalized = weight / scale
         ternary = mx.where(normalized > 0.5, 1.0, mx.where(normalized < -0.5, -1.0, 0.0)).astype(weight.dtype)
         # BitNet STE: sg(q) + (w - sg(w)). Not w + sg(q - w) — that subtracts
@@ -162,6 +166,7 @@ class MLXHBitLinear(nn.Module):
         self._pinned_packed = None
         if (
             prefer_packed
+            and not self.per_tensor_weight_scale
             and self.fixed_scale is None
             and self.in_features % 32 == 0
             and min(self.weight.shape) >= 32

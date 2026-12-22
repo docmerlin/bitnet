@@ -99,6 +99,7 @@ class HNetTrainingConfig:
     mud_master_dtype: str = "float16"
     mud_momentum_start: float = 0.85
     mud_momentum_warmup: int = 0
+    mud_max_row_rms: float | None = None
     clion_interval: int = 1
     compile_step: bool = True
     grad_accumulation_steps: int = 1
@@ -157,6 +158,7 @@ class MLXHNetTrainer:
             mud_eight_bit=self.config.mud_eight_bit,
             mud_master_dtype=self.config.mud_master_dtype,
             mud_momentum_start=self.config.mud_momentum_start,
+            mud_max_row_rms=self.config.mud_max_row_rms,
             clion_interval=self.config.clion_interval,
         )
         self.optimizer.init(self.model.trainable_parameters())
@@ -657,6 +659,10 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--bitnet-block-size", type=int, default=1)
     parser.add_argument("--bitnet-path-window", type=int, default=256)
     parser.add_argument("--bitnet-rfmoe", action="store_true")
+    parser.add_argument("--bitnet-ffn-subln", action="store_true", default=None)
+    parser.add_argument("--no-bitnet-ffn-subln", action="store_true")
+    parser.add_argument("--per-tensor-weight-scale", action="store_true")
+    parser.add_argument("--mud-max-row-rms", type=float, default=None)
     parser.add_argument("--bitnet-checkpoint-recurrent", action="store_true")
     parser.add_argument("--bitnet-recurrent-quantized-matmul", action="store_true")
     parser.add_argument("--no-span-conditioning", action="store_true")
@@ -720,12 +726,16 @@ def _resolve_cli_configs(args: argparse.Namespace) -> tuple[TernaryHNetConfig, i
             hidden_gate = True
         else:
             hidden_gate = mod_cap is not None
+        ffn_subln = False if args.no_bitnet_ffn_subln else True
+        mud_max_row_rms = 0.5 if args.mud_max_row_rms is None else (None if args.mud_max_row_rms <= 0 else float(args.mud_max_row_rms))
     else:
         base_cfg = TernaryHNetConfig()
         seq_len = 512 if args.seq_len is None else int(args.seq_len)
         bitnet_loops = 1 if args.bitnet_loops is None else int(args.bitnet_loops)
         mod_cap = None if args.no_mod_loop else args.mod_loop_capacity
         hidden_gate = False if args.no_hidden_loop_gate else bool(args.hidden_loop_gate)
+        ffn_subln = bool(args.bitnet_ffn_subln) and not args.no_bitnet_ffn_subln
+        mud_max_row_rms = None if args.mud_max_row_rms is None or args.mud_max_row_rms <= 0 else float(args.mud_max_row_rms)
 
     cfg = TernaryHNetConfig(
         stage_dims=tuple(args.stage_dims) if args.stage_dims is not None else base_cfg.stage_dims,
@@ -752,11 +762,14 @@ def _resolve_cli_configs(args: argparse.Namespace) -> tuple[TernaryHNetConfig, i
             )
         ),
         mtp_depth=int(args.mtp_depth) if args.mtp_depth is not None else base_cfg.mtp_depth,
+        per_tensor_weight_scale=bool(args.per_tensor_weight_scale) or base_cfg.per_tensor_weight_scale,
     )
     bitloom_opts = {
         "bitnet_loops": bitnet_loops,
         "mod_loop_capacity": mod_cap,
         "hidden_loop_gate": hidden_gate,
+        "ffn_subln": ffn_subln,
+        "mud_max_row_rms": mud_max_row_rms,
     }
     return cfg, seq_len, bitloom_opts
 
@@ -775,6 +788,8 @@ def main() -> None:
             block_size=args.bitnet_block_size,
             path_window_size=args.bitnet_path_window,
             use_rfmoe=args.bitnet_rfmoe,
+            ffn_subln=bitloom_opts["ffn_subln"],
+            per_tensor_weight_scale=args.per_tensor_weight_scale,
             **({"rfmoe_backend": "metal"} if args.bitnet_rfmoe and not args.no_compile else {}),
         )
         main_network = MLXBitNetMainNetwork(
@@ -803,6 +818,7 @@ def main() -> None:
         mud_eight_bit=args.mud_eight_bit,
         mud_momentum_start=args.mud_momentum_start,
         mud_momentum_warmup=args.mud_momentum_warmup,
+        mud_max_row_rms=bitloom_opts["mud_max_row_rms"],
         clion_interval=args.clion_interval,
         mud_master_dtype=args.mud_master_dtype,
         mtp_loss_coef=args.mtp_loss_coef,

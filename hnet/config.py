@@ -83,6 +83,7 @@ class TernaryHNetConfig:
 
     # Ternary quantization (matches BLT/BitNet conventions).
     use_hadamard: bool = True
+    per_tensor_weight_scale: bool = False
     mid_fixed_scale: float | None = None
 
     # Optional byte-level Multi-Token Prediction heads.

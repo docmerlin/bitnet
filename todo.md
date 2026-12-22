@@ -1149,6 +1149,13 @@ val BPB 8.29 → 4.00, learned compression 2.02x → 3.42x (target 4.0x), stream
     - `+CalRouter +OffsetFiLM` (`6.32M`): **`2.590 bpb`** (**−0.008** overall, beats all 3 domains: `T 2.341 / M 2.813 / C 2.617`; −0.033 to −0.041 early), comp `17.41±1.87×` (closer to `15.6×` target)
     - `+MTP-3` (`6.37M`, `mtp_loss_coef=0.3`): `2.601 bpb`, `54.4%` greedy acceptance (`0.78×` vs greedy) at 6M scale — kept opt-in (`--mtp-depth 3`, default `0`) until larger 30–50M models reach ≥70% acceptance.
   - Caught and eliminated a **−27% Metal `mx.take` backward atomic-contention bottleneck** (`37.1 → 54.0+ KB/s`) by replacing `mx.take` with a fused one-hot GEMM in `MLXDeChunkLayer.apply_offset` for `size > 4`. Promoted both flags to `bitloom_config()` defaults.
+- [x] **56.6M BitLoom-3S-6L base run + FFN SubLN & MUD per-row RMS ceiling (`ffn_subln=True`, `mud_max_row_rms=0.5`, keeping Cautious MUD intact).**
+  - First full-epoch 56.61M base run (`runs/bitloom_56m_base/`, `262.14 MB`, `16,000 steps × B=16×1024`, BF16, 8-bit CMUD, `2.31h`, `31.0 KB/s`, `6.07 GiB` peak, `506.7 B/s` real-byte streaming): hit best Val BPB **`2.081`** (`Text 1.937 / Math 2.303 / Code 2.004`) at step 6,000 before 3 runaway SwiGLU super-neurons in `blk.5.up` (`row_scale 1.88`, `max_w 32.0`) saturated FP8 E4M3 (`448.0`) and bumped Val to `2.196 → 2.088`.
+  - Controlled 56.6M A/B (`1,500 steps = 24.6 MB`, identical `16,000`-step LR schedule & seed, `73.7 KB` disjoint val):
+    - Baseline: Val@500 `2.736`, Val@1000 `2.489`, `max_w = 6.12 → ~8.0` (→ `32.0` @ 6k)
+    - **`#1+#3` (`ffn_subln` + `mud_max_row_rms=0.5`)**: Val@500 **`2.699`**, Val@1000 **`2.447`** (**−0.042 bpb** across all 3 domains), Val@1500 **`2.348`** (`T 2.147 / M 2.571 / C 2.327`), `blk.0..5.up` `row_rms` pinned cleanly at `<= 0.500` (`max 1.45–3.31`, zero speed overhead, fused into M=1 `mid.fused_decode`)
+    - `#1+#3+#2` (`+ per_tensor_weight_scale`): Val@1000 `2.497`, Val@1500 `2.378` (`+0.030–0.050` worse, no steady-state speedup, slower decode `376` vs `446 B/s`) — kept opt-in (`False` default).
+  - Promoted `ffn_subln=True` and `mud_max_row_rms=0.5` to BitLoom defaults (`main_config_for`, `--main-backend bitnet`, `train_bitloom_base.py`).
 
 Controlled 3-arm A/B (2026-12-14, same 4.3M BitLoom setup, 200 steps, seed 42, `README.md` val):
 

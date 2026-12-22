@@ -93,6 +93,12 @@ class MLXBitNetConfig:
     topk_block_size: int = 64
     use_hadamard: bool = True
     use_path_kernel: bool = True
+    # SubLN (RMSNorm) between SwiGLU (silu(gate)*value) and FFN mid projection;
+    # prevents bilinear SwiGLU runaway into FP8 E4M3's 448.0 ceiling.
+    ffn_subln: bool = False
+    # BitNet b1.58 paper-exact per-tensor abs-mean ternary weight scale (instead
+    # of per-output-channel row scale) to prevent single-neuron scale runaway.
+    per_tensor_weight_scale: bool = False
     rms_norm_eps: float = 1e-5
     # Residual-stream norm: "rms" (default) or "dyt" (Dynamic Tanh, arXiv:2503.10622).
     # QK-norm stays RMSNorm either way.
@@ -502,7 +508,10 @@ class MLXHBitLinear(nn.Module):
             if key[0] is not None and key in cache:
                 return cache[key]
         weight = self.weight if weight is None else weight
-        weight_scale = mx.maximum(mx.mean(mx.abs(weight), axis=-1, keepdims=True), 1e-5)
+        if self.config.per_tensor_weight_scale:
+            weight_scale = mx.maximum(mx.mean(mx.abs(weight)), 1e-5)
+        else:
+            weight_scale = mx.maximum(mx.mean(mx.abs(weight), axis=-1, keepdims=True), 1e-5)
         normalized = weight / weight_scale
         ternary = mx.where(normalized > 0.5, 1.0, mx.where(normalized < -0.5, -1.0, 0.0))
         quantized_weight = ternary * weight_scale
@@ -519,6 +528,7 @@ class MLXHBitLinear(nn.Module):
         self._pinned_packed = None
         can_pack = (
             prefer_packed
+            and not self.config.per_tensor_weight_scale
             and _recurrent_quantized_matmul.get()
             and self.weight.shape[-1] % 32 == 0
             # Prefer packed ternary GEMV whenever packing is valid (decode M=1 path uses fused kernel).
@@ -542,6 +552,8 @@ class MLXHBitLinear(nn.Module):
             return None
         if self._pinned_packed is not None:
             return self._pinned_packed
+        if self.config.per_tensor_weight_scale:
+            return None
         if not (_recurrent_quantized_matmul.get() and self.weight.shape[-1] % 32 == 0):
             return None
         cache = _effective_weight_cache.get()
@@ -2320,10 +2332,15 @@ class MLXHybridBlock(nn.Module):
             self.moe = MLXRFMoE(config) if config.use_rfmoe else None
             if self.moe is None:
                 self.up = MLXHBitLinear(hidden, intermediate * 2, config)
+                self.ffn_subln = nn.RMSNorm(intermediate, eps=config.rms_norm_eps) if config.ffn_subln else None
                 self.mid = MLXHBitLinear(intermediate, intermediate, config)
                 self.mid.weight = _identity_mid_weight(self.mid)
                 self.down = MLXHBitLinear(intermediate, hidden, config)
                 self.down.weight = self.down.weight * 0.01
+            else:
+                self.ffn_subln = None
+        if self.skip_mlp:
+            self.ffn_subln = None
         if self.attn_res_mode == "kimi":
             # Allocate both mixers so AttnResStream.start can seed them; skipped
             # half never calls its mix_* path. Sandwich attrs stay None to match
@@ -2383,12 +2400,15 @@ class MLXHybridBlock(nn.Module):
     def _dense_mlp(self, x: mx.array) -> mx.array:
         # Keep per-linear FP8 preparation; the fused FFN kernel omits it.
         gate, value = mx.split(self.up(x), 2, axis=-1)
-        hidden_act = nn.silu(self.mid(nn.silu(gate) * value))
+        swiglu = nn.silu(gate) * value
+        if self.ffn_subln is not None:
+            swiglu = self.ffn_subln(swiglu)
+        hidden_act = nn.silu(self.mid(swiglu))
         return self.down(hidden_act)
 
     def _norm_mlp(self, x: mx.array, cond: mx.array | None = None, checkpoint_activations: bool = False) -> mx.array:
         """mlp(mlp_norm(x)). A decode token runs three kernels: RMSNorm + up + swiglu,
-        mid + silu, down."""
+        [ffn_subln] + mid + silu, down."""
         folded = isinstance(cond, FoldedAda)
         if (
             (folded or (cond is None and self.ada_mlp is None))
@@ -2403,7 +2423,12 @@ class MLXHybridBlock(nn.Module):
                 norm_bias=cond.mlp_shift if folded else None,
                 epilogue="swiglu",
             )
-            hidden_act = self.mid.fused_decode(hidden_act, epilogue="silu")
+            hidden_act = self.mid.fused_decode(
+                hidden_act,
+                norm_weight=self.ffn_subln.weight if self.ffn_subln is not None else None,
+                norm_eps=self.ffn_subln.eps if self.ffn_subln is not None else 0.0,
+                epilogue="silu",
+            )
             return self.down.fused_decode(hidden_act)
         return self._mlp(self._mlp_norm(x, cond), checkpoint_activations)
 

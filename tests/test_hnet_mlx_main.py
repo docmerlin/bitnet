@@ -1653,7 +1653,13 @@ def test_hnet_train_cli_defaults_bitnet_vs_transformer() -> None:
     assert cfg_b.target_ratios == (2.5, 2.5, 2.5)
     assert cfg_b.capacity_factor == pytest.approx(1.2)
     assert seq_b == 1024
-    assert opts_b == {"bitnet_loops": 4, "mod_loop_capacity": 0.5, "hidden_loop_gate": True}
+    assert opts_b == {
+        "bitnet_loops": 4,
+        "mod_loop_capacity": 0.5,
+        "hidden_loop_gate": True,
+        "ffn_subln": True,
+        "mud_max_row_rms": 0.5,
+    }
 
     args_2s = parser.parse_args([
         "--corpus", "dummy.txt", "--main-backend", "bitnet", "--bitloom-stages", "2", "--no-mod-loop"
@@ -1663,7 +1669,13 @@ def test_hnet_train_cli_defaults_bitnet_vs_transformer() -> None:
     assert cfg_2.target_ratios == (3.0, 3.0)
     assert cfg_2.capacity_factor == pytest.approx(1.25)
     assert seq_2 == 1024
-    assert opts_2 == {"bitnet_loops": 4, "mod_loop_capacity": None, "hidden_loop_gate": False}
+    assert opts_2 == {
+        "bitnet_loops": 4,
+        "mod_loop_capacity": None,
+        "hidden_loop_gate": False,
+        "ffn_subln": True,
+        "mud_max_row_rms": 0.5,
+    }
 
     args_xfmr = parser.parse_args(["--corpus", "dummy.txt", "--main-backend", "transformer"])
     cfg_x, seq_x, opts_x = _resolve_cli_configs(args_xfmr)
@@ -1671,7 +1683,13 @@ def test_hnet_train_cli_defaults_bitnet_vs_transformer() -> None:
     assert cfg_x.target_ratios == (4.5,)
     assert cfg_x.capacity_factor == pytest.approx(1.5)
     assert seq_x == 512
-    assert opts_x == {"bitnet_loops": 1, "mod_loop_capacity": None, "hidden_loop_gate": False}
+    assert opts_x == {
+        "bitnet_loops": 1,
+        "mod_loop_capacity": None,
+        "hidden_loop_gate": False,
+        "ffn_subln": False,
+        "mud_max_row_rms": None,
+    }
 
 
 def test_calibrated_router_and_dechunk_offset_causality_and_streaming_parity(tmp_path) -> None:
@@ -1779,4 +1797,130 @@ def test_calibrated_router_and_dechunk_offset_causality_and_streaming_parity(tmp
     p2 = reloaded(prompt, use_static_capacity=False).logits
     mx.eval(p1, p2)
     assert float(mx.max(mx.abs(p1 - p2)).item()) < 1e-4
+
+
+def test_ffn_subln_per_tensor_scale_and_mud_max_row_rms(tmp_path) -> None:
+    """Verify #1 (ffn_subln + fused M=1 decode parity), #2 (per_tensor_weight_scale),
+    and #3 (MUD max_row_rms ceiling with cautious_weight_decay preserved)."""
+    from mlx_optim import MUD
+
+    # 1. MUD max_row_rms: leaves healthy rows untouched and caps runaway rows, while
+    # keeping cautious_weight_decay=True enabled.
+    opt = MUD(
+        learning_rate=1e-2,
+        weight_decay=0.05,
+        cautious_weight_decay=True,
+        max_row_rms=0.25,
+    )
+    w = mx.concatenate([mx.full((2, 64), 0.05), mx.full((2, 64), 2.0)], axis=0)
+    g = -mx.ones_like(w) * 0.1  # pushes outward so cautious decay stays 0
+    state: dict = {}
+    opt.init_single(w, state)
+    w_next = opt.apply_single(g, w, state)
+    mx.eval(w_next)
+    row_rms = mx.sqrt(mx.mean(w_next.astype(mx.float32) ** 2, axis=-1))
+    mx.eval(row_rms)
+    assert float(row_rms[0].item()) < 0.25  # healthy row untouched by cap
+    assert float(mx.max(row_rms).item()) <= 0.25 + 1e-3  # runaway row capped cleanly
+
+    # 2. ffn_subln=True: fused M=1 decode (_norm_mlp) matches dense _dense_mlp,
+    # and 3-stage BitLoom streaming generate() matches naive reference.
+    cfg = bitloom_config(
+        num_stages=3,
+        stage_dims=(32, 40, 48, 64),
+        encoder_layers=(1, 1, 1),
+        decoder_layers=(1, 1, 1),
+        target_ratios=(2.0, 2.0, 2.0),
+        mamba_d_state=8,
+        mamba_head_dim=16,
+        mamba_chunk_size=16,
+        n_layers_main=3,
+        n_heads_main=4,
+        ffn_multiplier_main=2.0,
+    )
+    main_cfg = main_config_for(cfg, num_loops=2, path_window_size=64, ffn_subln=True)
+    mx.random.seed(501)
+    model = build_bitloom(cfg, main_cfg, mod_loop_capacity=None, hidden_loop_gate=False)
+    for blk in model.inner_main_network.backbone.blocks:
+        if blk.ffn_subln is not None:
+            blk.ffn_subln.weight = mx.random.uniform(0.7, 1.3, shape=blk.ffn_subln.weight.shape)
+    mx.eval(model.parameters())
+
+    # Direct fused M=1 decode parity check on block 0 when packed!
+    blk0 = model.inner_main_network.backbone.blocks[0]
+    x_m1 = mx.random.normal((1, 1, 64))
+    y_dense = blk0._mlp(blk0._mlp_norm(x_m1, None), False)
+    blk0.eval()
+    for lin in (blk0.up, blk0.mid, blk0.down):
+        lin.pin_inference_weight(mx.float32, prefer_packed=True)
+    y_fused = blk0._norm_mlp(x_m1, None, False)
+    mx.eval(y_dense, y_fused)
+    assert float(mx.max(mx.abs(y_dense - y_fused)).item()) < 1e-3
+    for lin in (blk0.up, blk0.mid, blk0.down):
+        lin.clear_pinned_inference_weight()
+    blk0.train()
+
+    prompt = _tokens(1, 14, seed=31)
+    gen, stats = generate(model, prompt, max_new_bytes=8, eos_id=-1, compile_decode=True)
+    seq = prompt
+    for _ in range(8):
+        nxt = mx.argmax(model(seq, use_static_capacity=False).logits[:, -1:], axis=-1).astype(mx.int32)
+        seq = mx.concatenate([seq, nxt], axis=1)
+        mx.eval(seq)
+    mx.eval(gen)
+    assert stats.bytes_generated == 8
+    assert gen[0].tolist() == seq[0].tolist()
+
+    # 3. per_tensor_weight_scale=True: global shared scale + streaming parity + reload.
+    cfg_pt = bitloom_config(
+        num_stages=3,
+        stage_dims=(32, 40, 48, 64),
+        encoder_layers=(1, 1, 1),
+        decoder_layers=(1, 1, 1),
+        target_ratios=(2.0, 2.0, 2.0),
+        mamba_d_state=8,
+        mamba_head_dim=16,
+        mamba_chunk_size=16,
+        n_layers_main=3,
+        n_heads_main=4,
+        ffn_multiplier_main=2.0,
+        per_tensor_weight_scale=True,
+    )
+    main_cfg_pt = main_config_for(
+        cfg_pt, num_loops=2, path_window_size=64, ffn_subln=True, per_tensor_weight_scale=True
+    )
+    mx.random.seed(502)
+    m_pt = build_bitloom(cfg_pt, main_cfg_pt, mod_loop_capacity=None, hidden_loop_gate=False)
+    mx.eval(m_pt.parameters())
+    w_eff = m_pt.inner_main_network.backbone.blocks[0].up.effective_weight(mx.float32)
+    nz_vals = mx.abs(w_eff)
+    mx.eval(nz_vals)
+    # All non-zero quantized entries must share ONE exact scalar magnitude.
+    nz_np = np.asarray(nz_vals)
+    nz_pos = nz_np[nz_np > 1e-6]
+    assert np.allclose(nz_pos, nz_pos[0], atol=1e-5)
+
+    gen_pt, _ = generate(m_pt, prompt, max_new_bytes=6, eos_id=-1, compile_decode=True)
+    seq_pt = prompt
+    for _ in range(6):
+        nxt = mx.argmax(m_pt(seq_pt, use_static_capacity=False).logits[:, -1:], axis=-1).astype(mx.int32)
+        seq_pt = mx.concatenate([seq_pt, nxt], axis=1)
+        mx.eval(seq_pt)
+    mx.eval(gen_pt)
+    assert gen_pt[0].tolist() == seq_pt[0].tolist()
+
+    raw = (b"alpha beta gamma delta epsilon zeta eta theta\n" * 64)
+    cpath = write_byte_corpus(tmp_path / "pt.txt", raw)
+    tr = MLXHNetTrainer(
+        m_pt,
+        ByteCorpus([cpath], seq_len=128, offset=cfg_pt.offset),
+        HNetTrainingConfig(steps=2, batch_size=2, mud_max_row_rms=0.25, compile_step=True, seed=5),
+    )
+    hist = tr.train(log_fn=lambda _: None)
+    assert all(np.isfinite(r["loss"]) for r in hist)
+    ckpt = tr.save(tmp_path / "ckpt_pt")
+    reloaded = load_hnet_model(ckpt, dtype=mx.float32)
+    assert reloaded.inner_main_network.main_config.ffn_subln is True
+    assert reloaded.inner_main_network.main_config.per_tensor_weight_scale is True
+    assert reloaded.config.per_tensor_weight_scale is True
 

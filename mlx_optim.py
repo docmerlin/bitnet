@@ -258,10 +258,13 @@ class MUD(optim.Optimizer):
         eight_bit: bool = False,
         master_dtype: str = "float16",
         cautious_weight_decay: bool = True,
+        max_row_rms: float | None = None,
     ):
         super().__init__()
         if master_dtype not in MASTER_DTYPES:
             raise ValueError(f"Unsupported master dtype: {master_dtype}")
+        if max_row_rms is not None and float(max_row_rms) <= 0.0:
+            raise ValueError(f"max_row_rms must be positive or None, got {max_row_rms}")
         self._maybe_schedule("learning_rate", learning_rate)
         # Live coefficient: Python float or mx.array (warmup under mx.compile).
         self.momentum = momentum
@@ -271,6 +274,7 @@ class MUD(optim.Optimizer):
         self.eight_bit = eight_bit
         self.master_dtype = master_dtype
         self.cautious_weight_decay = cautious_weight_decay
+        self.max_row_rms = None if max_row_rms is None else float(max_row_rms)
 
     def init_single(self, parameter: mx.array, state: dict):
         if self.eight_bit and parameter.size >= QUANT_BLOCK_SIZE:
@@ -328,6 +332,17 @@ class MUD(optim.Optimizer):
         if self.cautious_weight_decay:
             decay = decay * cautious_decay(update, master_f32)
         next_master_f32 = master_f32 * (1.0 - decay) - learning_rate * update
+        if self.max_row_rms is not None and next_master_f32.ndim >= 2:
+            # Soft per-row RMS ceiling: preserves cautious update & cautious decay on
+            # healthy rows while stopping runaway bilinear super-neurons from escaping.
+            row_rms = mx.sqrt(
+                mx.mean(next_master_f32 * next_master_f32, axis=-1, keepdims=True) + 1e-12
+            )
+            proj_scale = mx.minimum(
+                mx.array(1.0, dtype=mx.float32),
+                mx.array(self.max_row_rms, dtype=mx.float32) / row_rms,
+            )
+            next_master_f32 = next_master_f32 * proj_scale
         if self.master_dtype == "float16":
             next_master_f32 = mx.clip(next_master_f32, -65504.0, 65504.0)
         master_parameter = next_master_f32.astype(MASTER_DTYPES[self.master_dtype])
@@ -419,6 +434,7 @@ class CMUD(optim.MultiOptimizer):
         cautious_weight_decay: bool = True,
         clion_interval: int = 1,
         mud_momentum_start: float | None = None,
+        mud_max_row_rms: float | None = None,
     ):
         self.mud_learning_rate = mud_learning_rate
         self.fallback_learning_rate = fallback_learning_rate
@@ -435,6 +451,7 @@ class CMUD(optim.MultiOptimizer):
         self.mud_momentum_start = (
             float(momentum) if mud_momentum_start is None else float(mud_momentum_start)
         )
+        self.mud_max_row_rms = mud_max_row_rms
         mud = MUD(
             mud_learning_rate,
             momentum,
@@ -444,6 +461,7 @@ class CMUD(optim.MultiOptimizer):
             mud_eight_bit,
             mud_master_dtype,
             cautious_weight_decay,
+            max_row_rms=mud_max_row_rms,
         )
         embedding = CLion(self.embedding_learning_rate, betas, eight_bit)
         clion = CLion(fallback_learning_rate, betas, eight_bit)

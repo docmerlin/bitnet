@@ -298,6 +298,11 @@ def main() -> None:
     parser.add_argument("--seq-len", type=int, default=1024)
     parser.add_argument("--n-layers-main", type=int, default=6)
     parser.add_argument("--num-loops", type=int, default=4)
+    parser.add_argument("--ffn-subln", action="store_true", default=True)
+    parser.add_argument("--no-ffn-subln", action="store_false", dest="ffn_subln")
+    parser.add_argument("--per-tensor-weight-scale", action="store_true")
+    parser.add_argument("--mud-max-row-rms", type=float, default=0.5)
+    parser.add_argument("--stop-after", type=int, default=None, help="Optional early stop step while keeping full --steps LR schedule")
     parser.add_argument("--lr", type=float, default=8e-4)
     parser.add_argument("--fallback-lr", type=float, default=3e-4)
     parser.add_argument("--weight-decay", type=float, default=0.05)
@@ -344,12 +349,15 @@ def main() -> None:
             num_stages=3,
             n_layers_main=args.n_layers_main,
             n_heads_main=8,
+            per_tensor_weight_scale=args.per_tensor_weight_scale,
         )
         main_cfg = main_config_for(
             cfg,
             num_loops=args.num_loops,
             block_size=1,
             path_window_size=256,
+            ffn_subln=args.ffn_subln,
+            per_tensor_weight_scale=args.per_tensor_weight_scale,
         )
         model = build_bitloom(
             cfg,
@@ -377,6 +385,7 @@ def main() -> None:
         mud_eight_bit=True,
         mud_momentum_start=0.85,
         mud_momentum_warmup=min(300, max(1, args.steps // 10)),
+        mud_max_row_rms=args.mud_max_row_rms,
         compile_step=True,
         log_every=args.log_every,
         seed=args.seed,
@@ -466,13 +475,14 @@ def main() -> None:
         val_logs.append({"step": 0, "mb_seen": 0.0, "wall_s": 0.0, **val0})
         print(f"[step     0/{args.steps}] (  0.00 MB) | val={val0['overall_bpb']:.3f} | comp={val0['overall_total_comp']:.2f}x", flush=True)
 
-    eval_points = set(range(args.eval_every, args.steps + 1, args.eval_every))
+    end_step = args.steps if args.stop_after is None else min(args.steps, int(args.stop_after))
+    eval_points = set(range(args.eval_every, end_step + 1, args.eval_every))
     for early_s in (250, 500):
-        if early_s < args.steps:
+        if early_s < end_step:
             eval_points.add(early_s)
-    eval_points.add(args.steps)
+    eval_points.add(end_step)
 
-    for s in range(start_step, args.steps):
+    for s in range(start_step, end_step):
         t0 = time.perf_counter()
         row = trainer.step(s)
         dt = time.perf_counter() - t0

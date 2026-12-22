@@ -131,6 +131,7 @@ def main_config_for(
         num_coda_layers=coda,
         num_loops=1,
         block_size=1,
+        ffn_subln=True,
         use_engram=False,
         mtp_depth=0,
     )
