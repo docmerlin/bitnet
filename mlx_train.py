@@ -36,7 +36,14 @@ from utils import replace_with_symlink
 
 
 _MEMORY_STATE_NAMES = (".memory_m", ".memory_z", ".memory_initialized")
-_RFMOE_RUNTIME_STATE_NAMES = (".last_gate", ".last_usage", ".last_density")
+_RFMOE_RUNTIME_STATE_NAMES = (
+    ".last_gate",
+    ".last_gate_mask",
+    ".last_usage",
+    ".last_fire_rate",
+    ".last_density",
+    ".last_score_mean",
+)
 # Retired mix/level arrays from the old activation-quant ramp. New models do
 # not store them; skip the names so old checkpoints still load and new files
 # do not keep leftover keys.

@@ -43,6 +43,8 @@ _path_decode_mode: ContextVar[str] = ContextVar("path_decode_mode", default="las
 _path_pointwise_mode: ContextVar[bool] = ContextVar("path_pointwise_mode", default=False)
 _path_token_gate: ContextVar[mx.array | None] = ContextVar("path_token_gate", default=None)
 _path_disable_topk: ContextVar[bool] = ContextVar("path_disable_topk", default=False)
+_rfmoe_valid_mask: ContextVar[mx.array | None] = ContextVar("rfmoe_valid_mask", default=None)
+_rfmoe_accumulating: ContextVar[bool] = ContextVar("rfmoe_accumulating", default=False)
 
 
 def _key_gate_logit_bias(key_gate: mx.array) -> mx.array:
@@ -120,6 +122,7 @@ class MLXBitNetConfig:
     rfmoe_rank: int | None = None
     rfmoe_theta: float = 0.01
     rfmoe_backend: str = "auto"
+    rfmoe_norm_scores: bool = False
     mtp_depth: int = 0
     # Residual path: "kimi" = Block AttnRes (arXiv:2603.15031); "sandwich" = legacy scale residual.
     attn_res_mode: str = "kimi"
@@ -855,6 +858,7 @@ class MLXRFMoE(nn.Module):
         expert_dim = config.rfmoe_expert_dim or config.intermediate_size // 4
         rank = config.rfmoe_rank or max(1, config.hidden_size // 16)
         self.theta = config.rfmoe_theta
+        self.norm_scores = bool(config.rfmoe_norm_scores)
         self.backend = (
             "hybrid"
             if config.rfmoe_backend == "auto" and mx.metal.is_available()
@@ -865,9 +869,24 @@ class MLXRFMoE(nn.Module):
         self.experts = [MLXRFMoEExpert(config, expert_dim, rank) for _ in range(config.rfmoe_num_experts)]
         self.usage_ema = mx.full((config.rfmoe_num_experts,), 1.0 / config.rfmoe_num_experts)
         self.last_usage = mx.zeros((config.rfmoe_num_experts,))
+        self.last_fire_rate = mx.zeros((config.rfmoe_num_experts,))
         self.last_gate = mx.zeros((config.rfmoe_num_experts, 1))
+        self.last_gate_mask = mx.ones((1,))
         self.last_density = mx.array(0.0)
-        self.freeze(keys=["usage_ema", "last_usage", "last_gate", "last_density"], recurse=False)
+        self.last_score_mean = mx.array(1.0)
+        self._loop_stats: list | None = None
+        self.freeze(
+            keys=[
+                "usage_ema",
+                "last_usage",
+                "last_fire_rate",
+                "last_gate",
+                "last_gate_mask",
+                "last_density",
+                "last_score_mean",
+            ],
+            recurse=False,
+        )
 
     @staticmethod
     def _grouped_linear(x: mx.array, layers: list[MLXHBitLinear], expert_indices: mx.array) -> mx.array:
@@ -923,9 +942,14 @@ class MLXRFMoE(nn.Module):
             expert_offsets,
         )
 
-    def _scores(self, flat: mx.array):
+    def _scores_with_raw(self, flat: mx.array):
         a_gates = [expert.a_gate for expert in self.experts]
-        score_input = a_gates[0].prepare_input(flat)
+        score_src = flat
+        if self.norm_scores:
+            xf = flat.astype(mx.float32)
+            rms = mx.sqrt(mx.mean(xf * xf, axis=-1, keepdims=True) + 1e-6)
+            score_src = (xf / rms).astype(flat.dtype)
+        score_input = a_gates[0].prepare_input(score_src)
         a_gate = a_gates[0].effective_weight(
             score_input.dtype,
             mx.stack([layer.weight for layer in a_gates]),
@@ -933,12 +957,17 @@ class MLXRFMoE(nn.Module):
         )
         z = mx.einsum("td,erd->etr", score_input, a_gate)
         biases = mx.stack([expert.bias for expert in self.experts])
-        gate_stack = mx.maximum(_safe_norm(z, axis=-1) - biases, 0.0)
+        raw_score = _safe_norm(z, axis=-1)
+        gate_stack = mx.maximum(raw_score - biases, 0.0)
+        return z, gate_stack, raw_score
+
+    def _scores(self, flat: mx.array):
+        z, gate_stack, _ = self._scores_with_raw(flat)
         return z, gate_stack
 
     def _metal_forward_arrays(self, x: mx.array):
         flat = x.reshape(-1, x.shape[-1])
-        z, gate_stack = self._scores(flat)
+        z, gate_stack, raw_score = self._scores_with_raw(flat)
         active = gate_stack >= self.theta
         b_gates = [expert.b_gate for expert in self.experts]
         w_ups = [expert.w_up for expert in self.experts]
@@ -949,11 +978,11 @@ class MLXRFMoE(nn.Module):
         hidden = nn.silu(self._metal_grouped_linear(hidden, w_mids, active))
         contribution = self._metal_grouped_linear(hidden, w_downs, active)
         output = mx.sum(gate_stack[..., None] * contribution, axis=0)
-        return output.reshape(x.shape), gate_stack, mx.mean(active)
+        return output.reshape(x.shape), gate_stack, mx.mean(active), raw_score
 
     def _host_forward_arrays(self, x: mx.array):
         flat = x.reshape(-1, x.shape[-1])
-        z, gate_stack = self._scores(flat)
+        z, gate_stack, raw_score = self._scores_with_raw(flat)
 
         active = np.argwhere(np.array(gate_stack >= self.theta))
         output = mx.zeros_like(flat)
@@ -972,11 +1001,11 @@ class MLXRFMoE(nn.Module):
             contribution = self._grouped_linear(hidden, w_downs, expert_indices)
             output = output.at[token_indices].add(selected_gates[:, None] * contribution)
         hard_density = mx.array(active.shape[0] / max(gate_stack.size, 1))
-        return output.reshape(x.shape), gate_stack, hard_density
+        return output.reshape(x.shape), gate_stack, hard_density, raw_score
 
     def _hybrid_forward_arrays(self, x: mx.array):
         flat = x.reshape(-1, x.shape[-1])
-        z, gate_stack = self._scores(flat)
+        z, gate_stack, raw_score = self._scores_with_raw(flat)
         active = gate_stack >= self.theta
         active_pairs = np.argwhere(np.array(active))
         expert_indices = mx.array(active_pairs[:, 0], dtype=mx.uint32)
@@ -1024,7 +1053,7 @@ class MLXRFMoE(nn.Module):
             expert_offsets,
         )
         output = mx.sum(gate_stack[..., None] * contribution, axis=0)
-        return output.reshape(x.shape), gate_stack, mx.mean(active)
+        return output.reshape(x.shape), gate_stack, mx.mean(active), raw_score
 
     def forward_arrays(self, x: mx.array):
         if self.backend == "metal":
@@ -1033,16 +1062,56 @@ class MLXRFMoE(nn.Module):
             return self._hybrid_forward_arrays(x)
         return self._host_forward_arrays(x)
 
-    def update_stats(self, gate_stack: mx.array, hard_density: mx.array) -> None:
-        if self.training:
-            self.last_gate = gate_stack
-            self.last_usage = mx.mean(gate_stack, axis=1)
-            self.last_density = hard_density
-            self.usage_ema = 0.99 * self.usage_ema + 0.01 * mx.stop_gradient(self.last_usage)
+    def _finalize_loop_stats(self, entries: list) -> None:
+        total_toks = mx.maximum(sum(e[3] for e in entries), mx.array(1.0, dtype=mx.float32))
+        fire_rate = sum(e[0] for e in entries) / total_toks
+        usage = sum(e[1] for e in entries) / total_toks
+        score_mean = sum(e[2] for e in entries) / (total_toks * float(len(self.experts)))
+        first_gate, first_mask = entries[0][4], entries[0][5]
+        self.last_gate = first_gate
+        self.last_gate_mask = (
+            first_mask.reshape(-1).astype(mx.float32)
+            if first_mask is not None
+            else mx.ones((first_gate.shape[1],), dtype=mx.float32)
+        )
+        self.last_fire_rate = mx.stop_gradient(fire_rate)
+        self.last_usage = usage
+        self.last_density = mx.stop_gradient(mx.mean(fire_rate))
+        self.last_score_mean = mx.stop_gradient(score_mean)
+        self.usage_ema = 0.99 * self.usage_ema + 0.01 * mx.stop_gradient(fire_rate)
+
+    def update_stats(
+        self,
+        gate_stack: mx.array,
+        hard_density: mx.array,
+        raw_score: mx.array | None = None,
+    ) -> None:
+        if not self.training:
+            return
+        v_mask = _rfmoe_valid_mask.get()
+        active_f = (gate_stack >= self.theta).astype(mx.float32)
+        gate_f = gate_stack.astype(mx.float32)
+        score_f = raw_score.astype(mx.float32) if raw_score is not None else gate_f
+        if v_mask is not None:
+            m = v_mask.reshape(-1).astype(mx.float32)
+            tok_count = mx.sum(m)
+            act_sum = mx.sum(active_f * m[None, :], axis=1)
+            gate_sum = mx.sum(gate_f * m[None, :], axis=1)
+            score_sum = mx.sum(score_f * m[None, :])
+        else:
+            tok_count = mx.array(float(gate_stack.shape[1]), dtype=mx.float32)
+            act_sum = mx.sum(active_f, axis=1)
+            gate_sum = mx.sum(gate_f, axis=1)
+            score_sum = mx.sum(score_f)
+        entry = (act_sum, gate_sum, score_sum, tok_count, gate_stack, v_mask)
+        if _rfmoe_accumulating.get() and self._loop_stats is not None:
+            self._loop_stats.append(entry)
+        else:
+            self._finalize_loop_stats([entry])
 
     def __call__(self, x: mx.array) -> mx.array:
-        output, gate_stack, hard_density = self.forward_arrays(x)
-        self.update_stats(gate_stack, hard_density)
+        output, gate_stack, hard_density, raw_score = self.forward_arrays(x)
+        self.update_stats(gate_stack, hard_density, raw_score)
         return output
 
     def aux_losses(self, s: float, alpha: float):
@@ -1056,7 +1125,13 @@ class MLXRFMoE(nn.Module):
         target = ranks ** (-s)
         target = (1.0 - alpha) * target / mx.sum(target) + alpha / len(self.experts)
         locality = mx.sum(target * (mx.log(mx.maximum(target, 1e-8)) - mx.log(mx.maximum(ranked, 1e-8))))
-        centered = last_gate - mx.mean(last_gate, axis=1, keepdims=True)
+        if self.last_gate_mask is not None and self.last_gate_mask.shape[0] == last_gate.shape[1]:
+            m = self.last_gate_mask.astype(mx.float32)[None, :]
+            denom = mx.maximum(mx.sum(m), 1.0)
+            mean_g = mx.sum(last_gate * m, axis=1, keepdims=True) / denom
+            centered = (last_gate - mean_g) * m
+        else:
+            centered = last_gate - mx.mean(last_gate, axis=1, keepdims=True)
         normalized = _safe_normalize(centered, axis=1, floor=1e-8)
         correlation = normalized @ normalized.T
         off_diagonal = correlation - mx.diag(mx.diag(correlation))
@@ -2437,11 +2512,11 @@ class MLXHybridBlock(nn.Module):
             raise RuntimeError("MLP skipped on this block (skip_first_prelude_mlp)")
         if self.moe is not None:
             if checkpoint_activations and self.moe.backend != "hybrid":
-                output, gate_stack, hard_density = activation_checkpoint(
+                output, gate_stack, hard_density, raw_score = activation_checkpoint(
                     self.moe,
                     self.moe.forward_arrays,
                 )(x)
-                self.moe.update_stats(gate_stack, hard_density)
+                self.moe.update_stats(gate_stack, hard_density, raw_score)
                 return output
             return self.moe(x)
         run_mlp = activation_checkpoint(self, self._dense_mlp) if checkpoint_activations else self._dense_mlp
@@ -3670,6 +3745,7 @@ class MLXBitNet(nn.Module):
         alpha: float,
         *,
         layer_range: tuple[int, int] | None = None,
+        average: bool = False,
     ):
         density = mx.array(0.0)
         locality = mx.array(0.0)
@@ -3683,8 +3759,91 @@ class MLXBitNet(nn.Module):
                 locality = locality + layer_locality
                 diversity = diversity + layer_diversity
                 hard_densities.append(block.moe.last_density)
+        if average and hard_densities:
+            inv_n = 1.0 / float(len(hard_densities))
+            density = density * inv_n
+            locality = locality * inv_n
+            diversity = diversity * inv_n
         hard = mx.mean(mx.stack(hard_densities)) if hard_densities else mx.array(0.0)
         return density, locality, diversity, hard
+
+    @staticmethod
+    def _rfmoe_staircase_target_rates(
+        num_experts: int,
+        density_target: float,
+        *,
+        use_zipf: bool,
+        s: float,
+        alpha: float,
+        max_rate: float = 0.95,
+    ) -> np.ndarray:
+        """Sorted descending per-rank target firing rates averaging ``density_target``."""
+        d = float(np.clip(density_target, 1e-4, max_rate))
+        if not use_zipf or s <= 0.0:
+            return np.full((num_experts,), d, dtype=np.float32)
+        ranks = np.arange(1, num_experts + 1, dtype=np.float64)
+        weights = ranks ** (-float(s))
+        pi = (1.0 - float(alpha)) * weights / np.sum(weights) + float(alpha) / num_experts
+        budget = d * num_experts
+        rates = np.zeros(num_experts, dtype=np.float64)
+        free = np.ones(num_experts, dtype=bool)
+        for _ in range(num_experts):
+            rem_pi = pi[free]
+            rem_sum = float(np.sum(rem_pi))
+            if rem_sum <= 1e-12:
+                break
+            alloc = budget * (rem_pi / rem_sum)
+            over = alloc > max_rate
+            if not np.any(over):
+                rates[free] = alloc
+                break
+            free_idx = np.flatnonzero(free)
+            capped = free_idx[over]
+            rates[capped] = max_rate
+            budget -= max_rate * len(capped)
+            free[capped] = False
+        return rates.astype(np.float32)
+
+    def update_rfmoe_biases(
+        self,
+        *,
+        density_target: float = 0.25,
+        bias_lr: float = 0.05,
+        use_zipf: bool = False,
+        s: float = 1.0,
+        alpha: float = 0.1,
+    ) -> None:
+        """Aux-loss-free symmetric per-expert bias controller (DeepSeek-V3 style).
+
+        Nudges each expert's threshold ``bias`` proportionally to
+        ``(fire_rate - target_rate) * score_mean``, automatically lowering bias
+        on dead experts (``fire_rate == 0``) so permanent ReLU collapse cannot occur.
+        """
+        updated: list[mx.array] = []
+        for block in self.blocks:
+            moe = block.moe
+            if moe is None:
+                continue
+            n_exp = len(moe.experts)
+            rates_by_rank = self._rfmoe_staircase_target_rates(
+                n_exp, density_target, use_zipf=use_zipf, s=s, alpha=alpha
+            )
+            fire = np.asarray(moe.last_fire_rate.astype(mx.float32))
+            ema = np.asarray(moe.usage_ema.astype(mx.float32))
+            usage = np.asarray(moe.last_usage.astype(mx.float32))
+            score_scale = max(float(moe.last_score_mean.astype(mx.float32).item()), 0.1)
+            order = np.argsort(-(ema + 1e-4 * usage))
+            target_per_expert = np.empty(n_exp, dtype=np.float32)
+            target_per_expert[order] = rates_by_rank
+            step_deltas = float(bias_lr) * score_scale * (fire - target_per_expert)
+            for idx, expert in enumerate(moe.experts):
+                b_dtype = expert.bias.dtype
+                b_val = float(expert.bias.astype(mx.float32).item())
+                b_new = float(np.clip(b_val + float(step_deltas[idx]), -2.0, 20.0))
+                expert.bias = mx.array([b_new], dtype=b_dtype)
+                updated.append(expert.bias)
+        if updated:
+            mx.eval(*updated)
 
     def logits_from(self, hidden: mx.array) -> mx.array:
         """Unembed. The one place that knows whether the head is tied."""
@@ -3882,6 +4041,13 @@ class MLXBitNet(nn.Module):
         # the whole padded/MoD forward (prelude, all loops, and coda).
         disable_topk_all = mod_loop_capacity is not None or (mod_single_doc and segment_ids is not None)
         outer_tk_tok = _path_disable_topk.set(True) if disable_topk_all else None
+        accum_rfmoe = bool(self.training and self.config.use_rfmoe)
+        rfmoe_acc_tok = _rfmoe_accumulating.set(True) if accum_rfmoe else None
+        rfmoe_mask_tok = _rfmoe_valid_mask.set(mod_valid_mask) if accum_rfmoe else None
+        if accum_rfmoe:
+            for blk in self.blocks:
+                if blk.moe is not None:
+                    blk.moe._loop_stats = []
         try:
             # Prelude: one AttnRes segment (or sandwich stack).
             x = self._run_block_stack(
@@ -4011,6 +4177,7 @@ class MLXBitNet(nn.Module):
                             sub_x, post, residual = self.loop_hc.project_in(sub_streams)
                             pw_tok = _path_pointwise_mode.set(True) if identity_path_gate else None
                             tg_tok = _path_token_gate.set(sub_g) if identity_path_gate else None
+                            sub_rf_tok = _rfmoe_valid_mask.set(sub_mask) if accum_rfmoe else None
                             try:
                                 sub_x = self._run_block_stack(
                                     self.blocks[prelude_end:recurrent_end],
@@ -4023,6 +4190,8 @@ class MLXBitNet(nn.Module):
                                     persist_memory=persist_memory,
                                 )
                             finally:
+                                if sub_rf_tok is not None:
+                                    _rfmoe_valid_mask.reset(sub_rf_tok)
                                 if pw_tok is not None:
                                     _path_pointwise_mode.reset(pw_tok)
                                 if tg_tok is not None:
@@ -4095,6 +4264,16 @@ class MLXBitNet(nn.Module):
             )
             return self.norm(x)
         finally:
+            if accum_rfmoe:
+                for blk in self.blocks:
+                    if blk.moe is not None:
+                        if blk.moe._loop_stats:
+                            blk.moe._finalize_loop_stats(blk.moe._loop_stats)
+                        blk.moe._loop_stats = None
+            if rfmoe_mask_tok is not None:
+                _rfmoe_valid_mask.reset(rfmoe_mask_tok)
+            if rfmoe_acc_tok is not None:
+                _rfmoe_accumulating.reset(rfmoe_acc_tok)
             if outer_tk_tok is not None:
                 _path_disable_topk.reset(outer_tk_tok)
 

@@ -1162,7 +1162,18 @@ val BPB 8.29 → 4.00, learned compression 2.02x → 3.42x (target 4.0x), stream
     - Dense BitLoom (`6.32M`, `ffn_subln`): `2.602 bpb` (`T 2.342 / M 2.847 / C 2.618`), **`52.8 KB/s`**, `1.72 GiB`, **`636.0 B/s`** stream
     - RFMoE Density-Only (`9.53M`, `E=8`, `d=0.25`, `metal`): **`2.589 bpb`** (**−0.013**, beats Dense on all 3 domains: `T 2.335 / M 2.822 / C 2.611`), `12.6 KB/s`, `1.89 GiB`, `468.2 B/s` stream; density overshot `0.71 → 0.21 → 0.000` once `lam` peaked at `0.263` (zero-grad collapse after ReLU gate cutoff)
     - RFMoE + Zipf + Div (`9.53M`, `loc=0.02`, `div=0.01`, `curr=0.3`): `2.704 bpb`, `12.9 KB/s`, `1.94 GiB`, `347.2 B/s` stream; prevented full collapse (`d=0.125`, 1/8 expert active) but `loc=0.02` over-concentrated usage (`top2=96.4%`, `top4=97.9%`).
-  - Follow-ups before making RFMoE a default: (1) fuse/optimize Metal `masked_grouped_linear` (currently ~4.2× slower than dense on small compressed core sequences), (2) damp adaptive-λ overshoot + tune gentler `locality_coef` (`~1e-3–5e-3`) or leaky gate recovery so density holds cleanly near `0.25`.
+  - Follow-ups before making RFMoE a default: (1) fuse/optimize Metal `masked_grouped_linear` (currently ~2.5× slower than dense on small compressed core sequences), (2) test at 56M+ scale / higher Zipf skew `s=1.5–2.0` for VRAM hot/cold offloading.
+- [x] **Eliminate RFMoE expert collapse via Option A (aux-loss-free symmetric bias controller + `rfmoe_norm_scores` + masked multi-loop MoD stats).**
+  - Root-caused v1 collapse via per-layer diagnostics (`L0`–`L3`): (1) one-sided `lam * ReLU(||z||-b)` + C-Lion `cautious_mask` created an irreversible dead-ReLU trap once `b > max ||z||`; (2) `mlp_norm.weight` shrank ~14× (`||z||` `2.44 → 0.17`) to cheat `density_loss` while sign-based C-Lion caused 200× multiplicative `lam` integral windup; (3) MoD-Loop recurrent blocks (`L1`/`L2`) overwrote Loops 0–2 with Loop 3's empty zero-padded buffer (`sh=128`, `d=0.000`); (4) layer-summed Zipf KL pushed Ranks 2–8 past the dead-ReLU cliff (`d=0.125`, `top2=96.4%`).
+  - Fixes (`mlx_model.py`, `hnet/mlx_main.py`, `hnet/mlx_train.py`, `mlx_train.py`):
+    - Symmetric scale-invariant per-expert bias controller (`update_rfmoe_biases`, DeepSeek-V3 style generalized to water-filled Zipf staircase target rates; freezes `bias` out of gradient descent so dead experts auto-revive even at `d=0.0`, default on via `rfmoe_bias_controller=True`, `--rfmoe-use-zipf-bias`).
+    - Unit-RMS score input normalization (`rfmoe_norm_scores=True` default in BitLoom `main_config_for`) decouples routing scores from `mlp_norm.weight`.
+    - Masked multi-loop stat accumulation (`_rfmoe_valid_mask`, `_rfmoe_accumulating`) across Loops `0..R-1` on real chunks only + layer-averaged `rfmoe_aux_losses(..., average=True)`.
+  - Verified **150/150** tests passing (including dead-expert revival from `b=8.0` and MoD-Loop stat preservation).
+  - Re-ran controlled 3-arm A/B (`runs/bitloom_rfmoe_ab_v2/`, `8.19 MB`, `1,000 steps × B=8×1024`):
+    - Dense BitLoom (`6.32M`): `2.603 bpb` (`T 2.349 / M 2.834 / C 2.625`), `49.6 KB/s`, `1.72 GiB`, `580.3 B/s` stream
+    - RFMoE BiasCtrl Uniform (`9.53M`, `E=8`, `d=0.25`): `2.598 bpb` (`T 2.359 / M 2.825 / C 2.611`), `19.6 KB/s`, `1.87 GiB`, `528.5 B/s` stream | **`d=0.250`**, `top2=27.7%`, `top4=53.1%`
+    - **RFMoE BiasCtrl Zipf (`9.53M`, `E=8`, `d=0.25`, `s=1.0`, `α=0.1`)**: **`2.591 bpb`** (**−0.012** vs Dense, **−0.007** vs Uniform, **−0.113** vs v1 Zipf; beats Dense on all 3 domains: `T 2.347 / M 2.824 / C 2.601`), `19.7 KB/s` (**+56%** vs v1), `1.95 GiB`, `483.1 B/s` stream (**+39%** vs v1) | **`d=0.243`**, **`top2=51.0%`**, **`top4=72.8%`** (matching `52.1% / 73.9%` theoretical Zipf, `loc KL=0.106` vs `40.16` in v1!).
 
 Controlled 3-arm A/B (2026-12-14, same 4.3M BitLoom setup, 200 steps, seed 42, `README.md` val):
 

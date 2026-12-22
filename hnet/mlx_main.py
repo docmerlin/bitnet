@@ -136,6 +136,8 @@ def main_config_for(
         mtp_depth=0,
     )
     settings.update(overrides)
+    if settings.get("use_rfmoe") and "rfmoe_norm_scores" not in overrides:
+        settings["rfmoe_norm_scores"] = True
     return MLXBitNetConfig(**settings)
 
 

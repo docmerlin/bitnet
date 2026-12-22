@@ -117,6 +117,9 @@ class HNetTrainingConfig:
     rfmoe_density_target: float = 0.25
     rfmoe_density_eta: float = 0.01
     rfmoe_density_lambda_init: float = 1e-3
+    rfmoe_bias_controller: bool = True
+    rfmoe_bias_lr: float = 0.05
+    rfmoe_use_zipf_bias: bool = False
     rfmoe_locality_coef: float = 0.0
     rfmoe_diversity_coef: float = 0.0
     rfmoe_zipf_s: float = 1.0
@@ -158,6 +161,19 @@ class MLXHNetTrainer:
             if self.config.ratio_loss_weight is None
             else self.config.ratio_loss_weight
         )
+        inner_main = self.model.inner_main_network
+        self._use_rfmoe = bool(
+            hasattr(inner_main, "main_config")
+            and getattr(inner_main.main_config, "use_rfmoe", False)
+        )
+        self.rfmoe_density_lambda = float(self.config.rfmoe_density_lambda_init)
+        if self._use_rfmoe and self.config.rfmoe_bias_controller:
+            # Aux-loss-free bias controller owns expert threshold biases directly;
+            # freeze them so gradient descent / C-Lion never fights the controller.
+            for blk in inner_main.backbone.blocks:
+                if blk.moe is not None:
+                    for exp in blk.moe.experts:
+                        exp.freeze(keys=["bias"], recurse=False)
         self.optimizer = HNetCMUD(
             mud_learning_rate=self.config.learning_rate,
             fallback_learning_rate=self.config.fallback_learning_rate,
@@ -178,12 +194,6 @@ class MLXHNetTrainer:
             float(self.optimizer.embedding_learning_rate),
             float(self.optimizer.fallback_learning_rate),
         ]
-        inner_main = self.model.inner_main_network
-        self._use_rfmoe = bool(
-            hasattr(inner_main, "main_config")
-            and getattr(inner_main.main_config, "use_rfmoe", False)
-        )
-        self.rfmoe_density_lambda = float(self.config.rfmoe_density_lambda_init)
         if (
             self.config.compile_step
             and self._use_rfmoe
@@ -261,14 +271,15 @@ class MLXHNetTrainer:
             rf_diversity = mx.array(0.0, dtype=mx.float32)
             if self._use_rfmoe:
                 rf_density, rf_locality, rf_diversity, rf_hard_density = (
-                    inner_main.backbone.rfmoe_aux_losses(rfmoe_s, rfmoe_alpha)
+                    inner_main.backbone.rfmoe_aux_losses(rfmoe_s, rfmoe_alpha, average=True)
                 )
                 rf_hard_density = rf_hard_density.astype(mx.float32)
                 rf_locality = rf_locality.astype(mx.float32)
                 rf_diversity = rf_diversity.astype(mx.float32)
-                total = total + rfmoe_lam * rf_density.astype(mx.float32)
-                if self.config.rfmoe_locality_coef > 0.0:
-                    total = total + self.config.rfmoe_locality_coef * rf_locality
+                if not self.config.rfmoe_bias_controller:
+                    total = total + rfmoe_lam * rf_density.astype(mx.float32)
+                    if self.config.rfmoe_locality_coef > 0.0:
+                        total = total + self.config.rfmoe_locality_coef * rf_locality
                 if self.config.rfmoe_diversity_coef > 0.0:
                     total = total + self.config.rfmoe_diversity_coef * rf_diversity
 
@@ -583,11 +594,23 @@ class MLXHNetTrainer:
         self._recent_max_boundaries.append(max_b_val)
 
         if self._use_rfmoe:
-            factor = 1.0 + self.config.rfmoe_density_eta
-            if rf_density_val > self.config.rfmoe_density_target:
-                self.rfmoe_density_lambda = min(self.rfmoe_density_lambda * factor, 1e3)
-            elif rf_density_val < self.config.rfmoe_density_target:
-                self.rfmoe_density_lambda = max(self.rfmoe_density_lambda / factor, 1e-6)
+            if self.config.rfmoe_bias_controller:
+                use_zipf = bool(
+                    self.config.rfmoe_use_zipf_bias or self.config.rfmoe_locality_coef > 0.0
+                )
+                self.model.inner_main_network.backbone.update_rfmoe_biases(
+                    density_target=self.config.rfmoe_density_target,
+                    bias_lr=self.config.rfmoe_bias_lr,
+                    use_zipf=use_zipf,
+                    s=rf_s_val,
+                    alpha=rf_alpha_val,
+                )
+            else:
+                factor = 1.0 + self.config.rfmoe_density_eta
+                if rf_density_val > self.config.rfmoe_density_target:
+                    self.rfmoe_density_lambda = min(self.rfmoe_density_lambda * factor, 1e3)
+                elif rf_density_val < self.config.rfmoe_density_target:
+                    self.rfmoe_density_lambda = max(self.rfmoe_density_lambda / factor, 1e-6)
 
         return {
             "step": float(step_index),
@@ -682,7 +705,14 @@ class MLXHNetTrainer:
 
 
 _MEMORY_STATE_NAMES = (".memory_m", ".memory_z", ".memory_initialized")
-_RFMOE_RUNTIME_STATE_NAMES = (".last_gate", ".last_usage", ".last_density")
+_RFMOE_RUNTIME_STATE_NAMES = (
+    ".last_gate",
+    ".last_gate_mask",
+    ".last_usage",
+    ".last_fire_rate",
+    ".last_density",
+    ".last_score_mean",
+)
 _TRANSIENT_STATE_NAMES = _MEMORY_STATE_NAMES + _RFMOE_RUNTIME_STATE_NAMES
 
 
@@ -770,6 +800,10 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--rfmoe-density-target", type=float, default=0.25)
     parser.add_argument("--rfmoe-density-eta", type=float, default=0.01)
     parser.add_argument("--rfmoe-density-lambda-init", type=float, default=1e-3)
+    parser.add_argument("--no-rfmoe-bias-controller", action="store_true")
+    parser.add_argument("--rfmoe-bias-lr", type=float, default=0.05)
+    parser.add_argument("--rfmoe-use-zipf-bias", action="store_true")
+    parser.add_argument("--no-rfmoe-norm-scores", action="store_true")
     parser.add_argument("--rfmoe-locality-coef", type=float, default=0.0)
     parser.add_argument("--rfmoe-diversity-coef", type=float, default=0.0)
     parser.add_argument("--rfmoe-zipf-s", type=float, default=1.0)
@@ -913,6 +947,7 @@ def main() -> None:
             rfmoe_rank=args.rfmoe_rank,
             rfmoe_theta=args.rfmoe_theta,
             rfmoe_backend=bitloom_opts["rfmoe_backend"],
+            rfmoe_norm_scores=not args.no_rfmoe_norm_scores,
             ffn_subln=bitloom_opts["ffn_subln"],
             per_tensor_weight_scale=args.per_tensor_weight_scale,
         )
@@ -957,6 +992,9 @@ def main() -> None:
         rfmoe_density_target=args.rfmoe_density_target,
         rfmoe_density_eta=args.rfmoe_density_eta,
         rfmoe_density_lambda_init=args.rfmoe_density_lambda_init,
+        rfmoe_bias_controller=not args.no_rfmoe_bias_controller,
+        rfmoe_bias_lr=args.rfmoe_bias_lr,
+        rfmoe_use_zipf_bias=args.rfmoe_use_zipf_bias,
         rfmoe_locality_coef=args.rfmoe_locality_coef,
         rfmoe_diversity_coef=args.rfmoe_diversity_coef,
         rfmoe_zipf_s=args.rfmoe_zipf_s,

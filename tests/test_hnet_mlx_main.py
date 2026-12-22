@@ -1981,6 +1981,7 @@ def test_bitloom_rfmoe_compiled_aux_losses_checkpoint_and_streaming(tmp_path) ->
         rfmoe_density_target=0.25,
         rfmoe_density_eta=0.1,
         rfmoe_density_lambda_init=1e-3,
+        rfmoe_bias_controller=False,
         rfmoe_locality_coef=0.05,
         rfmoe_diversity_coef=0.05,
         rfmoe_zipf_s=1.0,
@@ -2027,7 +2028,10 @@ def test_bitloom_rfmoe_compiled_aux_losses_checkpoint_and_streaming(tmp_path) ->
     # Checkpoint save must strip transient RFMoE buffers while preserving usage_ema
     ckpt_dir = trainer.save(tmp_path / "rfmoe_ckpt")
     saved_keys = set(mx.load(str(ckpt_dir / "model.safetensors")).keys())
-    assert not any(k.endswith((".last_gate", ".last_usage", ".last_density")) for k in saved_keys)
+    assert not any(
+        k.endswith((".last_gate", ".last_gate_mask", ".last_usage", ".last_fire_rate", ".last_density", ".last_score_mean"))
+        for k in saved_keys
+    )
     assert any(k.endswith(".usage_ema") for k in saved_keys)
 
     reloaded = load_hnet_model(ckpt_dir, dtype=mx.float32)
@@ -2094,4 +2098,126 @@ def test_bitloom_rfmoe_cli_flag_resolution() -> None:
     )
     _, _, opts_e = _resolve_cli_configs(args_eager)
     assert opts_e["rfmoe_backend"] == "auto"
+
+
+def test_bitloom_rfmoe_bias_controller_revives_dead_experts_and_mod_stats(tmp_path) -> None:
+    """Option A: aux-loss-free bias controller revives dead experts, unit-RMS scoring
+    is invariant to mlp_norm scaling, and MoD-Loop preserves multi-loop stats."""
+    from mlx_model import MLXBitNet
+
+    # 1. Staircase target rates: strictly monotone, exact mean == density_target, live cold tail
+    rates = MLXBitNet._rfmoe_staircase_target_rates(8, 0.25, use_zipf=True, s=1.0, alpha=0.1)
+    assert rates.shape == (8,)
+    assert float(np.mean(rates)) == pytest.approx(0.25, abs=1e-5)
+    assert all(rates[i] >= rates[i + 1] for i in range(7))
+    assert float(rates[-1]) > 0.05
+
+    # High skew still water-fills cleanly to exact density_target without exceeding max_rate
+    rates_skew = MLXBitNet._rfmoe_staircase_target_rates(8, 0.4, use_zipf=True, s=3.0, alpha=0.05, max_rate=0.95)
+    assert float(np.mean(rates_skew)) == pytest.approx(0.4, abs=1e-5)
+    assert float(np.max(rates_skew)) <= 0.95 + 1e-6
+
+    cfg = bitloom_config(
+        num_stages=3,
+        stage_dims=(32, 40, 48, 64),
+        encoder_layers=(1, 1, 1),
+        decoder_layers=(1, 1, 1),
+        target_ratios=(2.0, 2.0, 2.0),
+        capacity_factor=1.5,
+        capacity_align=8,
+        mamba_d_state=8,
+        mamba_head_dim=16,
+        mamba_chunk_size=16,
+        n_layers_main=3,
+        n_heads_main=4,
+        ffn_multiplier_main=2.0,
+    )
+    main_cfg = main_config_for(
+        cfg,
+        num_loops=3,
+        path_window_size=64,
+        use_rfmoe=True,
+        rfmoe_num_experts=4,
+        rfmoe_expert_dim=32,
+        rfmoe_rank=16,
+        rfmoe_theta=0.01,
+        rfmoe_backend="metal",
+    )
+    assert main_cfg.rfmoe_norm_scores is True
+
+    mx.random.seed(709)
+    model = build_bitloom(
+        cfg,
+        main_cfg,
+        mod_loop_capacity=0.5,
+        mod_loop_threshold=0.5,
+        hidden_loop_gate=True,
+    )
+    model.set_dtype(mx.float32)
+    mx.eval(model.parameters())
+
+    # 2. rfmoe_norm_scores makes routing scores invariant to input scale (up to FP8 E4M3 rounding)
+    moe0 = model.inner_main_network.backbone.blocks[0].moe
+    x_probe = mx.random.normal((16, 64))
+    _, g_a, s_a = moe0._scores_with_raw(x_probe)
+    _, g_b, s_b = moe0._scores_with_raw(x_probe * 0.05)
+    mx.eval(g_a, g_b, s_a, s_b)
+    assert float(mx.max(mx.abs(s_a - s_b)).item()) < 0.05
+
+    # 3. Deliberately kill EVERY expert (bias = 8.0 -> 100% dead ReLU, d = 0.0) and verify
+    #    the symmetric bias controller revives them cleanly under compiled MoD-Loop training!
+    for blk in model.inner_main_network.backbone.blocks:
+        if blk.moe is not None:
+            for exp in blk.moe.experts:
+                exp.bias = mx.array([8.0], dtype=exp.bias.dtype)
+    mx.eval(model.parameters())
+
+    raw = b"def fib(n):\n    return n if n < 2 else fib(n-1) + fib(n-2)\n" * 64
+    cpath = write_byte_corpus(tmp_path / "rfmoe_revive.txt", raw)
+    corpus = ByteCorpus([cpath], seq_len=128, offset=cfg.offset)
+    trainer = MLXHNetTrainer(
+        model,
+        corpus,
+        HNetTrainingConfig(
+            steps=35,
+            batch_size=2,
+            learning_rate=2e-3,
+            fallback_learning_rate=5e-4,
+            warmup_steps=2,
+            mud_max_row_rms=0.5,
+            rfmoe_density_target=0.25,
+            rfmoe_bias_controller=True,
+            rfmoe_bias_lr=0.5,
+            rfmoe_use_zipf_bias=True,
+            rfmoe_zipf_s=1.0,
+            rfmoe_uniform_alpha=0.1,
+            rfmoe_curriculum_ratio=0.3,
+            rfmoe_diversity_coef=0.01,
+            compile_step=True,
+            log_every=100,
+            seed=11,
+        ),
+    )
+    # Biases must be frozen out of trainable_parameters so C-Lion never fights the controller
+    trainable_keys = {k for k, _ in tree_flatten(model.trainable_parameters())}
+    assert not any(k.endswith(".bias") and ".moe.experts." in k for k in trainable_keys)
+
+    hist = trainer.train(log_fn=lambda *_: None)
+    assert all(np.isfinite(r["loss"]) for r in hist)
+    assert hist[0]["rfmoe_density"] == pytest.approx(0.0, abs=1e-6)
+    assert hist[-1]["rfmoe_density"] > 0.05, f"dead experts failed to revive: {hist[-1]['rfmoe_density']}"
+
+    # 4. MoD-Loop recurrent block (L1) must keep Loop-0 full-sequence shape (not overwritten by loop 2)
+    blks = model.inner_main_network.backbone.blocks
+    assert blks[1].moe.last_gate.shape == blks[0].moe.last_gate.shape
+    assert float(blks[1].moe.last_density.item()) > 0.0
+
+    # 5. Checkpoint save/load preserves updated biases and usage_ema cleanly
+    ckpt = trainer.save(tmp_path / "rfmoe_opt_a_ckpt")
+    reloaded = load_hnet_model(ckpt, dtype=mx.float32)
+    assert reloaded.inner_main_network.main_config.rfmoe_norm_scores is True
+    b_orig = float(blks[0].moe.experts[0].bias.item())
+    b_load = float(reloaded.inner_main_network.backbone.blocks[0].moe.experts[0].bias.item())
+    assert b_orig < 8.0
+    assert b_load == pytest.approx(b_orig, abs=1e-5)
 
