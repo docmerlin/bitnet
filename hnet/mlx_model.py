@@ -858,10 +858,13 @@ class MLXTernaryHNetModel(nn.Module):
     def _get_compiled_top_enc_route(self):
         if self._compiled_top_enc_route is None:
             stage0 = self.backbone
+            has_hist = self._history_len > 0
+            has_core = self.core_engram is not None
 
             def _top_enc(
                 token_step: mx.array,
                 byte_hist: mx.array | None,
+                core_sum: mx.array | None,
                 prev_q: mx.array,
                 *flat_enc: mx.array,
             ):
@@ -869,15 +872,31 @@ class MLXTernaryHNetModel(nn.Module):
                 enc_states = stage0._unflatten_mamba_states(list(flat_enc))
                 enc, next_enc_states = stage0.encoder.step(embeds, enc_states, offset=0)
                 p, b, _, next_q = stage0.router.step(enc, prev_q)
-                return (enc, p, b, next_q, *stage0._flatten_mamba_states(next_enc_states))
+                extras: list[mx.array] = []
+                if has_hist:
+                    extras.append(self._advance_byte_history(byte_hist, token_step))
+                if has_core and self.core_engram is not None:
+                    byte_mem_t = self.core_engram.byte_memory(
+                        self._hash_ids(token_step), history=byte_hist
+                    )
+                    extras.append(core_sum + byte_mem_t if core_sum is not None else byte_mem_t)
+                return (enc, p, b, next_q, *extras, *stage0._flatten_mamba_states(next_enc_states))
 
-            if self._history_len > 0:
+            if has_hist and has_core:
                 self._compiled_top_enc_route = mx.compile(
-                    lambda tok, bh, prev_q, *flat_enc: _top_enc(tok, bh, prev_q, *flat_enc)
+                    lambda tok, bh, csum, prev_q, *flat_enc: _top_enc(tok, bh, csum, prev_q, *flat_enc)
+                )
+            elif has_hist:
+                self._compiled_top_enc_route = mx.compile(
+                    lambda tok, bh, prev_q, *flat_enc: _top_enc(tok, bh, None, prev_q, *flat_enc)
+                )
+            elif has_core:
+                self._compiled_top_enc_route = mx.compile(
+                    lambda tok, csum, prev_q, *flat_enc: _top_enc(tok, None, csum, prev_q, *flat_enc)
                 )
             else:
                 self._compiled_top_enc_route = mx.compile(
-                    lambda tok, prev_q, *flat_enc: _top_enc(tok, None, prev_q, *flat_enc)
+                    lambda tok, prev_q, *flat_enc: _top_enc(tok, None, None, prev_q, *flat_enc)
                 )
         return self._compiled_top_enc_route
 
@@ -1060,37 +1079,63 @@ class MLXTernaryHNetModel(nn.Module):
         step_counts: list[int] | None = None,
     ) -> tuple[mx.array, mx.array, MLXStageCache]:
         stage0 = self.backbone
-        next_byte_hist = self._advance_byte_history(cache.byte_history, token_step)
-        cur_sum = cache.core_engram_sum
-        cur_cnt = cache.core_engram_cnt
-        pending_mem = None
-        engram_state: dict | None = None
-        if self.core_engram is not None:
-            byte_mem_t = self.core_engram.byte_memory(
-                self._hash_ids(token_step), history=cache.byte_history
-            )
-            cur_sum = byte_mem_t if cur_sum is None else (cur_sum + byte_mem_t)
-            cur_cnt = cur_cnt + 1
-            pending_mem = cur_sum / float(cur_cnt)
-            engram_state = {"conv_hist": cache.core_engram_conv, "fired": False}
+        has_hist = self._history_len > 0
+        has_core = self.core_engram is not None
 
-        if self._compiled_decode and stage0._compiled_decode and cache.prev_q is not None:
-            if self._history_len > 0:
+        if (
+            self._compiled_decode
+            and stage0._compiled_decode
+            and cache.prev_q is not None
+            and (not has_core or cache.core_engram_sum is not None)
+        ):
+            if has_hist and has_core:
+                enc_res = self._get_compiled_top_enc_route()(
+                    token_step,
+                    cache.byte_history,
+                    cache.core_engram_sum,
+                    cache.prev_q,
+                    *stage0._flatten_mamba_states(cache.enc_states),
+                )
+                enc, p, b, next_q, next_byte_hist, cur_sum = (
+                    enc_res[0], enc_res[1], enc_res[2], enc_res[3], enc_res[4], enc_res[5]
+                )
+                next_enc_states = stage0._unflatten_mamba_states(list(enc_res[6:]))
+            elif has_hist:
                 enc_res = self._get_compiled_top_enc_route()(
                     token_step,
                     cache.byte_history,
                     cache.prev_q,
                     *stage0._flatten_mamba_states(cache.enc_states),
                 )
+                enc, p, b, next_q, next_byte_hist = (
+                    enc_res[0], enc_res[1], enc_res[2], enc_res[3], enc_res[4]
+                )
+                cur_sum = None
+                next_enc_states = stage0._unflatten_mamba_states(list(enc_res[5:]))
+            elif has_core:
+                enc_res = self._get_compiled_top_enc_route()(
+                    token_step,
+                    cache.core_engram_sum,
+                    cache.prev_q,
+                    *stage0._flatten_mamba_states(cache.enc_states),
+                )
+                enc, p, b, next_q, cur_sum = (
+                    enc_res[0], enc_res[1], enc_res[2], enc_res[3], enc_res[4]
+                )
+                next_byte_hist = None
+                next_enc_states = stage0._unflatten_mamba_states(list(enc_res[5:]))
             else:
                 enc_res = self._get_compiled_top_enc_route()(
                     token_step,
                     cache.prev_q,
                     *stage0._flatten_mamba_states(cache.enc_states),
                 )
-            enc, p, b, next_q = enc_res[0], enc_res[1], enc_res[2], enc_res[3]
-            next_enc_states = stage0._unflatten_mamba_states(list(enc_res[4:]))
+                enc, p, b, next_q = enc_res[0], enc_res[1], enc_res[2], enc_res[3]
+                next_byte_hist, cur_sum = None, None
+                next_enc_states = stage0._unflatten_mamba_states(list(enc_res[4:]))
 
+            cur_cnt = cache.core_engram_cnt + 1 if has_core else 0
+            engram_state = {"conv_hist": cache.core_engram_conv, "fired": False} if has_core else None
             next_main_cache = cache.main_cache
             next_ema = cache.ema_state
             next_last_boundary_offset = cache.last_boundary_offset
@@ -1099,6 +1144,7 @@ class MLXTernaryHNetModel(nn.Module):
                     step_counts[stage0.stage_idx] += 1
                 prev_span_val = cache.offset - cache.last_boundary_offset
                 next_last_boundary_offset = cache.offset
+                pending_mem = (cur_sum / float(cur_cnt)) if (has_core and cur_sum is not None) else None
                 inner_in = stage0._pad_to_inner(enc)
                 if isinstance(stage0.main_network, MLXHNetStage):
                     inner_out, next_main_cache = stage0.main_network.step(
@@ -1144,7 +1190,7 @@ class MLXTernaryHNetModel(nn.Module):
             )
             logits, dec_hidden = dec_res[0], dec_res[1]
             next_dec_states = stage0._unflatten_mamba_states(list(dec_res[2:]))
-            if self.core_engram is not None and engram_state is not None:
+            if has_core and engram_state is not None:
                 if engram_state["fired"]:
                     next_sum = mx.zeros_like(cur_sum)
                     next_cnt = 0
@@ -1169,6 +1215,19 @@ class MLXTernaryHNetModel(nn.Module):
             )
             return logits, dec_hidden, next_cache
 
+        next_byte_hist = self._advance_byte_history(cache.byte_history, token_step)
+        cur_sum = cache.core_engram_sum
+        cur_cnt = cache.core_engram_cnt
+        pending_mem = None
+        engram_state = None
+        if self.core_engram is not None:
+            byte_mem_t = self.core_engram.byte_memory(
+                self._hash_ids(token_step), history=cache.byte_history
+            )
+            cur_sum = byte_mem_t if cur_sum is None else (cur_sum + byte_mem_t)
+            cur_cnt = cur_cnt + 1
+            pending_mem = cur_sum / float(cur_cnt)
+            engram_state = {"conv_hist": cache.core_engram_conv, "fired": False}
         embeds = self.embed_bytes(token_step, None, history=cache.byte_history)
         hidden, next_cache = self.backbone.step(
             embeds,

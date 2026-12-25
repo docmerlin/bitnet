@@ -301,6 +301,8 @@ def main() -> None:
     parser.add_argument("--ffn-subln", action="store_true", default=True)
     parser.add_argument("--no-ffn-subln", action="store_false", dest="ffn_subln")
     parser.add_argument("--per-tensor-weight-scale", action="store_true")
+    parser.add_argument("--byte-ngram-embeddings", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--core-engram", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--mud-max-row-rms", type=float, default=0.5)
     parser.add_argument("--use-rfmoe", action="store_true")
     parser.add_argument("--rfmoe-num-experts", type=int, default=8)
@@ -357,11 +359,17 @@ def main() -> None:
         model = load_hnet_model(latest_dir, dtype=mx.bfloat16)
         cfg = model.config
     else:
+        cfg_overrides = {}
+        if args.byte_ngram_embeddings is not None:
+            cfg_overrides["byte_ngram_embeddings"] = bool(args.byte_ngram_embeddings)
+        if args.core_engram is not None:
+            cfg_overrides["core_engram"] = bool(args.core_engram)
         cfg = bitloom_config(
             num_stages=3,
             n_layers_main=args.n_layers_main,
             n_heads_main=8,
             per_tensor_weight_scale=args.per_tensor_weight_scale,
+            **cfg_overrides,
         )
         main_kwargs = dict(
             num_loops=args.num_loops,

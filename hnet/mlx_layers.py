@@ -732,13 +732,41 @@ def _rolling_byte_ngram_hashes(
     else:
         seq = cur_ids
     total_len = seq.shape[1]
-    running = mx.zeros((batch, total_len), dtype=mx.int64)
-    all_real = mx.ones((batch, total_len), dtype=mx.bool_)
     wanted = {size: slot for slot, size in enumerate(sizes)}
     if len(wanted) != len(sizes):
         raise ValueError(f"n-gram sizes must not contain duplicates: {sizes}")
     indices: list[mx.array] = [None] * len(sizes)  # type: ignore[list-item]
     valid: list[mx.array] = [None] * len(sizes)  # type: ignore[list-item]
+    # Fast streaming M=1 path: slice only the final position across lags instead of
+    # shifting/concatenating the entire history window on every byte.
+    if step_len == 1:
+        running = mx.zeros((batch, 1), dtype=mx.int64)
+        all_real = mx.ones((batch, 1), dtype=mx.bool_)
+        zero_one = mx.zeros((batch, 1), dtype=mx.int64)
+        for lag in range(max(sizes)):
+            pos = total_len - 1 - lag
+            if pos >= 0:
+                b_lag = seq[:, pos : pos + 1]
+                is_real = b_lag >= 0
+                safe_b = mx.where(is_real, b_lag, zero_one)
+            else:
+                is_real = mx.zeros((batch, 1), dtype=mx.bool_)
+                safe_b = zero_one
+            all_real = all_real & is_real
+            running = mx.remainder(running + safe_b * bases[lag], HASH_MODULUS)
+            size = lag + 1
+            if size in wanted:
+                slot = wanted[size]
+                idx_tail = mx.remainder(running, vocab_size)
+                val_tail = all_real
+                if attention_mask is not None:
+                    val_tail = val_tail & attention_mask.astype(mx.bool_)
+                indices[slot] = mx.stop_gradient(mx.where(val_tail, idx_tail, zero_one))
+                valid[slot] = mx.stop_gradient(val_tail)
+        return mx.stack(indices, axis=0), mx.stack(valid, axis=0)
+
+    running = mx.zeros((batch, total_len), dtype=mx.int64)
+    all_real = mx.ones((batch, total_len), dtype=mx.bool_)
     for lag in range(max(sizes)):
         if lag == 0:
             shifted = seq

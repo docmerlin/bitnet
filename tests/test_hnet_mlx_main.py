@@ -1555,6 +1555,8 @@ def test_bitloom_default_is_three_stage_mod_loop() -> None:
     assert cfg3.capacity_align == 8
     assert cfg3.router_calibrated is True
     assert cfg3.dechunk_offset_conditioning is True
+    assert cfg3.byte_ngram_embeddings is True
+    assert cfg3.core_engram is True
 
     cfg2 = bitloom_config(num_stages=2)
     assert cfg2.num_stages == 2
@@ -2530,16 +2532,29 @@ def test_engram_review_fixes_masking_validation_cache_invalidation_and_defaults(
     from hnet.mlx_layers import MLXCoreByteEngram, _rolling_byte_ngram_hashes
     from hnet.mlx_train import _build_cli_parser, _resolve_cli_configs
 
-    # P1 #3 & P2 #4: bitloom_config enables #1 by default; generic TernaryHNetConfig keeps False; CLI can opt out
+    # P1 #3 & P2 #4: bitloom_config enables #1 + #2 by default; generic TernaryHNetConfig keeps False; CLI can opt out
     assert bitloom_config().byte_ngram_embeddings is True
+    assert bitloom_config().core_engram is True
     assert TernaryHNetConfig().byte_ngram_embeddings is False
+    assert TernaryHNetConfig().core_engram is False
     parser = _build_cli_parser()
     cfg_on, _, _ = _resolve_cli_configs(parser.parse_args(["--corpus", "dummy.bin", "--main-backend", "bitnet"]))
     cfg_off, _, _ = _resolve_cli_configs(
-        parser.parse_args(["--corpus", "dummy.bin", "--main-backend", "bitnet", "--no-byte-ngram-embeddings"])
+        parser.parse_args(
+            [
+                "--corpus",
+                "dummy.bin",
+                "--main-backend",
+                "bitnet",
+                "--no-byte-ngram-embeddings",
+                "--no-core-engram",
+            ]
+        )
     )
     assert cfg_on.byte_ngram_embeddings is True
+    assert cfg_on.core_engram is True
     assert cfg_off.byte_ngram_embeddings is False
+    assert cfg_off.core_engram is False
 
     # P2 #1: Reject duplicate sizes and nonpositive byte_ngram_dim
     with pytest.raises(ValueError, match="duplicates"):
@@ -2603,7 +2618,43 @@ def test_engram_review_fixes_masking_validation_cache_invalidation_and_defaults(
     assert float(mx.max(mx.abs(y2)).item()) < 1e-6
     model.disable_compiled_decode()
 
-    # P1 #3 & P2 #5: Legacy config (without byte_ngram_embeddings key) loads cleanly, and shape mismatch raises
+    # Fused compiled decode with core_engram=True and byte_ngram_embeddings=False
+    cfg_core_only = bitloom_config(
+        num_stages=1,
+        stage_dims=(32, 64),
+        encoder_layers=(1,),
+        decoder_layers=(1,),
+        target_ratios=(2.0,),
+        mamba_d_state=8,
+        mamba_head_dim=16,
+        mamba_chunk_size=16,
+        n_layers_main=2,
+        n_heads_main=4,
+        ffn_multiplier_main=2.0,
+        byte_ngram_embeddings=False,
+        core_engram=True,
+        core_engram_sizes=(2, 3),
+        core_engram_vocab_size=64,
+        core_engram_head_dim=8,
+        core_engram_kernel_size=2,
+    )
+    m_core = build_bitloom(
+        cfg_core_only, main_config_for(cfg_core_only, num_loops=1, path_window_size=64), mod_loop_capacity=None
+    )
+    m_core.set_dtype(mx.float32)
+    m_core.eval()
+    assert m_core.byte_ngrams is None and m_core.core_engram is not None
+    p_core = _tokens(1, 6, seed=19)
+    s_core, _ = generate(m_core, p_core, max_new_bytes=6, eos_id=-1, compile_decode=True)
+    ref_core = p_core
+    for _ in range(6):
+        nxt_c = mx.argmax(m_core(ref_core, use_static_capacity=False).logits[:, -1:], axis=-1).astype(mx.int32)
+        ref_core = mx.concatenate([ref_core, nxt_c], axis=1)
+        mx.eval(ref_core)
+    mx.eval(s_core)
+    assert s_core[0].tolist() == ref_core[0].tolist()
+
+    # P1 #3 & P2 #5: Legacy config (without byte_ngram_embeddings/core_engram keys) loads cleanly, and shape mismatch raises
     raw = b"legacy checkpoint test bytes 0123456789\n" * 32
     cpath = write_byte_corpus(tmp_path / "leg.txt", raw)
     legacy_cfg = TernaryHNetConfig(
@@ -2622,7 +2673,9 @@ def test_engram_review_fixes_masking_validation_cache_invalidation_and_defaults(
     (ckpt / "config.json").write_text(json.dumps(cfg_json, indent=2), encoding="utf-8")
     reloaded = load_hnet_model(ckpt, dtype=mx.float32)
     assert reloaded.config.byte_ngram_embeddings is False
+    assert reloaded.config.core_engram is False
     assert reloaded.byte_ngrams is None
+    assert reloaded.core_engram is None
 
     # Corrupt a tensor shape in safetensors -> must raise shape mismatch
     weights = dict(mx.load(str(ckpt / "model.safetensors")))
