@@ -21,7 +21,7 @@ from mlx_decode_kernels import (
     path_decode_step_m1,
 )
 from mlx_path_kernel import path_triangular_solve, reference_triangular_solve
-from mlx_rfmoe_kernel import compacted_grouped_linear, masked_grouped_linear
+from mlx_rfmoe_kernel import compact_routes, compacted_grouped_linear, routed_grouped_linear
 from mlx_ternary_kernel import (
     M1_PREP_MAX_DIM,
     pack_ternary_weight,
@@ -907,7 +907,9 @@ class MLXRFMoE(nn.Module):
         )
 
     @staticmethod
-    def _metal_grouped_linear(x: mx.array, layers: list[MLXHBitLinear], active: mx.array) -> mx.array:
+    def _metal_grouped_linear(
+        x: mx.array, layers: list[MLXHBitLinear], active: mx.array, routes
+    ) -> mx.array:
         shape = x.shape
         prepared = layers[0].prepare_input(x.reshape(-1, shape[-1])).reshape(shape)
         weights = layers[0].effective_weight(
@@ -915,7 +917,7 @@ class MLXRFMoE(nn.Module):
             mx.stack([layer.weight for layer in layers]),
             tuple(id(layer) for layer in layers),
         )
-        return masked_grouped_linear(prepared, weights, active)
+        return routed_grouped_linear(prepared, weights, active, routes)
 
     @staticmethod
     def _hybrid_grouped_linear(
@@ -966,17 +968,29 @@ class MLXRFMoE(nn.Module):
         return z, gate_stack
 
     def _metal_forward_arrays(self, x: mx.array):
+        # Adaptive looping can bypass whole-step compilation. Trace the expert
+        # block once per pinned inference cache even in that case.
+        cache = _effective_weight_cache.get()
+        if x.size == x.shape[-1] and cache is not None and self.experts[0].w_up._pinned_dense is not None:
+            key = (("rfmoe_decode", id(self)), str(x.dtype))
+            if key not in cache:
+                cache[key] = mx.compile(self._metal_forward)
+            return cache[key](x)
+        return self._metal_forward(x)
+
+    def _metal_forward(self, x: mx.array):
         flat = x.reshape(-1, x.shape[-1])
         z, gate_stack, raw_score = self._scores_with_raw(flat)
         active = gate_stack >= self.theta
+        routes = compact_routes(active)
         b_gates = [expert.b_gate for expert in self.experts]
         w_ups = [expert.w_up for expert in self.experts]
         w_mids = [expert.w_mid for expert in self.experts]
         w_downs = [expert.w_down for expert in self.experts]
-        gate = mx.sigmoid(self._metal_grouped_linear(z, b_gates, active))
-        hidden = gate * self._metal_grouped_linear(flat[None, :, :], w_ups, active)
-        hidden = nn.silu(self._metal_grouped_linear(hidden, w_mids, active))
-        contribution = self._metal_grouped_linear(hidden, w_downs, active)
+        gate = mx.sigmoid(self._metal_grouped_linear(z, b_gates, active, routes))
+        hidden = gate * self._metal_grouped_linear(flat[None, :, :], w_ups, active, routes)
+        hidden = nn.silu(self._metal_grouped_linear(hidden, w_mids, active, routes))
+        contribution = self._metal_grouped_linear(hidden, w_downs, active, routes)
         output = mx.sum(gate_stack[..., None] * contribution, axis=0)
         return output.reshape(x.shape), gate_stack, mx.mean(active), raw_score
 

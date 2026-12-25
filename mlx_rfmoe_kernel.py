@@ -1,87 +1,149 @@
-"""Differentiable sparse grouped linear Metal kernel for MLX RFMoE."""
+"""Differentiable sparse grouped linear Metal kernels for MLX RFMoE."""
 
 from __future__ import annotations
 
 import mlx.core as mx
 
 
-_MASKED_GROUPED_LINEAR = mx.fast.metal_kernel(
-    name="rfmoe_masked_grouped_linear",
+# One SIMD group per expert. Keep token order for the weight-gradient reduction.
+# Place inactive rows at the back so the MMA kernel can zero them in place.
+_COMPACT = mx.fast.metal_kernel(
+    name="rfmoe_compact",
+    input_names=["active"],
+    output_names=["indices", "counts"],
+    source=r"""
+        uint e = threadgroup_position_in_grid.y;
+        uint lane = thread_index_in_simdgroup;
+        uint tokens = active_shape[1];
+        ulong base = ulong(e) * tokens;
+        uint count = 0;
+        for (uint start = 0; start < tokens; start += 32) {
+            uint t = start + lane;
+            uint take = t < tokens && active[base + t];
+            uint index = count + simd_prefix_exclusive_sum(take);
+            if (t < tokens) {
+                uint dest = take ? index : tokens - 1 - (t - index);
+                indices[base + dest] = t;
+            }
+            count += simd_sum(take);
+        }
+        if (lane == 0) counts[e] = count;
+    """,
+)
+
+_GEMV = mx.fast.metal_kernel(
+    name="rfmoe_gemv",
     input_names=["x", "weight", "active"],
     output_names=["output"],
     source=r"""
-        uint output_index = thread_position_in_grid.x;
-        uint token = thread_position_in_grid.y;
-        uint expert = thread_position_in_grid.z;
-        uint tokens = x_shape[1];
-        uint input_size = x_shape[2];
-        uint output_size = weight_shape[1];
-        ulong row = ulong(expert) * tokens + token;
-        ulong output_offset = row * output_size + output_index;
-        if (!active[row]) {
-            output[output_offset] = T(0);
-            return;
+        uint e = threadgroup_position_in_grid.y;
+        uint o = thread_position_in_grid.x / 32;
+        uint lane = thread_index_in_simdgroup;
+        if (o >= O) return;
+        ulong row = ulong(e) * O + o;
+        float acc = 0;
+        if (active[e]) {
+            ulong offset = x_shape[0] == 1 ? 0 : ulong(e) * I;
+            for (uint i = lane * 4; i < I; i += 128) {
+                for (uint j = 0; j < 4; ++j)
+                    acc += float(x[offset + i+j]) * float(weight[row * I + i+j]);
+            }
+            for (ushort step = 16; step > 0; step >>= 1)
+                acc += simd_shuffle_down(acc, step);
         }
-        ulong input_row = x_shape[0] == 1 ? token : row;
-        ulong input_offset = input_row * input_size;
-        ulong weight_offset = (ulong(expert) * output_size + output_index) * input_size;
-        float value = 0.0f;
-        for (uint index = 0; index < input_size; ++index) {
-            value += float(x[input_offset + index]) * float(weight[weight_offset + index]);
-        }
-        output[output_offset] = T(value);
+        if (lane == 0) output[row] = T(acc);
     """,
 )
 
-_MASKED_GROUPED_INPUT_GRAD = mx.fast.metal_kernel(
-    name="rfmoe_masked_grouped_input_grad",
-    input_names=["cotangent", "weight", "active"],
-    output_names=["grad_x"],
-    source=r"""
-        uint input_index = thread_position_in_grid.x;
-        uint token = thread_position_in_grid.y;
-        uint expert = thread_position_in_grid.z;
-        uint tokens = cotangent_shape[1];
-        uint output_size = cotangent_shape[2];
-        uint input_size = weight_shape[2];
-        ulong row = ulong(expert) * tokens + token;
-        ulong grad_offset = row * input_size + input_index;
-        if (!active[row]) {
-            grad_x[grad_offset] = T(0);
-            return;
-        }
-        float value = 0.0f;
-        for (uint output_index = 0; output_index < output_size; ++output_index) {
-            ulong weight_offset = (ulong(expert) * output_size + output_index) * input_size;
-            value += float(cotangent[row * output_size + output_index])
-                * float(weight[weight_offset + input_index]);
-        }
-        grad_x[grad_offset] = T(value);
-    """,
-)
 
-_MASKED_GROUPED_WEIGHT_GRAD = mx.fast.metal_kernel(
-    name="rfmoe_masked_grouped_weight_grad",
-    input_names=["x", "cotangent", "active"],
-    output_names=["grad_weight"],
+# One SIMD group owns a 32 x 32 register tile. In the forward pass B is
+# transposed, in dX neither operand is transposed, and in dW A is transposed.
+# Gathering fragments directly lets dW skip inactive tokens along K, while
+# forward and dX scatter to the original rows. Inactive tiles only store zeros.
+_MMA = mx.fast.metal_kernel(
+    name="rfmoe_mma",
+    input_names=["a", "b", "indices", "counts"],
+    output_names=["out"],
+    header="#include <metal_simdgroup_matrix>\n",
     source=r"""
-        uint input_index = thread_position_in_grid.x;
-        uint output_index = thread_position_in_grid.y;
-        uint expert = thread_position_in_grid.z;
-        uint tokens = cotangent_shape[1];
-        uint output_size = cotangent_shape[2];
-        uint input_size = x_shape[2];
-        float value = 0.0f;
-        for (uint token = 0; token < tokens; ++token) {
-            ulong row = ulong(expert) * tokens + token;
-            if (active[row]) {
-                ulong input_row = x_shape[0] == 1 ? token : row;
-                value += float(cotangent[row * output_size + output_index])
-                    * float(x[input_row * input_size + input_index]);
+        uint e = threadgroup_position_in_grid.z;
+        constexpr uint M = 32, N = 32;
+        uint m = threadgroup_position_in_grid.y * M;
+        uint n = threadgroup_position_in_grid.x * N;
+        uint count = counts[e];
+
+        // Apple 8x8 fragments hold two adjacent columns per lane.
+        uint lane = thread_index_in_simdgroup;
+        uint r = ((lane >> 1) & 3) + ((lane >> 2) & 4);
+        uint c = ((lane & 1) << 1) + ((lane >> 1) & 4);
+        auto ids = indices + ulong(e) * L;
+        auto A = a + (a_shape[0] == 1 ? 0 : ulong(e) * L * K);
+        auto B = b + (b_shape[0] == 1 ? 0 : ulong(e) * (DW ? L : K) * D);
+        auto C = out + ulong(e) * (DW ? K : L) * D;
+        using Frag = simdgroup_float8x8;
+        Frag acc[M/8][N/8];
+        uint rows[M/8];
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < M/8; ++i) {
+            uint idx = m + i * 8 + r;
+            if (!DW) rows[i] = idx < L ? ids[idx] : 0;
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < N/8; ++j)
+                acc[i][j] = make_filled_simdgroup_matrix<float,8,8>(0.0f);
+        }
+
+        uint end = DW ? count : (m < count ? K : 0);
+        for (uint k = 0; k < end; k += 8) {
+            Frag left[M/8], right[N/8];
+            uint t0 = 0, t1 = 0, tr = 0;
+            if (DW) {
+                if (k+c < count) t0 = ids[k+c];
+                if (k+c+1 < count) t1 = ids[k+c+1];
+                if (k+r < count) tr = ids[k+r];
+            }
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < M/8; ++i) {
+                if (DW) {
+                    uint o = m + i * 8 + r;
+                    left[i].thread_elements()[0] = k+c < count ? float(A[t0*K + o]) : 0;
+                    left[i].thread_elements()[1] = k+c+1 < count ? float(A[t1*K + o]) : 0;
+                } else {
+                    uint p = rows[i] * K + k + c;
+                    left[i].thread_elements()[0] = float(A[p]);
+                    left[i].thread_elements()[1] = float(A[p+1]);
+                }
+            }
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < N/8; ++j) {
+                uint col = n + j * 8 + c;
+                if (FWD) {
+                    right[j].thread_elements()[0] = float(B[col*K + k+r]);
+                    right[j].thread_elements()[1] = float(B[(col+1)*K + k+r]);
+                } else {
+                    uint p = (DW ? tr : k+r) * D + col;
+                    right[j].thread_elements()[0] = DW && k+r >= count ? 0 : float(B[p]);
+                    right[j].thread_elements()[1] = DW && k+r >= count ? 0 : float(B[p+1]);
+                }
+            }
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < M/8; ++i) {
+                #pragma clang loop unroll(full)
+                for (uint j = 0; j < N/8; ++j)
+                    simdgroup_multiply_accumulate(acc[i][j], left[i], right[j], acc[i][j]);
             }
         }
-        ulong offset = (ulong(expert) * output_size + output_index) * input_size + input_index;
-        grad_weight[offset] = T(value);
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < M/8; ++i) {
+            uint idx = m + i * 8 + r;
+            if (DW || idx < L) {
+                uint base = (DW ? idx : rows[i]) * D + n + c;
+                #pragma clang loop unroll(full)
+                for (uint j = 0; j < N/8; ++j) {
+                    C[base + j*8] = !DW && idx >= count ? T(0) : T(acc[i][j].thread_elements()[0]);
+                    C[base + j*8+1] = !DW && idx >= count ? T(0) : T(acc[i][j].thread_elements()[1]);
+                }
+            }
+        }
     """,
 )
 
@@ -110,53 +172,6 @@ _COMPACTED_GROUPED_WEIGHT_GRAD = mx.fast.metal_kernel(
 )
 
 
-def _run_masked_grouped_linear(x: mx.array, weight: mx.array, active: mx.array) -> mx.array:
-    if x.ndim != 3 or weight.ndim != 3 or active.ndim != 2:
-        raise ValueError("expected x [E,T,I], weight [E,O,I], and active [E,T]")
-    if x.shape[0] not in (1, weight.shape[0]) or x.shape[1] != active.shape[1]:
-        raise ValueError("masked grouped linear shapes do not match")
-    if weight.shape[0] != active.shape[0] or x.shape[2] != weight.shape[2]:
-        raise ValueError("masked grouped linear shapes do not match")
-    if x.dtype != weight.dtype or active.dtype != mx.bool_:
-        raise ValueError("inputs and weights must share dtype and active must be bool")
-    experts, tokens = active.shape
-    outputs = weight.shape[1]
-    return _MASKED_GROUPED_LINEAR(
-        inputs=[x, weight, active],
-        template=[("T", x.dtype)],
-        grid=(outputs, tokens, experts),
-        threadgroup=(min(outputs, 256), 1, 1),
-        output_shapes=[(experts, tokens, outputs)],
-        output_dtypes=[x.dtype],
-    )[0]
-
-
-def _run_input_grad(cotangent: mx.array, weight: mx.array, active: mx.array) -> mx.array:
-    experts, tokens, outputs = cotangent.shape
-    inputs = weight.shape[2]
-    return _MASKED_GROUPED_INPUT_GRAD(
-        inputs=[cotangent, weight, active],
-        template=[("T", cotangent.dtype)],
-        grid=(inputs, tokens, experts),
-        threadgroup=(min(inputs, 256), 1, 1),
-        output_shapes=[(experts, tokens, inputs)],
-        output_dtypes=[cotangent.dtype],
-    )[0]
-
-
-def _run_weight_grad(x: mx.array, cotangent: mx.array, active: mx.array) -> mx.array:
-    experts, _, outputs = cotangent.shape
-    inputs = x.shape[2]
-    return _MASKED_GROUPED_WEIGHT_GRAD(
-        inputs=[x, cotangent, active],
-        template=[("T", x.dtype)],
-        grid=(inputs, outputs, experts),
-        threadgroup=(min(inputs, 256), 1, 1),
-        output_shapes=[(experts, outputs, inputs)],
-        output_dtypes=[x.dtype],
-    )[0]
-
-
 def _run_compacted_weight_grad(
     x: mx.array,
     cotangent: mx.array,
@@ -175,20 +190,105 @@ def _run_compacted_weight_grad(
     )[0]
 
 
+def compact_routes(active: mx.array) -> tuple[mx.array, mx.array] | None:
+    """Build a static routing table for long aligned sequences, shared across projections."""
+    experts, tokens = active.shape
+    # Native MLX wins on short sequences and preserves the reduction order
+    # of its tail handling for non-tiled lengths.
+    if tokens <= 128 or tokens % 32:
+        return None
+    indices, counts = _COMPACT(
+        inputs=[mx.stop_gradient(active)],
+        grid=(32, experts, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(experts, tokens), (experts,)],
+        output_dtypes=[mx.uint32, mx.uint32],
+    )
+    return indices, counts
+
+
+def _mma(a: mx.array, b: mx.array, indices: mx.array, counts: mx.array, mode: str) -> mx.array:
+    experts, tokens = indices.shape
+    k = a.shape[-1]
+    d = b.shape[1] if mode == "forward" else b.shape[2]
+    dw = mode == "dw"
+    rows = k if dw else tokens
+    return _MMA(
+        inputs=[a, b, indices, counts],
+        template=[
+            ("T", a.dtype), ("FWD", mode == "forward"), ("DW", dw),
+            ("K", k), ("D", d), ("L", tokens),
+        ],
+        grid=(d, rows // 32, experts),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(experts, rows, d)],
+        output_dtypes=[a.dtype],
+    )[0]
+
+
 @mx.custom_function
-def masked_grouped_linear(x: mx.array, weight: mx.array, active: mx.array) -> mx.array:
-    return _run_masked_grouped_linear(x, weight, active)
+def _sparse_linear(x, weight, indices, counts):
+    return _mma(x, weight, indices, counts, "forward")
 
 
-@masked_grouped_linear.vjp
-def _masked_grouped_linear_vjp(primals, cotangent, _output):
-    x, weight, active = primals
+@_sparse_linear.vjp
+def _sparse_vjp(primals, cotangent, _output):
+    x, weight, indices, counts = primals
     cotangent = cotangent.astype(x.dtype)
-    grad_x = _run_input_grad(cotangent, weight, active)
+    dx = _mma(cotangent, weight, indices, counts, "dx")
     if x.shape[0] == 1:
-        grad_x = mx.sum(grad_x, axis=0, keepdims=True)
-    grad_weight = _run_weight_grad(x, cotangent, active)
-    return grad_x, grad_weight, mx.zeros_like(active)
+        dx = mx.sum(dx, axis=0, keepdims=True)
+    dw = _mma(cotangent, x, indices, counts, "dw")
+    return dx, dw, mx.zeros_like(indices), mx.zeros_like(counts)
+
+
+@mx.custom_function
+def _gemv(x, weight, active):
+    experts, outputs, inputs = weight.shape
+    return _GEMV(
+        inputs=[x, weight, active],
+        template=[("T", x.dtype), ("I", inputs), ("O", outputs)],
+        grid=(128 * ((outputs + 3) // 4), experts, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(experts, 1, outputs)],
+        output_dtypes=[x.dtype],
+    )[0]
+
+
+@_gemv.vjp
+def _gemv_vjp(primals, cotangent, _output):
+    x, weight, active = primals
+    dy = mx.where(active[..., None], cotangent.astype(x.dtype), 0)
+    dx = dy @ weight
+    if x.shape[0] == 1:
+        dx = mx.sum(dx, axis=0, keepdims=True)
+    return dx, dy.swapaxes(-1, -2) * x, mx.zeros_like(active)
+
+
+def routed_grouped_linear(
+    x: mx.array,
+    weight: mx.array,
+    active: mx.array,
+    routes: tuple[mx.array, mx.array] | None,
+) -> mx.array:
+    """Dispatch by static shape only. Both feature axes must contain whole MMA tiles."""
+    if active.shape[1] == 1 and weight.shape[2] % 128 == 0:
+        return _gemv(x, weight, active)
+    if routes is None or weight.shape[1] % 32 or weight.shape[2] % 32:
+        return mx.where(active[..., None], x @ weight.swapaxes(-1, -2), 0)
+    return _sparse_linear(x, weight, *routes)
+
+
+def masked_grouped_linear(x: mx.array, weight: mx.array, active: mx.array) -> mx.array:
+    if x.ndim != 3 or weight.ndim != 3 or active.ndim != 2:
+        raise ValueError("expected x [E,T,I], weight [E,O,I], and active [E,T]")
+    if x.shape[0] not in (1, weight.shape[0]) or x.shape[1] != active.shape[1]:
+        raise ValueError("masked grouped linear shapes do not match")
+    if weight.shape[0] != active.shape[0] or x.shape[2] != weight.shape[2]:
+        raise ValueError("masked grouped linear shapes do not match")
+    if x.dtype != weight.dtype or active.dtype != mx.bool_:
+        raise ValueError("inputs and weights must share dtype and active must be bool")
+    return routed_grouped_linear(x, weight, active, compact_routes(active))
 
 
 def _run_compacted_grouped_linear(

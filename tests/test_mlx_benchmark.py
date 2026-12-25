@@ -13,7 +13,7 @@ from mlx_benchmark import run_mlx, validate_args
 from mlx_model import MLXBitNet, MLXBitNetConfig, MLXHBitLinear, MLXPaTHAttention, MLXRFMoE
 from mlx_optim import CMUD
 from mlx_path_kernel import path_triangular_solve, reference_triangular_solve
-from mlx_rfmoe_kernel import masked_grouped_linear
+from mlx_rfmoe_kernel import compact_routes, masked_grouped_linear
 from mlx_ternary_kernel import pack_ternary_weight, ternary_quantized_linear
 from mlx_train import (
     _gradient_compile_safe,
@@ -83,6 +83,96 @@ def test_rfmoe_masked_grouped_metal_matches_forward_and_gradients() -> None:
     assert mx.allclose(actual, expected, rtol=1e-5, atol=1e-5).item()
     assert mx.allclose(actual_gradients[0], expected_gradients[0], rtol=1e-4, atol=1e-4).item()
     assert mx.allclose(actual_gradients[1], expected_gradients[1], rtol=1e-4, atol=1e-4).item()
+
+
+@pytest.mark.parametrize("dtype,atol", [(mx.float32, 1e-4), (mx.bfloat16, 2e-2), (mx.float16, 2e-3)])
+@pytest.mark.parametrize("broadcast", [False, True])
+@pytest.mark.parametrize(
+    "tokens,outputs,inputs",
+    [
+        (1, 17, 19),
+        (1, 17, 256),  # partial final GEMV threadgroup
+        (1, 256, 256),
+        (13, 17, 19),
+        (16, 32, 64),
+        (128, 256, 256),
+        (160, 64, 32),
+        (193, 64, 64),
+        (256, 17, 19),
+        (480, 256, 32),
+        (512, 128, 512),
+        (960, 256, 256),
+    ],
+)
+def test_compiled_rfmoe_grouped_linear_vjp(dtype, atol, broadcast, tokens, outputs, inputs):
+    experts = 8
+    keys = mx.random.split(mx.random.key(123), 4)
+    x = mx.random.normal((1 if broadcast else experts, tokens, inputs), key=keys[0]).astype(dtype)
+    weight = mx.random.normal((experts, outputs, inputs), key=keys[1]).astype(dtype)
+    dy = mx.random.normal((experts, tokens, outputs), key=keys[2]).astype(dtype)
+    traces = 0
+
+    @mx.compile
+    def run(x, weight, active, dy):
+        nonlocal traces
+        traces += 1
+        return mx.vjp(lambda v, w: masked_grouped_linear(v, w, active), [x, weight], [dy])
+
+    # Exercise both sides of the eight-token reduction and 32-row tile boundaries,
+    # including a completely idle expert next to a fully active one.
+    counts = mx.array([0, 1, 7, 8, 31, 32, 33, tokens])
+    masks = [
+        mx.ones((experts, tokens), dtype=mx.bool_),
+        mx.zeros((experts, tokens), dtype=mx.bool_),
+        mx.arange(tokens)[None, :] < counts[:, None],
+        mx.random.uniform(shape=(experts, tokens), key=keys[3]) < 0.25,
+    ]
+    for active in masks:
+        (y,), (dx, dw) = run(x, weight, active, dy)
+        (ref_y,), (ref_dx, ref_dw) = mx.vjp(
+            lambda v, w: (v @ w.swapaxes(-1, -2)) * active[..., None], [x, weight], [dy]
+        )
+        for result, reference in ((y, ref_y), (dx, ref_dx), (dw, ref_dw)):
+            assert result.shape == reference.shape
+            assert result.dtype == dtype
+            error = mx.max(mx.abs(result.astype(mx.float32) - reference.astype(mx.float32)))
+            assert error.item() < atol
+        assert mx.all(active[..., None] | (y == 0)).item()
+        assert mx.all(mx.any(active, axis=1)[:, None, None] | (dw == 0)).item()
+        used = mx.any(active, axis=0, keepdims=True) if broadcast else active
+        assert mx.all(used[..., None] | (dx == 0)).item()
+    assert traces == 1
+
+
+def test_compiled_rfmoe_shares_routes_across_projections_and_backward(monkeypatch):
+    moe = MLXRFMoE(MLXBitNetConfig(
+        hidden_size=64, intermediate_size=128, num_attention_heads=2,
+        use_rfmoe=True, rfmoe_backend="metal", rfmoe_num_experts=4,
+        rfmoe_expert_dim=64, rfmoe_rank=32, rfmoe_theta=0.1,
+    ))
+    moe.experts[0].bias = mx.array([100.0])
+    calls = []
+
+    def record_routes(active):
+        calls.append(active.shape)
+        return compact_routes(active)
+
+    def run(x):
+        return mx.value_and_grad(lambda v: mx.square(moe.forward_arrays(v)[0]).sum())(x)
+
+    values = [mx.zeros((2, 80, 64)), mx.random.normal((2, 80, 64))]
+    monkeypatch.setattr("mlx_model.compact_routes", record_routes)
+    compiled = mx.compile(run)
+    actual = [compiled(x) for x in values]
+    mx.eval(actual)
+    assert calls == [(4, 160)]
+    assert actual[0][0].item() == 0
+    assert actual[1][0].item() > 0
+    monkeypatch.setattr("mlx_model.compact_routes", lambda active: None)
+    for x, (loss, grad) in zip(values, actual):
+        expected_loss, expected_grad = run(x)
+        assert mx.allclose(loss, expected_loss, rtol=1e-5, atol=1e-5).item()
+        assert mx.allclose(grad, expected_grad, rtol=1e-4, atol=1e-4).item()
 
 
 def test_mlx_training_step_is_finite() -> None:
