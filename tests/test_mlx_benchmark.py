@@ -175,6 +175,33 @@ def test_compiled_rfmoe_shares_routes_across_projections_and_backward(monkeypatc
         assert mx.allclose(grad, expected_grad, rtol=1e-4, atol=1e-4).item()
 
 
+def test_routed_grouped_linear_validates_inputs_and_routes() -> None:
+    from mlx_rfmoe_kernel import routed_grouped_linear
+
+    x = mx.ones((4, 32, 32), dtype=mx.float32)
+    w = mx.ones((4, 32, 32), dtype=mx.float32)
+    active = mx.ones((4, 32), dtype=mx.bool_)
+
+    with pytest.raises(ValueError, match="shapes do not match"):
+        routed_grouped_linear(x, mx.ones((3, 32, 32), dtype=mx.float32), active, None)
+    with pytest.raises(ValueError, match="routes must be uint32"):
+        routed_grouped_linear(
+            x, w, active, (mx.zeros((4, 32), dtype=mx.int32), mx.zeros((4,), dtype=mx.uint32))
+        )
+    with pytest.raises(ValueError, match="routes must be uint32"):
+        routed_grouped_linear(
+            x, w, active, (mx.zeros((4, 16), dtype=mx.uint32), mx.zeros((4,), dtype=mx.uint32))
+        )
+    # Unaligned T % 32 != 0 falls back safely to native MLX even with valid-shaped routes.
+    x_odd = mx.ones((4, 15, 32), dtype=mx.float32)
+    a_odd = mx.ones((4, 15), dtype=mx.bool_)
+    r_odd = (mx.zeros((4, 15), dtype=mx.uint32), mx.full((4,), 15, dtype=mx.uint32))
+    out = routed_grouped_linear(x_odd, w, a_odd, r_odd)
+    mx.eval(out)
+    assert out.shape == (4, 15, 32)
+    assert float(mx.max(mx.abs(out - 32.0)).item()) < 1e-4
+
+
 def test_mlx_training_step_is_finite() -> None:
     args = Namespace(
         backend="mlx",

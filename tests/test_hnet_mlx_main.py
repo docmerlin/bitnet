@@ -2221,3 +2221,122 @@ def test_bitloom_rfmoe_bias_controller_revives_dead_experts_and_mod_stats(tmp_pa
     assert b_orig < 8.0
     assert b_load == pytest.approx(b_orig, abs=1e-5)
 
+
+def test_rfmoe_review_fixes_fp32_bias_accum_cache_and_validation(tmp_path) -> None:
+    """Verify P1/P2 review fixes: FP32 bias/EMA under BF16, decode cache invalidation,
+    grad_accumulation_steps>1 single EMA step, safe freeze/unfreeze, and validation."""
+    from hnet.mlx_train import _build_cli_parser, _resolve_cli_configs
+    from mlx_model import MLXBitNet
+
+    # P2: Staircase validation & extreme-skew budget preservation
+    with pytest.raises(ValueError, match="alpha"):
+        MLXBitNet._rfmoe_staircase_target_rates(8, 0.25, use_zipf=True, s=1.0, alpha=-0.1)
+    with pytest.raises(ValueError, match="Zipf exponent"):
+        MLXBitNet._rfmoe_staircase_target_rates(8, 0.25, use_zipf=True, s=-1.0, alpha=0.1)
+    extreme = MLXBitNet._rfmoe_staircase_target_rates(4, 0.5, use_zipf=True, s=100.0, alpha=0.0, max_rate=0.95)
+    assert float(np.mean(extreme)) == pytest.approx(0.5, abs=1e-5)
+
+    # P2: CLI rejects --bitnet-rfmoe with --main-backend transformer
+    parser = _build_cli_parser()
+    with pytest.raises(ValueError, match="--main-backend bitnet"):
+        _resolve_cli_configs(parser.parse_args(["--corpus", "dummy.bin", "--bitnet-rfmoe"]))
+
+    cfg = bitloom_config(
+        num_stages=3,
+        stage_dims=(32, 40, 48, 64),
+        encoder_layers=(1, 1, 1),
+        decoder_layers=(1, 1, 1),
+        target_ratios=(2.0, 2.0, 2.0),
+        capacity_factor=1.5,
+        capacity_align=8,
+        mamba_d_state=8,
+        mamba_head_dim=16,
+        mamba_chunk_size=16,
+        n_layers_main=3,
+        n_heads_main=4,
+        ffn_multiplier_main=2.0,
+    )
+    raw = b"alpha beta gamma delta epsilon zeta eta theta iota kappa\n" * 64
+    cpath = write_byte_corpus(tmp_path / "rfmoe_fix.txt", raw)
+    corpus = ByteCorpus([cpath], seq_len=128, offset=cfg.offset)
+
+    # P1 #5: Failed backend validation must not leave biases frozen
+    bad_model = build_bitloom(
+        cfg,
+        main_config_for(
+            cfg, num_loops=2, path_window_size=64, use_rfmoe=True,
+            rfmoe_num_experts=4, rfmoe_expert_dim=32, rfmoe_rank=16, rfmoe_backend="host",
+        ),
+    )
+    with pytest.raises(ValueError, match="rfmoe_backend='metal'"):
+        MLXHNetTrainer(bad_model, corpus, HNetTrainingConfig(steps=1, batch_size=2, compile_step=True))
+    assert any(k.endswith(".bias") and ".moe.experts." in k for k, _ in tree_flatten(bad_model.trainable_parameters()))
+
+    # P1 #1, #4, #5: BF16 model keeps FP32 bias & usage_ema across training, save, load, and accum=2
+    main_cfg = main_config_for(
+        cfg, num_loops=2, path_window_size=64, use_rfmoe=True,
+        rfmoe_num_experts=4, rfmoe_expert_dim=32, rfmoe_rank=16, rfmoe_backend="metal",
+    )
+    mx.random.seed(811)
+    model = build_bitloom(cfg, main_cfg, mod_loop_capacity=0.5, hidden_loop_gate=True)
+    model.set_dtype(mx.bfloat16)
+    mx.eval(model.parameters())
+
+    tr_ctrl = MLXHNetTrainer(
+        model,
+        corpus,
+        HNetTrainingConfig(
+            steps=3,
+            batch_size=2,
+            grad_accumulation_steps=2,
+            rfmoe_bias_controller=True,
+            rfmoe_bias_lr=0.002,  # tiny step (< BF16 ULP around 2.0) must not round to 0
+            rfmoe_use_zipf_bias=True,
+            compile_step=True,
+            seed=3,
+        ),
+    )
+    moe0 = model.inner_main_network.backbone.blocks[0].moe
+    assert moe0.usage_ema.dtype == mx.float32
+    assert moe0.experts[0].bias.dtype == mx.float32
+
+    # Set bias = 2.0 (BF16 ULP = 0.0156) and confirm tiny step still changes FP32 bias
+    for exp in moe0.experts:
+        exp.bias = mx.array([2.0], dtype=mx.float32)
+    ema_before = np.asarray(moe0.usage_ema).copy()
+    tr_ctrl.step(0)
+    b_after = float(moe0.experts[0].bias.item())
+    assert moe0.experts[0].bias.dtype == mx.float32
+    assert abs(b_after - 2.0) > 1e-5 and abs(b_after - 2.0) < 0.01
+    # With accum=2, usage_ema must advance by at most 0.01 (one EMA tick, not two!)
+    ema_after = np.asarray(moe0.usage_ema)
+    assert float(np.max(np.abs(ema_after - ema_before))) <= 0.01 + 1e-5
+
+    # Reload into BF16 must still preserve FP32 bias and usage_ema
+    ckpt = tr_ctrl.save(tmp_path / "bf16_rfmoe_ckpt")
+    reloaded = load_hnet_model(ckpt, dtype=mx.bfloat16)
+    r_moe0 = reloaded.inner_main_network.backbone.blocks[0].moe
+    assert r_moe0.usage_ema.dtype == mx.float32
+    assert r_moe0.experts[0].bias.dtype == mx.float32
+    assert float(r_moe0.experts[0].bias.item()) == pytest.approx(b_after, abs=1e-6)
+
+    # P1 #5: Reusing the same model with rfmoe_bias_controller=False cleanly unfreezes bias
+    MLXHNetTrainer(model, corpus, HNetTrainingConfig(steps=1, batch_size=2, rfmoe_bias_controller=False, compile_step=True))
+    assert any(k.endswith(".bias") and ".moe.experts." in k for k, _ in tree_flatten(model.trainable_parameters()))
+
+    # P1 #2: Pinned RFMoE decode cache invalidates cleanly when theta changes
+    reloaded.eval()
+    reloaded.pin_inference_weights(prefer_packed=True)
+    bb = reloaded.inner_main_network.backbone
+    cache = bb.new_inference_cache(batch_size=1)
+    x1 = mx.random.normal((1, 1, 64)).astype(mx.bfloat16)
+    with bb._inference_weight_context(cache):
+        r_moe0.theta = 0.0
+        y_open, _, d_open, _ = r_moe0.forward_arrays(x1)
+        r_moe0.theta = 1e6
+        y_closed, _, d_closed, _ = r_moe0.forward_arrays(x1)
+        mx.eval(y_open, y_closed, d_open, d_closed)
+    assert float(d_closed.item()) == 0.0
+    assert float(mx.max(mx.abs(y_closed)).item()) == 0.0
+    reloaded.clear_pinned_inference_weights()
+

@@ -105,10 +105,10 @@ _MMA = mx.fast.metal_kernel(
             for (uint i = 0; i < M/8; ++i) {
                 if (DW) {
                     uint o = m + i * 8 + r;
-                    left[i].thread_elements()[0] = k+c < count ? float(A[t0*K + o]) : 0;
-                    left[i].thread_elements()[1] = k+c+1 < count ? float(A[t1*K + o]) : 0;
+                    left[i].thread_elements()[0] = k+c < count ? float(A[ulong(t0)*K + o]) : 0;
+                    left[i].thread_elements()[1] = k+c+1 < count ? float(A[ulong(t1)*K + o]) : 0;
                 } else {
-                    uint p = rows[i] * K + k + c;
+                    ulong p = ulong(rows[i]) * K + k + c;
                     left[i].thread_elements()[0] = float(A[p]);
                     left[i].thread_elements()[1] = float(A[p+1]);
                 }
@@ -117,10 +117,10 @@ _MMA = mx.fast.metal_kernel(
             for (uint j = 0; j < N/8; ++j) {
                 uint col = n + j * 8 + c;
                 if (FWD) {
-                    right[j].thread_elements()[0] = float(B[col*K + k+r]);
-                    right[j].thread_elements()[1] = float(B[(col+1)*K + k+r]);
+                    right[j].thread_elements()[0] = float(B[ulong(col)*K + k+r]);
+                    right[j].thread_elements()[1] = float(B[ulong(col+1)*K + k+r]);
                 } else {
-                    uint p = (DW ? tr : k+r) * D + col;
+                    ulong p = ulong(DW ? tr : k+r) * D + col;
                     right[j].thread_elements()[0] = DW && k+r >= count ? 0 : float(B[p]);
                     right[j].thread_elements()[1] = DW && k+r >= count ? 0 : float(B[p+1]);
                 }
@@ -136,7 +136,7 @@ _MMA = mx.fast.metal_kernel(
         for (uint i = 0; i < M/8; ++i) {
             uint idx = m + i * 8 + r;
             if (DW || idx < L) {
-                uint base = (DW ? idx : rows[i]) * D + n + c;
+                ulong base = ulong(DW ? idx : rows[i]) * D + n + c;
                 #pragma clang loop unroll(full)
                 for (uint j = 0; j < N/8; ++j) {
                     C[base + j*8] = !DW && idx >= count ? T(0) : T(acc[i][j].thread_elements()[0]);
@@ -265,21 +265,7 @@ def _gemv_vjp(primals, cotangent, _output):
     return dx, dy.swapaxes(-1, -2) * x, mx.zeros_like(active)
 
 
-def routed_grouped_linear(
-    x: mx.array,
-    weight: mx.array,
-    active: mx.array,
-    routes: tuple[mx.array, mx.array] | None,
-) -> mx.array:
-    """Dispatch by static shape only. Both feature axes must contain whole MMA tiles."""
-    if active.shape[1] == 1 and weight.shape[2] % 128 == 0:
-        return _gemv(x, weight, active)
-    if routes is None or weight.shape[1] % 32 or weight.shape[2] % 32:
-        return mx.where(active[..., None], x @ weight.swapaxes(-1, -2), 0)
-    return _sparse_linear(x, weight, *routes)
-
-
-def masked_grouped_linear(x: mx.array, weight: mx.array, active: mx.array) -> mx.array:
+def _validate_grouped_linear_inputs(x: mx.array, weight: mx.array, active: mx.array) -> None:
     if x.ndim != 3 or weight.ndim != 3 or active.ndim != 2:
         raise ValueError("expected x [E,T,I], weight [E,O,I], and active [E,T]")
     if x.shape[0] not in (1, weight.shape[0]) or x.shape[1] != active.shape[1]:
@@ -288,6 +274,36 @@ def masked_grouped_linear(x: mx.array, weight: mx.array, active: mx.array) -> mx
         raise ValueError("masked grouped linear shapes do not match")
     if x.dtype != weight.dtype or active.dtype != mx.bool_:
         raise ValueError("inputs and weights must share dtype and active must be bool")
+
+
+def routed_grouped_linear(
+    x: mx.array,
+    weight: mx.array,
+    active: mx.array,
+    routes: tuple[mx.array, mx.array] | None,
+) -> mx.array:
+    """Dispatch by static shape only. Both feature axes must contain whole MMA tiles."""
+    _validate_grouped_linear_inputs(x, weight, active)
+    if routes is not None:
+        if not isinstance(routes, tuple) or len(routes) != 2:
+            raise ValueError("routes must be a (indices, counts) tuple or None")
+        indices, counts = routes
+        if (
+            indices.shape != active.shape
+            or indices.dtype != mx.uint32
+            or counts.shape != (active.shape[0],)
+            or counts.dtype != mx.uint32
+        ):
+            raise ValueError("routes must be uint32 arrays with shapes (E, T) and (E,)")
+    if active.shape[1] == 1 and weight.shape[2] % 128 == 0:
+        return _gemv(x, weight, active)
+    if routes is None or active.shape[1] % 32 or weight.shape[1] % 32 or weight.shape[2] % 32:
+        return mx.where(active[..., None], x @ weight.swapaxes(-1, -2), 0)
+    return _sparse_linear(x, weight, *routes)
+
+
+def masked_grouped_linear(x: mx.array, weight: mx.array, active: mx.array) -> mx.array:
+    _validate_grouped_linear_inputs(x, weight, active)
     return routed_grouped_linear(x, weight, active, compact_routes(active))
 
 

@@ -166,14 +166,27 @@ class MLXHNetTrainer:
             hasattr(inner_main, "main_config")
             and getattr(inner_main.main_config, "use_rfmoe", False)
         )
+        if (
+            self.config.compile_step
+            and self._use_rfmoe
+            and getattr(inner_main.main_config, "rfmoe_backend", "auto") != "metal"
+        ):
+            raise ValueError(
+                "compiled RFMoE training requires rfmoe_backend='metal' "
+                f"(got {inner_main.main_config.rfmoe_backend!r}, which syncs to CPU)"
+            )
         self.rfmoe_density_lambda = float(self.config.rfmoe_density_lambda_init)
-        if self._use_rfmoe and self.config.rfmoe_bias_controller:
-            # Aux-loss-free bias controller owns expert threshold biases directly;
-            # freeze them so gradient descent / C-Lion never fights the controller.
+        if self._use_rfmoe:
+            inner_main.backbone.ensure_rfmoe_fp32_state()
+            # Explicitly freeze/unfreeze expert biases so reusing a model across
+            # bias-controller and legacy gradient modes never leaves stale freezes.
             for blk in inner_main.backbone.blocks:
                 if blk.moe is not None:
                     for exp in blk.moe.experts:
-                        exp.freeze(keys=["bias"], recurse=False)
+                        if self.config.rfmoe_bias_controller:
+                            exp.freeze(keys=["bias"], recurse=False)
+                        else:
+                            exp.unfreeze(keys=["bias"], recurse=False)
         self.optimizer = HNetCMUD(
             mud_learning_rate=self.config.learning_rate,
             fallback_learning_rate=self.config.fallback_learning_rate,
@@ -194,15 +207,6 @@ class MLXHNetTrainer:
             float(self.optimizer.embedding_learning_rate),
             float(self.optimizer.fallback_learning_rate),
         ]
-        if (
-            self.config.compile_step
-            and self._use_rfmoe
-            and getattr(inner_main.main_config, "rfmoe_backend", "auto") != "metal"
-        ):
-            raise ValueError(
-                "compiled RFMoE training requires rfmoe_backend='metal' "
-                f"(got {inner_main.main_config.rfmoe_backend!r}, which syncs to CPU)"
-            )
         self._max_loops = (
             int(inner_main.main_config.num_loops)
             if hasattr(inner_main, "main_config")
@@ -485,51 +489,81 @@ class MLXHNetTrainer:
         rf_locality_acc = mx.array(0.0, dtype=mx.float32)
         rf_diversity_acc = mx.array(0.0, dtype=mx.float32)
 
-        for micro in range(accum):
-            tokens, mask = self.sample_batch()
-            mtp_idx = (
-                mtp_head_index(step_index, micro, accum, mtp_depth)
-                if mtp_depth > 0 and self.config.mtp_loss_coef > 0.0
-                else None
-            )
-            (loss, aux), grads = self._get_grad_step(mtp_idx, active_loops, cap_factor)(
-                tokens, mask, gate_coef_arr, rf_lam_arr, rf_s_arr, rf_alpha_arr
-            )
-            (
-                ce_loss,
-                ratio_loss,
-                _,
-                comp_ratio,
-                b_frac,
-                loop_gate,
-                overflow_frac,
-                max_b_count,
-                mod_ratio_loss,
-                mod_overflow,
-                rf_hard_density,
-                rf_locality,
-                rf_diversity,
-            ) = aux
-            if total_grad is None:
-                total_grad = grads
-            else:
-                total_grad = tree_map(lambda a, b: a + b, total_grad, grads)
-            loss_acc = loss_acc + loss
-            ce_acc = ce_acc + ce_loss
-            ratio_acc = ratio_acc + ratio_loss
-            comp_acc = comp_acc + comp_ratio
-            b_frac_acc = b_frac_acc + b_frac
-            gate_acc = gate_acc + loop_gate
-            overflow_acc = overflow_acc + overflow_frac
-            max_b_acc = mx.maximum(max_b_acc, max_b_count)
-            mod_ratio_acc = mod_ratio_acc + mod_ratio_loss
-            mod_ovf_acc = mod_ovf_acc + mod_overflow
-            rf_density_acc = rf_density_acc + rf_hard_density
-            rf_locality_acc = rf_locality_acc + rf_locality
-            rf_diversity_acc = rf_diversity_acc + rf_diversity
-            # Async launch across microbatches keeps peak memory bounded with zero CPU sync.
-            if accum > 1 and micro + 1 < accum:
-                mx.async_eval(total_grad)
+        defer_rf_ema = self._use_rfmoe and accum > 1
+        rf_moes = (
+            [blk.moe for blk in self.model.inner_main_network.backbone.blocks if blk.moe is not None]
+            if defer_rf_ema
+            else []
+        )
+        rf_fire_acc: list[mx.array] | None = None
+        rf_usage_acc: list[mx.array] | None = None
+        rf_score_acc: list[mx.array] | None = None
+        defer_tok = None
+        if defer_rf_ema:
+            from mlx_model import _rfmoe_defer_ema
+
+            defer_tok = _rfmoe_defer_ema.set(True)
+        try:
+            for micro in range(accum):
+                tokens, mask = self.sample_batch()
+                mtp_idx = (
+                    mtp_head_index(step_index, micro, accum, mtp_depth)
+                    if mtp_depth > 0 and self.config.mtp_loss_coef > 0.0
+                    else None
+                )
+                (loss, aux), grads = self._get_grad_step(mtp_idx, active_loops, cap_factor)(
+                    tokens, mask, gate_coef_arr, rf_lam_arr, rf_s_arr, rf_alpha_arr
+                )
+                (
+                    ce_loss,
+                    ratio_loss,
+                    _,
+                    comp_ratio,
+                    b_frac,
+                    loop_gate,
+                    overflow_frac,
+                    max_b_count,
+                    mod_ratio_loss,
+                    mod_overflow,
+                    rf_hard_density,
+                    rf_locality,
+                    rf_diversity,
+                ) = aux
+                if total_grad is None:
+                    total_grad = grads
+                else:
+                    total_grad = tree_map(lambda a, b: a + b, total_grad, grads)
+                loss_acc = loss_acc + loss
+                ce_acc = ce_acc + ce_loss
+                ratio_acc = ratio_acc + ratio_loss
+                comp_acc = comp_acc + comp_ratio
+                b_frac_acc = b_frac_acc + b_frac
+                gate_acc = gate_acc + loop_gate
+                overflow_acc = overflow_acc + overflow_frac
+                max_b_acc = mx.maximum(max_b_acc, max_b_count)
+                mod_ratio_acc = mod_ratio_acc + mod_ratio_loss
+                mod_ovf_acc = mod_ovf_acc + mod_overflow
+                rf_density_acc = rf_density_acc + rf_hard_density
+                rf_locality_acc = rf_locality_acc + rf_locality
+                rf_diversity_acc = rf_diversity_acc + rf_diversity
+                if defer_rf_ema and rf_moes:
+                    cur_fire = [m.last_fire_rate.astype(mx.float32) for m in rf_moes]
+                    cur_usage = [mx.stop_gradient(m.last_usage.astype(mx.float32)) for m in rf_moes]
+                    cur_score = [m.last_score_mean.astype(mx.float32) for m in rf_moes]
+                    if rf_fire_acc is None:
+                        rf_fire_acc, rf_usage_acc, rf_score_acc = cur_fire, cur_usage, cur_score
+                    else:
+                        rf_fire_acc = [a + b for a, b in zip(rf_fire_acc, cur_fire)]
+                        rf_usage_acc = [a + b for a, b in zip(rf_usage_acc, cur_usage)]
+                        rf_score_acc = [a + b for a, b in zip(rf_score_acc, cur_score)]
+                # Async launch across microbatches keeps peak memory bounded with zero CPU sync.
+                if accum > 1 and micro + 1 < accum:
+                    mx.async_eval(total_grad)
+        finally:
+            if defer_tok is not None:
+                from mlx_model import _rfmoe_defer_ema
+
+                _rfmoe_defer_ema.reset(defer_tok)
 
         if accum > 1:
             inv_accum = 1.0 / accum
@@ -546,6 +580,10 @@ class MLXHNetTrainer:
             rf_density_acc = rf_density_acc * inv_accum
             rf_locality_acc = rf_locality_acc * inv_accum
             rf_diversity_acc = rf_diversity_acc * inv_accum
+            if rf_fire_acc is not None and rf_usage_acc is not None and rf_score_acc is not None:
+                rf_fire_acc = [v * inv_accum for v in rf_fire_acc]
+                rf_usage_acc = [v * inv_accum for v in rf_usage_acc]
+                rf_score_acc = [v * inv_accum for v in rf_score_acc]
 
         lr = learning_rate_at(step_index, self.config)
         lr_scale = lr / max(self.config.learning_rate, 1e-12)
@@ -567,7 +605,7 @@ class MLXHNetTrainer:
             else:
                 self.optimizer.update_mud_only(self.model, clipped)
 
-        mx.eval(
+        eval_items = [
             self.model.state,
             self.optimizer.state,
             grad_norm,
@@ -584,7 +622,12 @@ class MLXHNetTrainer:
             rf_density_acc,
             rf_locality_acc,
             rf_diversity_acc,
-        )
+        ]
+        if rf_fire_acc is not None and rf_usage_acc is not None and rf_score_acc is not None:
+            eval_items.extend(rf_fire_acc)
+            eval_items.extend(rf_usage_acc)
+            eval_items.extend(rf_score_acc)
+        mx.eval(*eval_items)
         overflow_val = float(overflow_acc.item())
         max_b_val = int(max_b_acc.item())
         rf_density_val = float(rf_density_acc.item())
@@ -594,16 +637,22 @@ class MLXHNetTrainer:
         self._recent_max_boundaries.append(max_b_val)
 
         if self._use_rfmoe:
+            backbone = self.model.inner_main_network.backbone
+            if rf_fire_acc is not None:
+                backbone.commit_rfmoe_ema(rf_fire_acc)
             if self.config.rfmoe_bias_controller:
                 use_zipf = bool(
                     self.config.rfmoe_use_zipf_bias or self.config.rfmoe_locality_coef > 0.0
                 )
-                self.model.inner_main_network.backbone.update_rfmoe_biases(
+                backbone.update_rfmoe_biases(
                     density_target=self.config.rfmoe_density_target,
                     bias_lr=self.config.rfmoe_bias_lr,
                     use_zipf=use_zipf,
                     s=rf_s_val,
                     alpha=rf_alpha_val,
+                    fire_rates=rf_fire_acc,
+                    usages=rf_usage_acc,
+                    score_means=rf_score_acc,
                 )
             else:
                 factor = 1.0 + self.config.rfmoe_density_eta
@@ -660,11 +709,19 @@ class MLXHNetTrainer:
                     if metrics.get("mod_overflow_fraction", 0.0) > 0.0
                     else ""
                 )
-                rf_str = (
-                    f" | rf_d={metrics['rfmoe_density']:.3f} lam={metrics['rfmoe_lambda']:.2e}"
-                    if self._use_rfmoe
-                    else ""
-                )
+                if self._use_rfmoe:
+                    if self.config.rfmoe_bias_controller:
+                        rf_str = (
+                            f" | rf_d={metrics['rfmoe_density']:.3f} "
+                            f"loc={metrics['rfmoe_locality']:.3f}"
+                        )
+                    else:
+                        rf_str = (
+                            f" | rf_d={metrics['rfmoe_density']:.3f} "
+                            f"lam={metrics['rfmoe_lambda']:.2e}"
+                        )
+                else:
+                    rf_str = ""
                 log_fn(
                     f"step {step_index + 1}/{self.config.steps} | "
                     f"loss={metrics['loss']:.4f} (ce={metrics['ce_loss']:.4f}, "
@@ -766,8 +823,23 @@ def load_hnet_model(directory: str | Path, *, dtype=mx.bfloat16) -> MLXTernaryHN
         missing = sorted(expected - loaded.keys())
         extra = sorted(loaded.keys() - expected)
         raise ValueError(f"checkpoint weight mismatch (missing={missing[:5]}, extra={extra[:5]})")
-    model.load_weights(list(loaded.items()), strict=False)
     model.set_dtype(dtype)
+    cast_loaded = [
+        (
+            k,
+            v.astype(mx.float32)
+            if (k.endswith(".moe.usage_ema") or (".moe.experts." in k and k.endswith(".bias")))
+            else (v.astype(dtype) if mx.issubdtype(v.dtype, mx.floating) else v),
+        )
+        for k, v in loaded.items()
+    ]
+    model.load_weights(cast_loaded, strict=False)
+    inner_main = model.inner_main_network
+    if (
+        hasattr(inner_main, "main_config")
+        and getattr(inner_main.main_config, "use_rfmoe", False)
+    ):
+        inner_main.backbone.ensure_rfmoe_fp32_state()
     mx.eval(model.parameters())
     return model
 
@@ -879,6 +951,8 @@ def _resolve_cli_configs(args: argparse.Namespace) -> tuple[TernaryHNetConfig, i
         ffn_subln = False if args.no_bitnet_ffn_subln else True
         mud_max_row_rms = 0.5 if args.mud_max_row_rms is None else (None if args.mud_max_row_rms <= 0 else float(args.mud_max_row_rms))
     else:
+        if args.bitnet_rfmoe:
+            raise ValueError("--bitnet-rfmoe requires --main-backend bitnet")
         base_cfg = TernaryHNetConfig()
         seq_len = 512 if args.seq_len is None else int(args.seq_len)
         bitnet_loops = 1 if args.bitnet_loops is None else int(args.bitnet_loops)
