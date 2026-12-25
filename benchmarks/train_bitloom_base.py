@@ -302,6 +302,18 @@ def main() -> None:
     parser.add_argument("--no-ffn-subln", action="store_false", dest="ffn_subln")
     parser.add_argument("--per-tensor-weight-scale", action="store_true")
     parser.add_argument("--mud-max-row-rms", type=float, default=0.5)
+    parser.add_argument("--use-rfmoe", action="store_true")
+    parser.add_argument("--rfmoe-num-experts", type=int, default=8)
+    parser.add_argument("--rfmoe-expert-dim", type=int, default=512)
+    parser.add_argument("--rfmoe-rank", type=int, default=32)
+    parser.add_argument("--rfmoe-density-target", type=float, default=0.25)
+    parser.add_argument("--rfmoe-bias-lr", type=float, default=0.05)
+    parser.add_argument("--rfmoe-use-zipf-bias", action="store_true", default=True)
+    parser.add_argument("--no-rfmoe-use-zipf-bias", action="store_false", dest="rfmoe_use_zipf_bias")
+    parser.add_argument("--rfmoe-zipf-s", type=float, default=1.0)
+    parser.add_argument("--rfmoe-uniform-alpha", type=float, default=0.1)
+    parser.add_argument("--rfmoe-curriculum-ratio", type=float, default=0.05)
+    parser.add_argument("--rfmoe-diversity-coef", type=float, default=0.01)
     parser.add_argument("--stop-after", type=int, default=None, help="Optional early stop step while keeping full --steps LR schedule")
     parser.add_argument("--lr", type=float, default=8e-4)
     parser.add_argument("--fallback-lr", type=float, default=3e-4)
@@ -351,14 +363,24 @@ def main() -> None:
             n_heads_main=8,
             per_tensor_weight_scale=args.per_tensor_weight_scale,
         )
-        main_cfg = main_config_for(
-            cfg,
+        main_kwargs = dict(
             num_loops=args.num_loops,
             block_size=1,
             path_window_size=256,
             ffn_subln=args.ffn_subln,
             per_tensor_weight_scale=args.per_tensor_weight_scale,
+            use_rfmoe=args.use_rfmoe,
         )
+        if args.use_rfmoe:
+            main_kwargs.update(
+                rfmoe_num_experts=args.rfmoe_num_experts,
+                rfmoe_expert_dim=args.rfmoe_expert_dim,
+                rfmoe_rank=args.rfmoe_rank,
+                rfmoe_theta=0.01,
+                rfmoe_backend="metal",
+                rfmoe_norm_scores=True,
+            )
+        main_cfg = main_config_for(cfg, **main_kwargs)
         model = build_bitloom(
             cfg,
             main_cfg,
@@ -390,6 +412,14 @@ def main() -> None:
         log_every=args.log_every,
         seed=args.seed,
         mod_ratio_loss_weight=0.03,
+        rfmoe_density_target=args.rfmoe_density_target,
+        rfmoe_bias_controller=True,
+        rfmoe_bias_lr=args.rfmoe_bias_lr,
+        rfmoe_use_zipf_bias=args.rfmoe_use_zipf_bias,
+        rfmoe_zipf_s=args.rfmoe_zipf_s,
+        rfmoe_uniform_alpha=args.rfmoe_uniform_alpha,
+        rfmoe_curriculum_ratio=args.rfmoe_curriculum_ratio,
+        rfmoe_diversity_coef=args.rfmoe_diversity_coef,
     )
     trainer = MLXHNetTrainer(model, corpus, train_cfg)
 
@@ -505,22 +535,45 @@ def main() -> None:
             "mod_overflow_fraction": row["mod_overflow_fraction"],
             "grad_norm": row["grad_norm"],
             "lr": row["lr"],
+            "rfmoe_density": row["rfmoe_density"],
+            "rfmoe_locality": row["rfmoe_locality"],
+            "rfmoe_diversity": row["rfmoe_diversity"],
             "bytes_per_second": bps,
         }
         step_logs.append(entry)
 
         if step_num % args.log_every == 0 or step_num == 1:
             eta_h = ((args.steps - step_num) * (train_wall / max(step_num, 1))) / 3600.0
+            rf_s = (
+                f" rf_d={entry['rfmoe_density']:.3f} loc={entry['rfmoe_locality']:.3f}"
+                if trainer._use_rfmoe
+                else ""
+            )
             print(
                 f"[step {step_num:5d}/{args.steps}] ({mb_seen:6.2f} MB, {train_wall/60:5.1f}m, ETA {eta_h:4.2f}h) | "
                 f"tr_bpb={entry['train_bpb']:.3f} comp={entry['compression_ratio']:.1f}x "
                 f"gate={entry['loop_gate_mean']:.2f} ovf={entry['overflow_fraction']*100:.1f}%/{entry['mod_overflow_fraction']*100:.1f}% "
-                f"gn={entry['grad_norm']:.2f} lr={entry['lr']:.1e} | {bps/1e3:.1f} KB/s",
+                f"gn={entry['grad_norm']:.2f} lr={entry['lr']:.1e}{rf_s} | {bps/1e3:.1f} KB/s",
                 flush=True,
             )
 
         if step_num in eval_points:
             v = evaluate_domains_detailed(model, val_slices)
+            rf_eval_str = ""
+            if trainer._use_rfmoe:
+                profs = []
+                for blk in model.inner_main_network.backbone.blocks:
+                    if blk.moe is not None:
+                        ema = np.asarray(blk.moe.usage_ema.astype(mx.float32))
+                        profs.append(np.sort(ema / max(float(np.sum(ema)), 1e-8))[::-1])
+                mean_p = np.mean(np.stack(profs, axis=0), axis=0)
+                v["rfmoe_top2_mass"] = float(np.sum(mean_p[:2]))
+                v["rfmoe_top4_mass"] = float(np.sum(mean_p[:4]))
+                v["rfmoe_sorted_ema"] = [float(x) for x in mean_p]
+                rf_eval_str = (
+                    f" | rf_d={row['rfmoe_density']:.3f} "
+                    f"top2={v['rfmoe_top2_mass']*100:.1f}% top4={v['rfmoe_top4_mass']*100:.1f}%"
+                )
             val_logs.append({"step": step_num, "mb_seen": mb_seen, "wall_s": train_wall, **v})
             d = v["domains"]
             sc = "x".join(f"{c:.2f}" for c in v["overall_stage_comps"])
@@ -528,16 +581,16 @@ def main() -> None:
             if is_best:
                 best_val_bpb = v["overall_bpb"]
             max_w = max(
-                float(mx.max(mx.abs(v.astype(mx.float32))).item())
-                for _, v in tree_flatten(model.parameters())
-                if v.size > 0
+                float(mx.max(mx.abs(val.astype(mx.float32))).item())
+                for _, val in tree_flatten(model.trainable_parameters())
+                if val.size > 0
             )
             print(
                 f"  >>> EVAL step {step_num:5d} ({mb_seen:6.2f} MB) | "
                 f"VAL={v['overall_bpb']:.3f}{'*' if is_best else ' '} "
                 f"(T={d['text']['bpb']:.3f} M={d['math']['bpb']:.3f} C={d['code']['bpb']:.3f}) | "
                 f"early={v['early_bpb']:.3f} late={v['late_bpb']:.3f} (gain={v['context_gain_bpb']:+.3f}) | "
-                f"comp={v['overall_total_comp']:.2f}x ({sc}) | max_w={max_w:.2f}",
+                f"comp={v['overall_total_comp']:.2f}x ({sc}) | max_w={max_w:.2f}{rf_eval_str}",
                 flush=True,
             )
 
