@@ -91,6 +91,7 @@ def bitloom_config(*, num_stages: int = 3, **overrides) -> TernaryHNetConfig:
         _BITLOOM_STAGE_PRESETS[num_stages],
         router_calibrated=True,
         dechunk_offset_conditioning=True,
+        byte_ngram_embeddings=True,
     )
     settings.update(overrides)
     return TernaryHNetConfig(**settings)

@@ -787,6 +787,10 @@ def load_hnet_model(directory: str | Path, *, dtype=mx.bfloat16) -> MLXTernaryHN
     """Load an exported :class:`MLXTernaryHNetModel` from ``directory``."""
     src = Path(directory)
     raw_cfg = json.loads((src / "config.json").read_text(encoding="utf-8"))
+    # Preserve legacy checkpoints saved before Engram options existed even if
+    # presets later enable them by default.
+    raw_cfg.setdefault("byte_ngram_embeddings", False)
+    raw_cfg.setdefault("core_engram", False)
     for key in (
         "stage_dims",
         "encoder_layers",
@@ -829,14 +833,22 @@ def load_hnet_model(directory: str | Path, *, dtype=mx.bfloat16) -> MLXTernaryHN
         k: v for k, v in mx.load(str(src / "model.safetensors")).items()
         if not _is_transient_memory_state(k)
     }
-    expected = {
-        k for k, _ in tree_flatten(model.parameters())
+    expected_shapes = {
+        k: tuple(v.shape)
+        for k, v in tree_flatten(model.parameters())
         if not _is_transient_memory_state(k)
     }
-    if loaded.keys() != expected:
-        missing = sorted(expected - loaded.keys())
-        extra = sorted(loaded.keys() - expected)
+    if loaded.keys() != expected_shapes.keys():
+        missing = sorted(expected_shapes.keys() - loaded.keys())
+        extra = sorted(loaded.keys() - expected_shapes.keys())
         raise ValueError(f"checkpoint weight mismatch (missing={missing[:5]}, extra={extra[:5]})")
+    bad_shapes = [
+        (k, tuple(loaded[k].shape), expected_shapes[k])
+        for k in sorted(expected_shapes)
+        if tuple(loaded[k].shape) != expected_shapes[k]
+    ]
+    if bad_shapes:
+        raise ValueError(f"checkpoint tensor shape mismatch: {bad_shapes[:5]}")
     model.set_dtype(dtype)
     cast_loaded = [
         (
@@ -921,8 +933,12 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-dechunk-offset-conditioning", action="store_true")
     parser.add_argument("--mtp-depth", type=int, default=None)
     parser.add_argument("--mtp-loss-coef", type=float, default=0.3)
-    parser.add_argument("--byte-ngram-embeddings", action="store_true")
-    parser.add_argument("--core-engram", action="store_true")
+    parser.add_argument("--byte-ngram-embeddings", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--byte-ngram-vocab-size", type=int, default=None)
+    parser.add_argument("--byte-ngram-dim", type=int, default=None)
+    parser.add_argument("--core-engram", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--core-engram-vocab-size", type=int, default=None)
+    parser.add_argument("--core-engram-head-dim", type=int, default=None)
     parser.add_argument("--capacity-anneal-factor", type=float, default=None)
     parser.add_argument("--capacity-anneal-after", type=float, default=0.25)
     parser.add_argument("--capacity-buckets", type=float, nargs="+", default=None)
@@ -1002,8 +1018,34 @@ def _resolve_cli_configs(args: argparse.Namespace) -> tuple[TernaryHNetConfig, i
             )
         ),
         mtp_depth=int(args.mtp_depth) if args.mtp_depth is not None else base_cfg.mtp_depth,
-        byte_ngram_embeddings=bool(args.byte_ngram_embeddings) or base_cfg.byte_ngram_embeddings,
-        core_engram=bool(args.core_engram) or base_cfg.core_engram,
+        byte_ngram_embeddings=(
+            base_cfg.byte_ngram_embeddings
+            if args.byte_ngram_embeddings is None
+            else bool(args.byte_ngram_embeddings)
+        ),
+        byte_ngram_vocab_size=(
+            int(args.byte_ngram_vocab_size)
+            if args.byte_ngram_vocab_size is not None
+            else base_cfg.byte_ngram_vocab_size
+        ),
+        byte_ngram_dim=(
+            int(args.byte_ngram_dim)
+            if args.byte_ngram_dim is not None
+            else base_cfg.byte_ngram_dim
+        ),
+        core_engram=(
+            base_cfg.core_engram if args.core_engram is None else bool(args.core_engram)
+        ),
+        core_engram_vocab_size=(
+            int(args.core_engram_vocab_size)
+            if args.core_engram_vocab_size is not None
+            else base_cfg.core_engram_vocab_size
+        ),
+        core_engram_head_dim=(
+            int(args.core_engram_head_dim)
+            if args.core_engram_head_dim is not None
+            else base_cfg.core_engram_head_dim
+        ),
         per_tensor_weight_scale=bool(args.per_tensor_weight_scale) or base_cfg.per_tensor_weight_scale,
     )
     rfmoe_backend = args.rfmoe_backend

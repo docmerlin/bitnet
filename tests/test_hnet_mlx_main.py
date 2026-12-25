@@ -2449,3 +2449,185 @@ def test_bitloom_engram_causality_streaming_parity_and_compiled_train(
     mx.eval(out_a, out_b)
     assert float(mx.max(mx.abs(out_a - out_b)).item()) < 1e-4
 
+
+@pytest.mark.parametrize("num_stages", [1, 2, 3])
+@pytest.mark.parametrize("compiled_decode", [False, True])
+def test_engram_multistage_short_prompt_extend_and_rollback_parity(
+    num_stages: int, compiled_decode: bool
+) -> None:
+    """P2 #6 + P2 #3: 1/2/3-stage BF16 short-prompt (< max_size) compiled & eager
+    extend_with_hidden must match sequential step_with_hidden on logits and Engram caches."""
+    from hnet.mlx_model import _clone_main_cache
+
+    dims = (32, 64) if num_stages == 1 else ((32, 48, 64) if num_stages == 2 else (32, 40, 48, 64))
+    layers = (1,) * num_stages
+    ratios = (2.0,) * num_stages
+    cfg = bitloom_config(
+        num_stages=num_stages,
+        stage_dims=dims,
+        encoder_layers=layers,
+        decoder_layers=layers,
+        target_ratios=ratios,
+        capacity_factor=1.5,
+        capacity_align=8,
+        mamba_d_state=8,
+        mamba_head_dim=16,
+        mamba_chunk_size=16,
+        n_layers_main=2,
+        n_heads_main=4,
+        ffn_multiplier_main=2.0,
+        mtp_depth=3,
+        byte_ngram_embeddings=True,
+        byte_ngram_sizes=(3, 4, 5),
+        byte_ngram_vocab_size=128,
+        byte_ngram_dim=16,
+        core_engram=True,
+        core_engram_sizes=(3, 4),
+        core_engram_vocab_size=128,
+        core_engram_head_dim=8,
+        core_engram_kernel_size=3,
+    )
+    main_cfg = main_config_for(cfg, num_loops=1, path_window_size=64)
+    mx.random.seed(931 + num_stages)
+    model = build_bitloom(cfg, main_cfg, mod_loop_capacity=None, hidden_loop_gate=False)
+    model.set_dtype(mx.bfloat16)
+    mx.eval(model.parameters())
+    model.eval()
+    if compiled_decode:
+        model.pin_inference_weights(prefer_packed=False)
+        model.enable_compiled_decode()
+
+    try:
+        # Short prompt (len=2 < max_size=5) leaves leading -1 sentinels in byte_history
+        prompt = _tokens(1, 2, seed=71)
+        cand = _tokens(1, 5, seed=72)
+        _, _, cache0 = model.prefill_with_hidden(prompt)
+        cloned = _clone_main_cache(cache0)
+        assert cloned.byte_history is not None and mx.array_equal(cloned.byte_history, cache0.byte_history).item()
+        assert cloned.core_engram_cnt == cache0.core_engram_cnt
+
+        ext_logits, _, ext_snaps = model.extend_with_hidden(cand, cache0)
+        seq_cache = cache0
+        for t in range(cand.shape[1]):
+            step_logits, _, seq_cache = model.step_with_hidden(cand[:, t : t + 1], seq_cache)
+            mx.eval(ext_logits[:, t : t + 1], step_logits)
+            diff = float(mx.max(mx.abs(ext_logits[:, t : t + 1].astype(mx.float32) - step_logits.astype(mx.float32))).item())
+            assert diff < 2e-2, f"stage={num_stages} t={t} compiled={compiled_decode} logit diff={diff}"
+            assert mx.array_equal(ext_snaps[t].byte_history, seq_cache.byte_history).item()
+            assert ext_snaps[t].core_engram_cnt == seq_cache.core_engram_cnt
+            assert float(mx.max(mx.abs(ext_snaps[t].core_engram_sum - seq_cache.core_engram_sum)).item()) < 1e-4
+            assert float(mx.max(mx.abs(ext_snaps[t].core_engram_conv.astype(mx.float32) - seq_cache.core_engram_conv.astype(mx.float32))).item()) < 2e-2
+    finally:
+        if compiled_decode:
+            model.disable_compiled_decode()
+            model.clear_pinned_inference_weights()
+
+
+def test_engram_review_fixes_masking_validation_cache_invalidation_and_defaults(tmp_path) -> None:
+    """Verify P1/P2 Engram review fixes: masked byte sentinel, config validation,
+    compiled decode invalidation, legacy checkpoint compat, shape check, and BitLoom default."""
+    import json
+    from hnet.mlx_layers import MLXCoreByteEngram, _rolling_byte_ngram_hashes
+    from hnet.mlx_train import _build_cli_parser, _resolve_cli_configs
+
+    # P1 #3 & P2 #4: bitloom_config enables #1 by default; generic TernaryHNetConfig keeps False; CLI can opt out
+    assert bitloom_config().byte_ngram_embeddings is True
+    assert TernaryHNetConfig().byte_ngram_embeddings is False
+    parser = _build_cli_parser()
+    cfg_on, _, _ = _resolve_cli_configs(parser.parse_args(["--corpus", "dummy.bin", "--main-backend", "bitnet"]))
+    cfg_off, _, _ = _resolve_cli_configs(
+        parser.parse_args(["--corpus", "dummy.bin", "--main-backend", "bitnet", "--no-byte-ngram-embeddings"])
+    )
+    assert cfg_on.byte_ngram_embeddings is True
+    assert cfg_off.byte_ngram_embeddings is False
+
+    # P2 #1: Reject duplicate sizes and nonpositive byte_ngram_dim
+    with pytest.raises(ValueError, match="duplicates"):
+        bitloom_config(byte_ngram_embeddings=True, byte_ngram_sizes=(3, 3, 4))
+    with pytest.raises(ValueError, match="duplicates"):
+        bitloom_config(core_engram=True, core_engram_sizes=(4, 4))
+    with pytest.raises(ValueError, match="byte_ngram_dim"):
+        bitloom_config(byte_ngram_embeddings=True, byte_ngram_dim=0)
+
+    # P1 #1: Masked internal byte must NOT allow crossing n-grams to hash fake byte 0
+    ids = mx.array([[10, 20, 30, 40, 50]], dtype=mx.int32)
+    mask = mx.array([[True, False, True, True, True]], dtype=mx.bool_)
+    _, valid = _rolling_byte_ngram_hashes(ids, (2, 3), 64, (31, 37, 41), attention_mask=mask)
+    mx.eval(valid)
+    # Position 2 (immediately after masked pos 1) cannot have a valid 2-gram or 3-gram; pos 3 cannot have valid 3-gram!
+    assert bool(valid[0, 0, 2].item()) is False
+    assert bool(valid[1, 0, 2].item()) is False
+    assert bool(valid[1, 0, 3].item()) is False
+    assert bool(valid[0, 0, 3].item()) is True
+    assert bool(valid[1, 0, 4].item()) is True
+
+    # P2 #2: Core pooling denominator uses valid-byte counts under internal padding
+    mem = mx.array([[[1.0, 2.0], [0.0, 0.0], [3.0, 4.0]]], dtype=mx.float32)
+    cum_mem = mx.cumsum(mem, axis=1)
+    cum_cnt = mx.cumsum(mx.array([[1.0, 0.0, 1.0]], dtype=mx.float32), axis=1)
+    pooled = MLXCoreByteEngram.pool_chunks(cum_mem, mx.array([[2]], dtype=mx.int32), cum_cnt=cum_cnt)
+    mx.eval(pooled)
+    assert np.allclose(np.asarray(pooled[0, 0]), [2.0, 3.0], atol=1e-5)
+
+    # P1 #2: Compiled decode invalidates cleanly when weights change
+    cfg = bitloom_config(
+        num_stages=1,
+        stage_dims=(32, 64),
+        encoder_layers=(1,),
+        decoder_layers=(1,),
+        target_ratios=(2.0,),
+        mamba_d_state=8,
+        mamba_head_dim=16,
+        mamba_chunk_size=16,
+        n_layers_main=2,
+        n_heads_main=4,
+        ffn_multiplier_main=2.0,
+        byte_ngram_embeddings=True,
+        byte_ngram_vocab_size=64,
+        byte_ngram_dim=16,
+    )
+    model = build_bitloom(cfg, main_config_for(cfg, num_loops=1, path_window_size=64), mod_loop_capacity=None)
+    model.set_dtype(mx.float32)
+    model.eval()
+    model.enable_compiled_decode()
+    prompt = _tokens(1, 6, seed=13)
+    nxt = _tokens(1, 1, seed=14)
+    _, c0 = model.prefill(prompt)
+    y1, _ = model.step(nxt, c0)
+    mx.eval(y1)
+    # Replace weights via load_weights -> compiled closure must invalidate so output changes
+    new_w = [(k, v * 0.0) if k == "output_head.weight" else (k, v) for k, v in tree_flatten(model.parameters())]
+    model.load_weights(new_w, strict=False)
+    y2, _ = model.step(nxt, c0)
+    mx.eval(y2)
+    assert float(mx.max(mx.abs(y2)).item()) < 1e-6
+    model.disable_compiled_decode()
+
+    # P1 #3 & P2 #5: Legacy config (without byte_ngram_embeddings key) loads cleanly, and shape mismatch raises
+    raw = b"legacy checkpoint test bytes 0123456789\n" * 32
+    cpath = write_byte_corpus(tmp_path / "leg.txt", raw)
+    legacy_cfg = TernaryHNetConfig(
+        stage_dims=(32, 64), encoder_layers=(1,), decoder_layers=(1,), target_ratios=(2.0,),
+        mamba_d_state=8, mamba_head_dim=16, mamba_chunk_size=16, n_layers_main=2, n_heads_main=4,
+        ffn_multiplier_main=2.0, byte_ngram_embeddings=False,
+    )
+    m_leg = build_bitloom(legacy_cfg, main_config_for(legacy_cfg, num_loops=1, path_window_size=64), mod_loop_capacity=None)
+    tr_leg = MLXHNetTrainer(m_leg, ByteCorpus([cpath], seq_len=64, offset=legacy_cfg.offset), HNetTrainingConfig(steps=1, batch_size=2))
+    ckpt = tr_leg.save(tmp_path / "legacy_ckpt")
+    # Strip new Engram keys from config.json to simulate pre-Engram checkpoint
+    cfg_json = json.loads((ckpt / "config.json").read_text(encoding="utf-8"))
+    for k in list(cfg_json):
+        if k.startswith(("byte_ngram", "core_engram")):
+            del cfg_json[k]
+    (ckpt / "config.json").write_text(json.dumps(cfg_json, indent=2), encoding="utf-8")
+    reloaded = load_hnet_model(ckpt, dtype=mx.float32)
+    assert reloaded.config.byte_ngram_embeddings is False
+    assert reloaded.byte_ngrams is None
+
+    # Corrupt a tensor shape in safetensors -> must raise shape mismatch
+    weights = dict(mx.load(str(ckpt / "model.safetensors")))
+    weights["byte_embeddings.weight"] = mx.zeros((4, 4), dtype=mx.float32)
+    mx.save_safetensors(str(ckpt / "model.safetensors"), weights)
+    with pytest.raises(ValueError, match="shape mismatch"):
+        load_hnet_model(ckpt, dtype=mx.float32)
+

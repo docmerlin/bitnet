@@ -722,14 +722,21 @@ def _rolling_byte_ngram_hashes(
     from blt.ngram_hash import HASH_MODULUS
 
     batch, step_len = input_ids.shape
+    cur_ids = input_ids.astype(mx.int64)
+    if attention_mask is not None:
+        # Replace masked bytes with sentinel -1 BEFORE rolling lags so no valid
+        # n-gram crossing a masked/padded position can hash a fake byte 0.
+        cur_ids = mx.where(attention_mask.astype(mx.bool_), cur_ids, mx.full(cur_ids.shape, -1, dtype=mx.int64))
     if history is not None:
-        seq = mx.concatenate([history.astype(mx.int64), input_ids.astype(mx.int64)], axis=1)
+        seq = mx.concatenate([history.astype(mx.int64), cur_ids], axis=1)
     else:
-        seq = input_ids.astype(mx.int64)
+        seq = cur_ids
     total_len = seq.shape[1]
     running = mx.zeros((batch, total_len), dtype=mx.int64)
     all_real = mx.ones((batch, total_len), dtype=mx.bool_)
     wanted = {size: slot for slot, size in enumerate(sizes)}
+    if len(wanted) != len(sizes):
+        raise ValueError(f"n-gram sizes must not contain duplicates: {sizes}")
     indices: list[mx.array] = [None] * len(sizes)  # type: ignore[list-item]
     valid: list[mx.array] = [None] * len(sizes)  # type: ignore[list-item]
     for lag in range(max(sizes)):
@@ -774,7 +781,16 @@ class MLXByteNgramEmbedding(nn.Module):
         super().__init__()
         from blt.ngram_hash import hash_bases
 
-        self.sizes = tuple(sorted(int(s) for s in sizes))
+        raw_sizes = tuple(int(s) for s in sizes)
+        if not raw_sizes or any(s < 2 for s in raw_sizes):
+            raise ValueError("sizes must be non-empty with values >= 2")
+        if len(set(raw_sizes)) != len(raw_sizes):
+            raise ValueError(f"sizes must not contain duplicates: {raw_sizes}")
+        if int(vocab_size) < 1:
+            raise ValueError("vocab_size must be positive")
+        if ngram_dim is not None and int(ngram_dim) < 1:
+            raise ValueError(f"ngram_dim must be positive, got {ngram_dim}")
+        self.sizes = tuple(sorted(raw_sizes))
         self.max_size = max(self.sizes)
         self.vocab_size = int(vocab_size)
         self.dim = int(ngram_dim) if ngram_dim is not None else max(out_dim // 4, 16)
@@ -830,7 +846,14 @@ class MLXCoreByteEngram(nn.Module):
         super().__init__()
         from blt.ngram_hash import hash_bases
 
-        self.sizes = tuple(sorted(int(s) for s in sizes))
+        raw_sizes = tuple(int(s) for s in sizes)
+        if not raw_sizes or any(s < 2 for s in raw_sizes):
+            raise ValueError("sizes must be non-empty with values >= 2")
+        if len(set(raw_sizes)) != len(raw_sizes):
+            raise ValueError(f"sizes must not contain duplicates: {raw_sizes}")
+        if int(vocab_size) < 1 or int(head_dim) < 1 or int(kernel_size) < 1:
+            raise ValueError("vocab_size, head_dim, and kernel_size must be positive")
+        self.sizes = tuple(sorted(raw_sizes))
         self.max_size = max(self.sizes)
         self.vocab_size = int(vocab_size)
         self.head_dim = int(head_dim)
@@ -881,16 +904,22 @@ class MLXCoreByteEngram(nn.Module):
         cum_mem: mx.array,
         end_byte: mx.array,
         chunk_mask: mx.array | None = None,
+        cum_cnt: mx.array | None = None,
     ) -> mx.array:
         """Mean-pool ``byte_memory`` over each chunk's exact causal byte span ``(prev_end, end]``."""
         batch_size = end_byte.shape[0]
         safe_end = mx.stop_gradient(end_byte)
         end_cum = mx.take_along_axis(cum_mem, safe_end[..., None], axis=1)
         prev_cum = mx.concatenate([mx.zeros_like(end_cum[:, :1]), end_cum[:, :-1]], axis=1)
-        prev_end = mx.concatenate(
-            [mx.full((batch_size, 1), -1, dtype=safe_end.dtype), safe_end[:, :-1]], axis=1
-        )
-        span_len = mx.maximum(safe_end - prev_end, 1).astype(mx.float32)
+        if cum_cnt is not None:
+            end_cnt = mx.take_along_axis(cum_cnt, safe_end, axis=1)
+            prev_cnt = mx.concatenate([mx.zeros_like(end_cnt[:, :1]), end_cnt[:, :-1]], axis=1)
+            span_len = mx.maximum(end_cnt - prev_cnt, mx.array(1.0, dtype=mx.float32))
+        else:
+            prev_end = mx.concatenate(
+                [mx.full((batch_size, 1), -1, dtype=safe_end.dtype), safe_end[:, :-1]], axis=1
+            )
+            span_len = mx.maximum(safe_end - prev_end, 1).astype(mx.float32)
         pooled = (end_cum - prev_cum) / span_len[..., None]
         if chunk_mask is not None:
             pooled = mx.where(chunk_mask.astype(mx.bool_)[..., None], pooled, 0.0)

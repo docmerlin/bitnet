@@ -17,7 +17,7 @@ Each :class:`MLXHNetStage` runs:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import math
 
 import mlx.core as mx
@@ -180,14 +180,11 @@ class _MLXIsotropicStack(nn.Module):
 def _clone_main_cache(cache):
     """Clone an inner main_network cache so speculative rollbacks stay exact."""
     if isinstance(cache, MLXStageCache):
-        return MLXStageCache(
+        return replace(
+            cache,
             enc_states=list(cache.enc_states),
             dec_states=list(cache.dec_states),
-            prev_q=cache.prev_q,
-            ema_state=cache.ema_state,
             main_cache=_clone_main_cache(cache.main_cache),
-            offset=cache.offset,
-            last_boundary_offset=cache.last_boundary_offset,
         )
     if isinstance(cache, MLXMainCache):
         return MLXMainCache(kv_caches=list(cache.kv_caches), offset=cache.offset)
@@ -343,12 +340,17 @@ class MLXHNetStage(nn.Module):
 
     def disable_compiled_decode(self) -> None:
         self._compiled_decode = False
-        self._compiled_enc_route = None
-        self._compiled_dec = None
+        self._invalidate_compiled_decode()
         if isinstance(self.main_network, MLXHNetStage):
             self.main_network.disable_compiled_decode()
         elif hasattr(self.main_network, "disable_compiled_decode"):
             self.main_network.disable_compiled_decode()
+
+    def _invalidate_compiled_decode(self) -> None:
+        self._compiled_enc_route = None
+        self._compiled_dec = None
+        if isinstance(self.main_network, MLXHNetStage):
+            self.main_network._invalidate_compiled_decode()
 
     def _get_compiled_enc_route(self):
         if self._compiled_enc_route is None:
@@ -398,6 +400,7 @@ class MLXHNetStage(nn.Module):
         capacity_factor_override: float | None = None,
         core_engram: MLXCoreByteEngram | None = None,
         core_cum_mem: mx.array | None = None,
+        core_cum_cnt: mx.array | None = None,
         byte_indices: mx.array | None = None,
     ) -> tuple[mx.array, list[MLXStageMetrics], mx.array | None, mx.array | None, mx.array | None]:
         enc = self.encoder(hidden, attention_mask=attention_mask)
@@ -438,13 +441,17 @@ class MLXHNetStage(nn.Module):
                 capacity_factor_override=capacity_factor_override,
                 core_engram=core_engram,
                 core_cum_mem=core_cum_mem,
+                core_cum_cnt=core_cum_cnt,
                 byte_indices=next_byte_idx,
             )
             inner_out, inner_metrics, inner_loop_gate, inner_mod_ratio, inner_mod_ovf = stage_res
         else:
             if core_engram is not None and core_cum_mem is not None and next_byte_idx is not None:
                 chunk_mem = core_engram.pool_chunks(
-                    core_cum_mem, next_byte_idx, chunk_mask=chunked.chunk_mask
+                    core_cum_mem,
+                    next_byte_idx,
+                    chunk_mask=chunked.chunk_mask,
+                    cum_cnt=core_cum_cnt,
                 )
                 inner_in = core_engram(inner_in, chunk_mem, chunk_mask=chunked.chunk_mask)
             if isinstance(self.main_network, MLXHNetMainTransformer):
@@ -523,6 +530,7 @@ class MLXHNetStage(nn.Module):
         *,
         core_engram: MLXCoreByteEngram | None = None,
         core_cum_mem: mx.array | None = None,
+        core_cum_cnt: mx.array | None = None,
         byte_indices: mx.array | None = None,
         core_engram_out: dict | None = None,
     ) -> tuple[mx.array, MLXStageCache]:
@@ -768,11 +776,25 @@ class MLXTernaryHNetModel(nn.Module):
 
     def disable_compiled_decode(self) -> None:
         self._compiled_decode = False
+        self._invalidate_compiled_decode()
+        self.backbone.disable_compiled_decode()
+
+    def _invalidate_compiled_decode(self) -> None:
         self._compiled_top_enc_route = None
         self._compiled_top_dec_head = None
         self._compiled_ext_enc_route = {}
         self._compiled_ext_dec_head = {}
-        self.backbone.disable_compiled_decode()
+        self.backbone._invalidate_compiled_decode()
+
+    def set_dtype(self, dtype, predicate=None):
+        res = super().set_dtype(dtype, predicate=predicate)
+        self._invalidate_compiled_decode()
+        return res
+
+    def load_weights(self, file_or_weights, strict: bool = True):
+        res = super().load_weights(file_or_weights, strict=strict)
+        self._invalidate_compiled_decode()
+        return res
 
     def _get_compiled_ext_enc_route(self, steps: int):
         fn = self._compiled_ext_enc_route.get(steps)
@@ -881,22 +903,33 @@ class MLXTernaryHNetModel(nn.Module):
             return mx.where(input_ids == self.config.pad_id, 0, input_ids)
         return input_ids
 
+    def _hash_ids(
+        self, input_ids: mx.array, attention_mask: mx.array | None = None
+    ) -> mx.array:
+        """Sanitize padded/masked ids to sentinel ``-1`` so rolling hashes never read fake byte 0."""
+        ids = input_ids.astype(mx.int32)
+        if self.config.pad_id >= 0:
+            ids = mx.where(ids == self.config.pad_id, mx.full(ids.shape, -1, dtype=mx.int32), ids)
+        if attention_mask is not None:
+            ids = mx.where(attention_mask.astype(mx.bool_), ids, mx.full(ids.shape, -1, dtype=mx.int32))
+        return ids
+
     def _init_byte_history(self, input_ids: mx.array) -> mx.array | None:
         if self._history_len <= 0:
             return None
-        safe = self._safe_ids(input_ids).astype(mx.int32)
-        if safe.shape[1] >= self._history_len:
-            return safe[:, -self._history_len :]
-        pad = mx.full((safe.shape[0], self._history_len - safe.shape[1]), -1, dtype=mx.int32)
-        return mx.concatenate([pad, safe], axis=1)
+        hashed = self._hash_ids(input_ids)
+        if hashed.shape[1] >= self._history_len:
+            return hashed[:, -self._history_len :]
+        pad = mx.full((hashed.shape[0], self._history_len - hashed.shape[1]), -1, dtype=mx.int32)
+        return mx.concatenate([pad, hashed], axis=1)
 
     def _advance_byte_history(self, history: mx.array | None, new_tokens: mx.array) -> mx.array | None:
         if self._history_len <= 0:
             return None
-        safe = self._safe_ids(new_tokens).astype(mx.int32)
+        hashed = self._hash_ids(new_tokens)
         if history is None:
-            return self._init_byte_history(safe)
-        combined = mx.concatenate([history.astype(mx.int32), safe], axis=1)
+            return self._init_byte_history(new_tokens)
+        combined = mx.concatenate([history.astype(mx.int32), hashed], axis=1)
         return combined[:, -self._history_len :]
 
     def embed_bytes(
@@ -909,9 +942,10 @@ class MLXTernaryHNetModel(nn.Module):
         safe_ids = self._safe_ids(input_ids)
         embeds = self.byte_embeddings(safe_ids)
         if self.byte_ngrams is not None:
+            hash_ids = self._hash_ids(input_ids, attention_mask)
             embeds = self.byte_ngrams(
                 embeds,
-                safe_ids,
+                hash_ids,
                 history=history,
                 attention_mask=attention_mask,
             )
@@ -933,12 +967,14 @@ class MLXTernaryHNetModel(nn.Module):
 
         embeds = self.embed_bytes(input_ids, attention_mask)
         core_cum_mem = None
+        core_cum_cnt = None
         byte_indices = None
         if self.core_engram is not None:
-            byte_mem = self.core_engram.byte_memory(
-                self._safe_ids(input_ids), attention_mask=attention_mask
-            )
+            hash_ids = self._hash_ids(input_ids, attention_mask)
+            byte_mem = self.core_engram.byte_memory(hash_ids, attention_mask=attention_mask)
             core_cum_mem = mx.cumsum(byte_mem, axis=1)
+            if attention_mask is not None or self.config.pad_id >= 0:
+                core_cum_cnt = mx.cumsum((hash_ids >= 0).astype(mx.float32), axis=1)
             byte_indices = mx.broadcast_to(
                 mx.arange(input_ids.shape[1], dtype=mx.int32)[None, :], input_ids.shape
             )
@@ -950,6 +986,7 @@ class MLXTernaryHNetModel(nn.Module):
             capacity_factor_override=capacity_factor_override,
             core_engram=self.core_engram,
             core_cum_mem=core_cum_mem,
+            core_cum_cnt=core_cum_cnt,
             byte_indices=byte_indices,
         )
         decoder_hidden = self.output_norm(hidden)
@@ -982,7 +1019,7 @@ class MLXTernaryHNetModel(nn.Module):
         byte_indices = None
         core_engram_out: dict | None = None
         if self.core_engram is not None:
-            byte_mem = self.core_engram.byte_memory(self._safe_ids(input_ids))
+            byte_mem = self.core_engram.byte_memory(self._hash_ids(input_ids))
             core_cum_mem = mx.cumsum(byte_mem, axis=1)
             byte_indices = mx.broadcast_to(
                 mx.arange(input_ids.shape[1], dtype=mx.int32)[None, :], input_ids.shape
@@ -1030,7 +1067,7 @@ class MLXTernaryHNetModel(nn.Module):
         engram_state: dict | None = None
         if self.core_engram is not None:
             byte_mem_t = self.core_engram.byte_memory(
-                self._safe_ids(token_step), history=cache.byte_history
+                self._hash_ids(token_step), history=cache.byte_history
             )
             cur_sum = byte_mem_t if cur_sum is None else (cur_sum + byte_mem_t)
             cur_cnt = cur_cnt + 1
@@ -1215,7 +1252,7 @@ class MLXTernaryHNetModel(nn.Module):
         b_list = b_all[0].tolist()
 
         byte_mem_all = (
-            self.core_engram.byte_memory(self._safe_ids(tokens), history=cache.byte_history)
+            self.core_engram.byte_memory(self._hash_ids(tokens), history=cache.byte_history)
             if self.core_engram is not None
             else None
         )
@@ -1383,6 +1420,7 @@ class MLXTernaryHNetModel(nn.Module):
         inner = self.inner_main_network
         if hasattr(inner, "pin_inference_weights"):
             inner.pin_inference_weights()
+        self._invalidate_compiled_decode()
 
     def clear_pinned_inference_weights(self) -> None:
         for _, module in self.named_modules():
@@ -1391,3 +1429,4 @@ class MLXTernaryHNetModel(nn.Module):
         inner = self.inner_main_network
         if hasattr(inner, "clear_pinned_inference_weights"):
             inner.clear_pinned_inference_weights()
+        self._invalidate_compiled_decode()
