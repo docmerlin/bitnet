@@ -2340,3 +2340,112 @@ def test_rfmoe_review_fixes_fp32_bias_accum_cache_and_validation(tmp_path) -> No
     assert float(mx.max(mx.abs(y_closed)).item()) == 0.0
     reloaded.clear_pinned_inference_weights()
 
+
+@pytest.mark.parametrize(
+    "byte_ngrams,core_engram",
+    [(True, False), (False, True), (True, True)],
+)
+def test_bitloom_engram_causality_streaming_parity_and_compiled_train(
+    tmp_path, byte_ngrams: bool, core_engram: bool
+) -> None:
+    """Verify #1 (Stage-0 Byte N-Grams), #2 (Core L0 Pooled Engram), and #1+#2:
+    strict causality, compiled streaming generate() parity, and RFMoE compiled training."""
+    from hnet.mlx_train import HNetCMUD
+
+    cfg = bitloom_config(
+        num_stages=3,
+        stage_dims=(32, 40, 48, 64),
+        encoder_layers=(1, 1, 1),
+        decoder_layers=(1, 1, 1),
+        target_ratios=(2.0, 2.0, 2.0),
+        capacity_factor=1.5,
+        capacity_align=8,
+        mamba_d_state=8,
+        mamba_head_dim=16,
+        mamba_chunk_size=16,
+        n_layers_main=3,
+        n_heads_main=4,
+        ffn_multiplier_main=2.0,
+        byte_ngram_embeddings=byte_ngrams,
+        byte_ngram_vocab_size=256,
+        byte_ngram_dim=16,
+        core_engram=core_engram,
+        core_engram_vocab_size=256,
+        core_engram_head_dim=8,
+        core_engram_kernel_size=4,
+    )
+    main_cfg = main_config_for(
+        cfg,
+        num_loops=2,
+        path_window_size=64,
+        use_rfmoe=True,
+        rfmoe_num_experts=4,
+        rfmoe_expert_dim=32,
+        rfmoe_rank=16,
+        rfmoe_backend="metal",
+    )
+    mx.random.seed(907)
+    model = build_bitloom(cfg, main_cfg, mod_loop_capacity=0.5, hidden_loop_gate=True)
+    model.set_dtype(mx.float32)
+    mx.eval(model.parameters())
+
+    # 1. Strict causality: mutating suffix [16:] cannot change logits[:, :16]
+    seq_a = _tokens(1, 28, seed=11)
+    seq_b = mx.concatenate([seq_a[:, :16], _tokens(1, 12, seed=99)], axis=1)
+    model.eval()
+    la = model(seq_a, use_static_capacity=False).logits[:, :16]
+    lb = model(seq_b, use_static_capacity=False).logits[:, :16]
+    mx.eval(la, lb)
+    assert float(mx.max(mx.abs(la - lb)).item()) < 1e-5
+
+    # 2. Compiled streaming prefill + step must match naive full-prefix decode bit-for-bit
+    prompt = _tokens(1, 14, seed=53)
+    streamed, stats = generate(model, prompt, max_new_bytes=10, eos_id=-1, compile_decode=True)
+    seq = prompt
+    for _ in range(10):
+        nxt = mx.argmax(model(seq, use_static_capacity=False).logits[:, -1:], axis=-1).astype(mx.int32)
+        seq = mx.concatenate([seq, nxt], axis=1)
+        mx.eval(seq)
+    mx.eval(streamed)
+    assert stats.bytes_generated == 10
+    assert streamed[0].tolist() == seq[0].tolist()
+
+    # 3. Compiled training + HNetCMUD routing + checkpoint roundtrip
+    model.train()
+    model.set_dtype(mx.bfloat16)
+    mx.eval(model.parameters())
+    raw = b"def merge_sort(xs):\n    return xs if len(xs) <= 1 else xs\n" * 64
+    cpath = write_byte_corpus(tmp_path / f"eng_{int(byte_ngrams)}_{int(core_engram)}.txt", raw)
+    corpus = ByteCorpus([cpath], seq_len=128, offset=cfg.offset)
+    trainer = MLXHNetTrainer(
+        model,
+        corpus,
+        HNetTrainingConfig(
+            steps=4,
+            batch_size=2,
+            mud_max_row_rms=0.5,
+            rfmoe_bias_controller=True,
+            rfmoe_use_zipf_bias=True,
+            compile_step=True,
+            seed=17,
+        ),
+    )
+    for k, p in tree_flatten(model.trainable_parameters()):
+        if k.endswith(("byte_ngrams.embedding.weight", "core_engram.embedding.weight")):
+            assert HNetCMUD._is_embedding_parameter(k, p)
+        if k.endswith(".short_conv_weight"):
+            assert not HNetCMUD._is_mud_parameter(k, p)
+
+    hist = trainer.train(log_fn=lambda *_: None)
+    assert all(np.isfinite(r["loss"]) for r in hist)
+    ckpt = trainer.save(tmp_path / f"ckpt_{int(byte_ngrams)}_{int(core_engram)}")
+    reloaded = load_hnet_model(ckpt, dtype=mx.float32)
+    model.set_dtype(mx.float32)
+    mx.eval(model.parameters(), reloaded.parameters())
+    model.eval()
+    reloaded.eval()
+    out_a = model(prompt, use_static_capacity=False).logits
+    out_b = reloaded(prompt, use_static_capacity=False).logits
+    mx.eval(out_a, out_b)
+    assert float(mx.max(mx.abs(out_a - out_b)).item()) < 1e-4
+

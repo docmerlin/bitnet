@@ -56,7 +56,12 @@ class HNetCMUD(CMUD):
 
     @staticmethod
     def _is_embedding_parameter(path: str, parameter: mx.array) -> bool:
-        if path.endswith("byte_embeddings.weight") or path.endswith("output_head.weight"):
+        if (
+            path.endswith("byte_embeddings.weight")
+            or path.endswith("output_head.weight")
+            or path.endswith("byte_ngrams.embedding.weight")
+            or path.endswith("core_engram.embedding.weight")
+        ):
             return True
         return CMUD._is_embedding_parameter(path, parameter)
 
@@ -66,6 +71,7 @@ class HNetCMUD(CMUD):
             return False
         if (
             path.endswith(".conv_weight")
+            or path.endswith(".short_conv_weight")
             or path.endswith(".router.q_proj.weight")
             or path.endswith(".router.k_proj.weight")
             or path.endswith(".residual_proj.weight")
@@ -781,7 +787,15 @@ def load_hnet_model(directory: str | Path, *, dtype=mx.bfloat16) -> MLXTernaryHN
     """Load an exported :class:`MLXTernaryHNetModel` from ``directory``."""
     src = Path(directory)
     raw_cfg = json.loads((src / "config.json").read_text(encoding="utf-8"))
-    for key in ("stage_dims", "encoder_layers", "decoder_layers", "target_ratios", "stage_heads"):
+    for key in (
+        "stage_dims",
+        "encoder_layers",
+        "decoder_layers",
+        "target_ratios",
+        "stage_heads",
+        "byte_ngram_sizes",
+        "core_engram_sizes",
+    ):
         if raw_cfg.get(key) is not None:
             raw_cfg[key] = tuple(raw_cfg[key])
     cfg = TernaryHNetConfig(**raw_cfg)
@@ -907,6 +921,8 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-dechunk-offset-conditioning", action="store_true")
     parser.add_argument("--mtp-depth", type=int, default=None)
     parser.add_argument("--mtp-loss-coef", type=float, default=0.3)
+    parser.add_argument("--byte-ngram-embeddings", action="store_true")
+    parser.add_argument("--core-engram", action="store_true")
     parser.add_argument("--capacity-anneal-factor", type=float, default=None)
     parser.add_argument("--capacity-anneal-after", type=float, default=0.25)
     parser.add_argument("--capacity-buckets", type=float, nargs="+", default=None)
@@ -986,6 +1002,8 @@ def _resolve_cli_configs(args: argparse.Namespace) -> tuple[TernaryHNetConfig, i
             )
         ),
         mtp_depth=int(args.mtp_depth) if args.mtp_depth is not None else base_cfg.mtp_depth,
+        byte_ngram_embeddings=bool(args.byte_ngram_embeddings) or base_cfg.byte_ngram_embeddings,
+        core_engram=bool(args.core_engram) or base_cfg.core_engram,
         per_tensor_weight_scale=bool(args.per_tensor_weight_scale) or base_cfg.per_tensor_weight_scale,
     )
     rfmoe_backend = args.rfmoe_backend

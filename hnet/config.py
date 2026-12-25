@@ -89,6 +89,20 @@ class TernaryHNetConfig:
     # Optional byte-level Multi-Token Prediction heads.
     mtp_depth: int = 0
 
+    # Optional #1: Stage-0 byte-level hash n-gram embeddings (BLT Eq. 3).
+    byte_ngram_embeddings: bool = False
+    byte_ngram_sizes: tuple[int, ...] = (3, 4, 5, 6, 7, 8)
+    byte_ngram_vocab_size: int = 8192
+    byte_ngram_dim: int | None = None
+
+    # Optional #2: Boundary-invariant pooled byte-n-gram context-gated Engram
+    # injected at the innermost core entry (prelude L0, outside MoD-Loop).
+    core_engram: bool = False
+    core_engram_sizes: tuple[int, ...] = (3, 4, 5, 6)
+    core_engram_vocab_size: int = 8192
+    core_engram_head_dim: int = 16
+    core_engram_kernel_size: int = 4
+
     def __post_init__(self) -> None:
         if self.byte_vocab_size <= 0:
             raise ValueError("byte_vocab_size must be positive")
@@ -107,6 +121,22 @@ class TernaryHNetConfig:
         object.__setattr__(self, "encoder_layers", encoder_layers)
         object.__setattr__(self, "decoder_layers", decoder_layers)
         object.__setattr__(self, "target_ratios", target_ratios)
+        byte_ngram_sizes = tuple(sorted(int(s) for s in self.byte_ngram_sizes))
+        core_engram_sizes = tuple(sorted(int(s) for s in self.core_engram_sizes))
+        object.__setattr__(self, "byte_ngram_sizes", byte_ngram_sizes)
+        object.__setattr__(self, "core_engram_sizes", core_engram_sizes)
+        if self.byte_ngram_embeddings:
+            if not byte_ngram_sizes or any(s < 2 for s in byte_ngram_sizes):
+                raise ValueError("byte_ngram_sizes must be non-empty with sizes >= 2")
+            if self.byte_ngram_vocab_size < 1:
+                raise ValueError("byte_ngram_vocab_size must be positive")
+        if self.core_engram:
+            if not core_engram_sizes or any(s < 2 for s in core_engram_sizes):
+                raise ValueError("core_engram_sizes must be non-empty with sizes >= 2")
+            if self.core_engram_vocab_size < 1 or self.core_engram_head_dim < 1:
+                raise ValueError("core_engram_vocab_size and core_engram_head_dim must be positive")
+            if self.core_engram_kernel_size < 1:
+                raise ValueError("core_engram_kernel_size must be positive")
 
         num_stages = len(target_ratios)
         if num_stages < 1:

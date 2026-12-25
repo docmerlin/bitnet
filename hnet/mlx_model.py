@@ -27,7 +27,9 @@ from blt.mlx_layers import MLXHBitLinear, MLXTransformerBlock
 from blt.mlx_model import MLXBLTMTPTransform
 from hnet.config import TernaryHNetConfig
 from hnet.mlx_layers import (
+    MLXByteNgramEmbedding,
     MLXChunkLayer,
+    MLXCoreByteEngram,
     MLXDeChunkLayer,
     MLXMamba2State,
     MLXRoutingModule,
@@ -84,6 +86,10 @@ class MLXStageCache:
     main_cache: MLXStageCache | MLXMainCache
     offset: int
     last_boundary_offset: int = 0
+    byte_history: mx.array | None = None
+    core_engram_sum: mx.array | None = None
+    core_engram_cnt: int = 0
+    core_engram_conv: mx.array | None = None
 
 
 class _MLXIsotropicStack(nn.Module):
@@ -390,6 +396,9 @@ class MLXHNetStage(nn.Module):
         use_static_capacity: bool = True,
         num_loops: int | None = None,
         capacity_factor_override: float | None = None,
+        core_engram: MLXCoreByteEngram | None = None,
+        core_cum_mem: mx.array | None = None,
+        byte_indices: mx.array | None = None,
     ) -> tuple[mx.array, list[MLXStageMetrics], mx.array | None, mx.array | None, mx.array | None]:
         enc = self.encoder(hidden, attention_mask=attention_mask)
         routing = self.router(enc, attention_mask=attention_mask)
@@ -411,6 +420,11 @@ class MLXHNetStage(nn.Module):
             capacity=cap,
         )
 
+        next_byte_idx = (
+            mx.stop_gradient(mx.take_along_axis(byte_indices, chunked.chunk_positions, axis=1))
+            if byte_indices is not None
+            else None
+        )
         inner_in = self._pad_to_inner(chunked.chunk_hidden)
         inner_loop_gate: mx.array | None = None
         inner_mod_ratio: mx.array | None = None
@@ -422,29 +436,38 @@ class MLXHNetStage(nn.Module):
                 use_static_capacity=use_static_capacity,
                 num_loops=num_loops,
                 capacity_factor_override=capacity_factor_override,
+                core_engram=core_engram,
+                core_cum_mem=core_cum_mem,
+                byte_indices=next_byte_idx,
             )
             inner_out, inner_metrics, inner_loop_gate, inner_mod_ratio, inner_mod_ovf = stage_res
-        elif isinstance(self.main_network, MLXHNetMainTransformer):
-            inner_out, inner_metrics = self.main_network(
-                inner_in,
-                attention_mask=chunked.chunk_mask,
-                use_static_capacity=use_static_capacity,
-            )
-        elif getattr(self.main_network, "accepts_chunk_meta", False):
-            main_res = self.main_network(
-                inner_in,
-                attention_mask=chunked.chunk_mask,
-                chunk_probs=chunked.chunk_probs,
-                prev_spans=chunked.prev_spans,
-                num_loops=num_loops,
-                use_static_capacity=use_static_capacity,
-                return_mod_aux=True,
-            )
-            inner_out, inner_loop_gate, inner_mod_ratio, inner_mod_ovf = main_res
-            inner_metrics = []
         else:
-            inner_out = self.main_network(inner_in, attention_mask=chunked.chunk_mask)
-            inner_metrics = []
+            if core_engram is not None and core_cum_mem is not None and next_byte_idx is not None:
+                chunk_mem = core_engram.pool_chunks(
+                    core_cum_mem, next_byte_idx, chunk_mask=chunked.chunk_mask
+                )
+                inner_in = core_engram(inner_in, chunk_mem, chunk_mask=chunked.chunk_mask)
+            if isinstance(self.main_network, MLXHNetMainTransformer):
+                inner_out, inner_metrics = self.main_network(
+                    inner_in,
+                    attention_mask=chunked.chunk_mask,
+                    use_static_capacity=use_static_capacity,
+                )
+            elif getattr(self.main_network, "accepts_chunk_meta", False):
+                main_res = self.main_network(
+                    inner_in,
+                    attention_mask=chunked.chunk_mask,
+                    chunk_probs=chunked.chunk_probs,
+                    prev_spans=chunked.prev_spans,
+                    num_loops=num_loops,
+                    use_static_capacity=use_static_capacity,
+                    return_mod_aux=True,
+                )
+                inner_out, inner_loop_gate, inner_mod_ratio, inner_mod_ovf = main_res
+                inner_metrics = []
+            else:
+                inner_out = self.main_network(inner_in, attention_mask=chunked.chunk_mask)
+                inner_metrics = []
         inner_out = self._unpad_from_inner(inner_out)
 
         dechunked = self.dechunker(
@@ -494,7 +517,15 @@ class MLXHNetStage(nn.Module):
         )
         return out, [metric, *inner_metrics], inner_loop_gate, inner_mod_ratio, inner_mod_ovf
 
-    def prefill(self, hidden: mx.array) -> tuple[mx.array, MLXStageCache]:
+    def prefill(
+        self,
+        hidden: mx.array,
+        *,
+        core_engram: MLXCoreByteEngram | None = None,
+        core_cum_mem: mx.array | None = None,
+        byte_indices: mx.array | None = None,
+        core_engram_out: dict | None = None,
+    ) -> tuple[mx.array, MLXStageCache]:
         """Streaming prefill for batch_size=1 unpadded prompt."""
         enc, enc_states = self.encoder.prefill(hidden)
         routing = self.router(enc, attention_mask=None)
@@ -508,15 +539,35 @@ class MLXHNetStage(nn.Module):
             capacity=None,
         )
         last_boundary_offset = int(chunked.chunk_positions[0, -1].item())
+        next_byte_idx = (
+            mx.take_along_axis(byte_indices, chunked.chunk_positions, axis=1)
+            if byte_indices is not None
+            else None
+        )
         inner_in = self._pad_to_inner(chunked.chunk_hidden)
-        if getattr(self.main_network, "accepts_chunk_meta", False):
+        if isinstance(self.main_network, MLXHNetStage):
             inner_out, main_cache = self.main_network.prefill(
                 inner_in,
-                chunk_probs=chunked.chunk_probs,
-                prev_spans=chunked.prev_spans,
+                core_engram=core_engram,
+                core_cum_mem=core_cum_mem,
+                byte_indices=next_byte_idx,
+                core_engram_out=core_engram_out,
             )
         else:
-            inner_out, main_cache = self.main_network.prefill(inner_in)
+            if core_engram is not None and core_cum_mem is not None and next_byte_idx is not None:
+                chunk_mem = core_engram.pool_chunks(core_cum_mem, next_byte_idx, chunk_mask=None)
+                inner_in, conv_hist = core_engram.prefill(inner_in, chunk_mem)
+                if core_engram_out is not None:
+                    core_engram_out["conv_hist"] = conv_hist
+                    core_engram_out["last_byte"] = int(next_byte_idx[0, -1].item())
+            if getattr(self.main_network, "accepts_chunk_meta", False):
+                inner_out, main_cache = self.main_network.prefill(
+                    inner_in,
+                    chunk_probs=chunked.chunk_probs,
+                    prev_spans=chunked.prev_spans,
+                )
+            else:
+                inner_out, main_cache = self.main_network.prefill(inner_in)
         inner_out = self._unpad_from_inner(inner_out)
 
         # Compute full smoothed chunk sequence in fp32 so ema_state stays in fp32
@@ -559,6 +610,9 @@ class MLXHNetStage(nn.Module):
         cache: MLXStageCache,
         *,
         step_counts: list[int] | None = None,
+        core_engram: MLXCoreByteEngram | None = None,
+        core_pending_mem: mx.array | None = None,
+        core_engram_state: dict | None = None,
     ) -> tuple[mx.array, MLXStageCache]:
         """O(1) causal streaming step for ``hidden_step`` [1, 1, D].
 
@@ -588,21 +642,35 @@ class MLXHNetStage(nn.Module):
                     inner_in,
                     cache.main_cache,
                     step_counts=step_counts,
+                    core_engram=core_engram,
+                    core_pending_mem=core_pending_mem,
+                    core_engram_state=core_engram_state,
                 )
-            elif getattr(self.main_network, "accepts_chunk_meta", False):
-                prev_spans = mx.array([[prev_span_val]], dtype=mx.int32)
-                inner_out, next_main_cache = self.main_network.step(
-                    inner_in,
-                    cache.main_cache,
-                    chunk_probs=p,
-                    prev_spans=prev_spans,
-                )
-                if step_counts is not None:
-                    step_counts[-1] += 1
             else:
-                inner_out, next_main_cache = self.main_network.step(inner_in, cache.main_cache)
-                if step_counts is not None:
-                    step_counts[-1] += 1
+                if (
+                    core_engram is not None
+                    and core_pending_mem is not None
+                    and core_engram_state is not None
+                ):
+                    inner_in, next_conv = core_engram.step(
+                        inner_in, core_pending_mem, core_engram_state["conv_hist"]
+                    )
+                    core_engram_state["conv_hist"] = next_conv
+                    core_engram_state["fired"] = True
+                if getattr(self.main_network, "accepts_chunk_meta", False):
+                    prev_spans = mx.array([[prev_span_val]], dtype=mx.int32)
+                    inner_out, next_main_cache = self.main_network.step(
+                        inner_in,
+                        cache.main_cache,
+                        chunk_probs=p,
+                        prev_spans=prev_spans,
+                    )
+                    if step_counts is not None:
+                        step_counts[-1] += 1
+                else:
+                    inner_out, next_main_cache = self.main_network.step(inner_in, cache.main_cache)
+                    if step_counts is not None:
+                        step_counts[-1] += 1
             inner_out = self._unpad_from_inner(inner_out)
             next_ema = self.dechunker.step(inner_out, p, cache.ema_state)
 
@@ -648,6 +716,33 @@ class MLXTernaryHNetModel(nn.Module):
         super().__init__()
         self.config = config
         self.byte_embeddings = nn.Embedding(config.vocab_size, config.byte_dim)
+        self.byte_ngrams = (
+            MLXByteNgramEmbedding(
+                config.byte_dim,
+                sizes=config.byte_ngram_sizes,
+                vocab_size=config.byte_ngram_vocab_size,
+                ngram_dim=config.byte_ngram_dim,
+            )
+            if config.byte_ngram_embeddings
+            else None
+        )
+        self.core_engram = (
+            MLXCoreByteEngram(
+                config.main_dim,
+                sizes=config.core_engram_sizes,
+                vocab_size=config.core_engram_vocab_size,
+                head_dim=config.core_engram_head_dim,
+                kernel_size=config.core_engram_kernel_size,
+            )
+            if config.core_engram
+            else None
+        )
+        max_n = 0
+        if self.byte_ngrams is not None:
+            max_n = max(max_n, self.byte_ngrams.max_size)
+        if self.core_engram is not None:
+            max_n = max(max_n, self.core_engram.max_size)
+        self._history_len = max(max_n - 1, 0)
         self.backbone = MLXHNetStage(config, stage_idx=0, main_network=main_network)
         self.output_norm = nn.RMSNorm(config.byte_dim, eps=_TORCH_FLOAT32_EPS)
         self.output_head = nn.Linear(config.byte_dim, config.vocab_size, bias=False)
@@ -685,8 +780,13 @@ class MLXTernaryHNetModel(nn.Module):
             stage0 = self.backbone
             router = stage0.router
 
-            def _ext_enc(tokens: mx.array, prev_q: mx.array, *flat_enc: mx.array):
-                embeds = self.embed_bytes(tokens, None)
+            def _ext_enc(
+                tokens: mx.array,
+                byte_hist: mx.array | None,
+                prev_q: mx.array,
+                *flat_enc: mx.array,
+            ):
+                embeds = self.embed_bytes(tokens, None, history=byte_hist)
                 enc_states = stage0._unflatten_mamba_states(list(flat_enc))
                 enc, enc_snaps = stage0.encoder.extend_with_snapshots(embeds, enc_states, offset=0)
                 q_all = router._l2_normalize(router.q_proj(enc), router.eps)
@@ -700,7 +800,14 @@ class MLXTernaryHNetModel(nn.Module):
                     flat_snaps.extend(stage0._flatten_mamba_states(snap))
                 return (enc, q_all, p_all, b_all, *flat_snaps)
 
-            fn = mx.compile(_ext_enc)
+            if self._history_len > 0:
+                fn = mx.compile(
+                    lambda tokens, bh, prev_q, *flat_enc: _ext_enc(tokens, bh, prev_q, *flat_enc)
+                )
+            else:
+                fn = mx.compile(
+                    lambda tokens, prev_q, *flat_enc: _ext_enc(tokens, None, prev_q, *flat_enc)
+                )
             self._compiled_ext_enc_route[steps] = fn
         return fn
 
@@ -730,14 +837,26 @@ class MLXTernaryHNetModel(nn.Module):
         if self._compiled_top_enc_route is None:
             stage0 = self.backbone
 
-            def _top_enc(token_step: mx.array, prev_q: mx.array, *flat_enc: mx.array):
-                embeds = self.embed_bytes(token_step, None)
+            def _top_enc(
+                token_step: mx.array,
+                byte_hist: mx.array | None,
+                prev_q: mx.array,
+                *flat_enc: mx.array,
+            ):
+                embeds = self.embed_bytes(token_step, None, history=byte_hist)
                 enc_states = stage0._unflatten_mamba_states(list(flat_enc))
                 enc, next_enc_states = stage0.encoder.step(embeds, enc_states, offset=0)
                 p, b, _, next_q = stage0.router.step(enc, prev_q)
                 return (enc, p, b, next_q, *stage0._flatten_mamba_states(next_enc_states))
 
-            self._compiled_top_enc_route = mx.compile(_top_enc)
+            if self._history_len > 0:
+                self._compiled_top_enc_route = mx.compile(
+                    lambda tok, bh, prev_q, *flat_enc: _top_enc(tok, bh, prev_q, *flat_enc)
+                )
+            else:
+                self._compiled_top_enc_route = mx.compile(
+                    lambda tok, prev_q, *flat_enc: _top_enc(tok, None, prev_q, *flat_enc)
+                )
         return self._compiled_top_enc_route
 
     def _get_compiled_top_dec_head(self):
@@ -757,11 +876,45 @@ class MLXTernaryHNetModel(nn.Module):
             self._compiled_top_dec_head = mx.compile(_top_dec)
         return self._compiled_top_dec_head
 
-    def embed_bytes(self, input_ids: mx.array, attention_mask: mx.array | None = None) -> mx.array:
-        safe_ids = input_ids
+    def _safe_ids(self, input_ids: mx.array) -> mx.array:
         if self.config.pad_id >= 0:
-            safe_ids = mx.where(input_ids == self.config.pad_id, 0, input_ids)
+            return mx.where(input_ids == self.config.pad_id, 0, input_ids)
+        return input_ids
+
+    def _init_byte_history(self, input_ids: mx.array) -> mx.array | None:
+        if self._history_len <= 0:
+            return None
+        safe = self._safe_ids(input_ids).astype(mx.int32)
+        if safe.shape[1] >= self._history_len:
+            return safe[:, -self._history_len :]
+        pad = mx.full((safe.shape[0], self._history_len - safe.shape[1]), -1, dtype=mx.int32)
+        return mx.concatenate([pad, safe], axis=1)
+
+    def _advance_byte_history(self, history: mx.array | None, new_tokens: mx.array) -> mx.array | None:
+        if self._history_len <= 0:
+            return None
+        safe = self._safe_ids(new_tokens).astype(mx.int32)
+        if history is None:
+            return self._init_byte_history(safe)
+        combined = mx.concatenate([history.astype(mx.int32), safe], axis=1)
+        return combined[:, -self._history_len :]
+
+    def embed_bytes(
+        self,
+        input_ids: mx.array,
+        attention_mask: mx.array | None = None,
+        *,
+        history: mx.array | None = None,
+    ) -> mx.array:
+        safe_ids = self._safe_ids(input_ids)
         embeds = self.byte_embeddings(safe_ids)
+        if self.byte_ngrams is not None:
+            embeds = self.byte_ngrams(
+                embeds,
+                safe_ids,
+                history=history,
+                attention_mask=attention_mask,
+            )
         if attention_mask is not None:
             embeds = mx.where(attention_mask.astype(mx.bool_)[..., None], embeds, 0.0)
         return embeds
@@ -779,12 +932,25 @@ class MLXTernaryHNetModel(nn.Module):
             attention_mask = input_ids != self.config.pad_id
 
         embeds = self.embed_bytes(input_ids, attention_mask)
+        core_cum_mem = None
+        byte_indices = None
+        if self.core_engram is not None:
+            byte_mem = self.core_engram.byte_memory(
+                self._safe_ids(input_ids), attention_mask=attention_mask
+            )
+            core_cum_mem = mx.cumsum(byte_mem, axis=1)
+            byte_indices = mx.broadcast_to(
+                mx.arange(input_ids.shape[1], dtype=mx.int32)[None, :], input_ids.shape
+            )
         hidden, stage_metrics, loop_gate_mean, mod_ratio_loss, mod_overflow_fraction = self.backbone(
             embeds,
             attention_mask=attention_mask,
             use_static_capacity=use_static_capacity,
             num_loops=num_loops,
             capacity_factor_override=capacity_factor_override,
+            core_engram=self.core_engram,
+            core_cum_mem=core_cum_mem,
+            byte_indices=byte_indices,
         )
         decoder_hidden = self.output_norm(hidden)
         if attention_mask is not None:
@@ -812,7 +978,35 @@ class MLXTernaryHNetModel(nn.Module):
 
     def prefill_with_hidden(self, input_ids: mx.array) -> tuple[mx.array, mx.array, MLXStageCache]:
         embeds = self.embed_bytes(input_ids, None)
-        hidden, cache = self.backbone.prefill(embeds)
+        core_cum_mem = None
+        byte_indices = None
+        core_engram_out: dict | None = None
+        if self.core_engram is not None:
+            byte_mem = self.core_engram.byte_memory(self._safe_ids(input_ids))
+            core_cum_mem = mx.cumsum(byte_mem, axis=1)
+            byte_indices = mx.broadcast_to(
+                mx.arange(input_ids.shape[1], dtype=mx.int32)[None, :], input_ids.shape
+            )
+            core_engram_out = {}
+        hidden, cache = self.backbone.prefill(
+            embeds,
+            core_engram=self.core_engram,
+            core_cum_mem=core_cum_mem,
+            byte_indices=byte_indices,
+            core_engram_out=core_engram_out,
+        )
+        cache.byte_history = self._init_byte_history(input_ids)
+        if self.core_engram is not None and core_cum_mem is not None and core_engram_out is not None:
+            seq_len = input_ids.shape[1]
+            last_core_byte = int(core_engram_out["last_byte"])
+            rem_cnt = (seq_len - 1) - last_core_byte
+            if rem_cnt > 0:
+                rem_sum = core_cum_mem[:, -1:, :] - core_cum_mem[:, last_core_byte : last_core_byte + 1, :]
+            else:
+                rem_sum = mx.zeros((input_ids.shape[0], 1, self.core_engram.mem_dim), dtype=mx.float32)
+            cache.core_engram_sum = rem_sum
+            cache.core_engram_cnt = rem_cnt
+            cache.core_engram_conv = core_engram_out["conv_hist"]
         dec_hidden = self.output_norm(hidden)
         logits = self.output_head(dec_hidden)
         return logits, dec_hidden, cache
@@ -829,10 +1023,34 @@ class MLXTernaryHNetModel(nn.Module):
         step_counts: list[int] | None = None,
     ) -> tuple[mx.array, mx.array, MLXStageCache]:
         stage0 = self.backbone
-        if self._compiled_decode and stage0._compiled_decode and cache.prev_q is not None:
-            enc_res = self._get_compiled_top_enc_route()(
-                token_step, cache.prev_q, *stage0._flatten_mamba_states(cache.enc_states)
+        next_byte_hist = self._advance_byte_history(cache.byte_history, token_step)
+        cur_sum = cache.core_engram_sum
+        cur_cnt = cache.core_engram_cnt
+        pending_mem = None
+        engram_state: dict | None = None
+        if self.core_engram is not None:
+            byte_mem_t = self.core_engram.byte_memory(
+                self._safe_ids(token_step), history=cache.byte_history
             )
+            cur_sum = byte_mem_t if cur_sum is None else (cur_sum + byte_mem_t)
+            cur_cnt = cur_cnt + 1
+            pending_mem = cur_sum / float(cur_cnt)
+            engram_state = {"conv_hist": cache.core_engram_conv, "fired": False}
+
+        if self._compiled_decode and stage0._compiled_decode and cache.prev_q is not None:
+            if self._history_len > 0:
+                enc_res = self._get_compiled_top_enc_route()(
+                    token_step,
+                    cache.byte_history,
+                    cache.prev_q,
+                    *stage0._flatten_mamba_states(cache.enc_states),
+                )
+            else:
+                enc_res = self._get_compiled_top_enc_route()(
+                    token_step,
+                    cache.prev_q,
+                    *stage0._flatten_mamba_states(cache.enc_states),
+                )
             enc, p, b, next_q = enc_res[0], enc_res[1], enc_res[2], enc_res[3]
             next_enc_states = stage0._unflatten_mamba_states(list(enc_res[4:]))
 
@@ -850,21 +1068,35 @@ class MLXTernaryHNetModel(nn.Module):
                         inner_in,
                         cache.main_cache,
                         step_counts=step_counts,
+                        core_engram=self.core_engram,
+                        core_pending_mem=pending_mem,
+                        core_engram_state=engram_state,
                     )
-                elif getattr(stage0.main_network, "accepts_chunk_meta", False):
-                    prev_spans = mx.array([[prev_span_val]], dtype=mx.int32)
-                    inner_out, next_main_cache = stage0.main_network.step(
-                        inner_in,
-                        cache.main_cache,
-                        chunk_probs=p,
-                        prev_spans=prev_spans,
-                    )
-                    if step_counts is not None:
-                        step_counts[-1] += 1
                 else:
-                    inner_out, next_main_cache = stage0.main_network.step(inner_in, cache.main_cache)
-                    if step_counts is not None:
-                        step_counts[-1] += 1
+                    if (
+                        self.core_engram is not None
+                        and pending_mem is not None
+                        and engram_state is not None
+                    ):
+                        inner_in, next_conv = self.core_engram.step(
+                            inner_in, pending_mem, engram_state["conv_hist"]
+                        )
+                        engram_state["conv_hist"] = next_conv
+                        engram_state["fired"] = True
+                    if getattr(stage0.main_network, "accepts_chunk_meta", False):
+                        prev_spans = mx.array([[prev_span_val]], dtype=mx.int32)
+                        inner_out, next_main_cache = stage0.main_network.step(
+                            inner_in,
+                            cache.main_cache,
+                            chunk_probs=p,
+                            prev_spans=prev_spans,
+                        )
+                        if step_counts is not None:
+                            step_counts[-1] += 1
+                    else:
+                        inner_out, next_main_cache = stage0.main_network.step(inner_in, cache.main_cache)
+                        if step_counts is not None:
+                            step_counts[-1] += 1
                 inner_out = stage0._unpad_from_inner(inner_out)
                 next_ema = stage0.dechunker.step(inner_out, p, cache.ema_state)
 
@@ -875,6 +1107,16 @@ class MLXTernaryHNetModel(nn.Module):
             )
             logits, dec_hidden = dec_res[0], dec_res[1]
             next_dec_states = stage0._unflatten_mamba_states(list(dec_res[2:]))
+            if self.core_engram is not None and engram_state is not None:
+                if engram_state["fired"]:
+                    next_sum = mx.zeros_like(cur_sum)
+                    next_cnt = 0
+                else:
+                    next_sum = cur_sum
+                    next_cnt = cur_cnt
+                next_conv_out = engram_state["conv_hist"]
+            else:
+                next_sum, next_cnt, next_conv_out = None, 0, None
             next_cache = MLXStageCache(
                 enc_states=next_enc_states,
                 dec_states=next_dec_states,
@@ -883,11 +1125,31 @@ class MLXTernaryHNetModel(nn.Module):
                 main_cache=next_main_cache,
                 offset=cache.offset + 1,
                 last_boundary_offset=next_last_boundary_offset,
+                byte_history=next_byte_hist,
+                core_engram_sum=next_sum,
+                core_engram_cnt=next_cnt,
+                core_engram_conv=next_conv_out,
             )
             return logits, dec_hidden, next_cache
 
-        embeds = self.embed_bytes(token_step, None)
-        hidden, next_cache = self.backbone.step(embeds, cache, step_counts=step_counts)
+        embeds = self.embed_bytes(token_step, None, history=cache.byte_history)
+        hidden, next_cache = self.backbone.step(
+            embeds,
+            cache,
+            step_counts=step_counts,
+            core_engram=self.core_engram,
+            core_pending_mem=pending_mem,
+            core_engram_state=engram_state,
+        )
+        next_cache.byte_history = next_byte_hist
+        if self.core_engram is not None and engram_state is not None:
+            if engram_state["fired"]:
+                next_cache.core_engram_sum = mx.zeros_like(cur_sum)
+                next_cache.core_engram_cnt = 0
+            else:
+                next_cache.core_engram_sum = cur_sum
+                next_cache.core_engram_cnt = cur_cnt
+            next_cache.core_engram_conv = engram_state["conv_hist"]
         dec_hidden = self.output_norm(hidden)
         logits = self.output_head(dec_hidden)
         return logits, dec_hidden, next_cache
@@ -911,9 +1173,19 @@ class MLXTernaryHNetModel(nn.Module):
         use_comp = self._compiled_decode and stage0._compiled_decode and cache.prev_q is not None
         if use_comp:
             n_enc_arr = 2 * len(cache.enc_states)
-            res = self._get_compiled_ext_enc_route(steps)(
-                tokens, cache.prev_q, *stage0._flatten_mamba_states(cache.enc_states)
-            )
+            if self._history_len > 0:
+                res = self._get_compiled_ext_enc_route(steps)(
+                    tokens,
+                    cache.byte_history,
+                    cache.prev_q,
+                    *stage0._flatten_mamba_states(cache.enc_states),
+                )
+            else:
+                res = self._get_compiled_ext_enc_route(steps)(
+                    tokens,
+                    cache.prev_q,
+                    *stage0._flatten_mamba_states(cache.enc_states),
+                )
             enc, q_all, p_all, b_all = res[0], res[1], res[2], res[3]
             flat_snaps = list(res[4:])
             enc_snaps = [
@@ -921,7 +1193,7 @@ class MLXTernaryHNetModel(nn.Module):
                 for t in range(steps)
             ]
         else:
-            embeds = self.embed_bytes(tokens, None)
+            embeds = self.embed_bytes(tokens, None, history=cache.byte_history)
             enc, enc_snaps = stage0.encoder.extend_with_snapshots(embeds, cache.enc_states, offset=cache.offset)
 
             router = stage0.router
@@ -942,16 +1214,37 @@ class MLXTernaryHNetModel(nn.Module):
         mx.eval(b_all)
         b_list = b_all[0].tolist()
 
+        byte_mem_all = (
+            self.core_engram.byte_memory(self._safe_ids(tokens), history=cache.byte_history)
+            if self.core_engram is not None
+            else None
+        )
         cur_main_cache = cache.main_cache
         cur_ema = cache.ema_state
         cur_last_b = cache.last_boundary_offset
+        cur_byte_hist = cache.byte_history
+        cur_sum = cache.core_engram_sum
+        cur_cnt = cache.core_engram_cnt
+        cur_conv = cache.core_engram_conv
         ema_list: list[mx.array] = []
         rel_off_list: list[int] = []
         main_cache_snaps: list = []
         ema_snaps: list[mx.array] = []
         last_b_snaps: list[int] = []
+        byte_hist_snaps: list[mx.array | None] = []
+        engram_snaps: list[tuple[mx.array | None, int, mx.array | None]] = []
 
         for t in range(steps):
+            cur_byte_hist = self._advance_byte_history(cur_byte_hist, tokens[:, t : t + 1])
+            pending_mem = None
+            engram_state: dict | None = None
+            if self.core_engram is not None and byte_mem_all is not None:
+                bm_t = byte_mem_all[:, t : t + 1, :]
+                cur_sum = bm_t if cur_sum is None else (cur_sum + bm_t)
+                cur_cnt = cur_cnt + 1
+                pending_mem = cur_sum / float(cur_cnt)
+                engram_state = {"conv_hist": cur_conv, "fired": False}
+
             if b_list[t]:
                 if step_counts is not None:
                     step_counts[stage0.stage_idx] += 1
@@ -965,23 +1258,43 @@ class MLXTernaryHNetModel(nn.Module):
                         inner_in,
                         branch_main,
                         step_counts=step_counts,
+                        core_engram=self.core_engram,
+                        core_pending_mem=pending_mem,
+                        core_engram_state=engram_state,
                     )
-                elif getattr(stage0.main_network, "accepts_chunk_meta", False):
-                    prev_spans = mx.array([[prev_span_val]], dtype=mx.int32)
-                    inner_out, cur_main_cache = stage0.main_network.step(
-                        inner_in,
-                        branch_main,
-                        chunk_probs=p_t,
-                        prev_spans=prev_spans,
-                    )
-                    if step_counts is not None:
-                        step_counts[-1] += 1
                 else:
-                    inner_out, cur_main_cache = stage0.main_network.step(inner_in, branch_main)
-                    if step_counts is not None:
-                        step_counts[-1] += 1
+                    if (
+                        self.core_engram is not None
+                        and pending_mem is not None
+                        and engram_state is not None
+                    ):
+                        inner_in, next_conv = self.core_engram.step(
+                            inner_in, pending_mem, engram_state["conv_hist"]
+                        )
+                        engram_state["conv_hist"] = next_conv
+                        engram_state["fired"] = True
+                    if getattr(stage0.main_network, "accepts_chunk_meta", False):
+                        prev_spans = mx.array([[prev_span_val]], dtype=mx.int32)
+                        inner_out, cur_main_cache = stage0.main_network.step(
+                            inner_in,
+                            branch_main,
+                            chunk_probs=p_t,
+                            prev_spans=prev_spans,
+                        )
+                        if step_counts is not None:
+                            step_counts[-1] += 1
+                    else:
+                        inner_out, cur_main_cache = stage0.main_network.step(inner_in, branch_main)
+                        if step_counts is not None:
+                            step_counts[-1] += 1
                 inner_out = stage0._unpad_from_inner(inner_out)
                 cur_ema = stage0.dechunker.step(inner_out, p_t, cur_ema)
+
+            if self.core_engram is not None and engram_state is not None:
+                if engram_state["fired"]:
+                    cur_sum = mx.zeros_like(cur_sum)
+                    cur_cnt = 0
+                cur_conv = engram_state["conv_hist"]
 
             assert cur_ema is not None
             ema_list.append(cur_ema)
@@ -989,6 +1302,8 @@ class MLXTernaryHNetModel(nn.Module):
             main_cache_snaps.append(cur_main_cache)
             ema_snaps.append(cur_ema)
             last_b_snaps.append(cur_last_b)
+            byte_hist_snaps.append(cur_byte_hist)
+            engram_snaps.append((cur_sum, cur_cnt, cur_conv))
 
         ema_all = mx.concatenate(ema_list, axis=1)
         rel_offsets = mx.array([rel_off_list], dtype=mx.int32)
@@ -1020,6 +1335,10 @@ class MLXTernaryHNetModel(nn.Module):
                 main_cache=main_cache_snaps[t],
                 offset=cache.offset + t + 1,
                 last_boundary_offset=last_b_snaps[t],
+                byte_history=byte_hist_snaps[t],
+                core_engram_sum=engram_snaps[t][0],
+                core_engram_cnt=engram_snaps[t][1],
+                core_engram_conv=engram_snaps[t][2],
             )
             for t in range(steps)
         ]

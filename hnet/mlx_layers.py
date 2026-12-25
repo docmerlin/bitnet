@@ -702,3 +702,273 @@ class MLXDeChunkLayer(nn.Module):
             return chunk_vec.astype(mx.float32)
         p = mx.clip(boundary_prob.astype(mx.float32), 0.0, 1.0)[..., None]
         return p * chunk_vec.astype(mx.float32) + (1.0 - p) * prev_ema.astype(mx.float32)
+
+
+def _rolling_byte_ngram_hashes(
+    input_ids: mx.array,
+    sizes: tuple[int, ...],
+    vocab_size: int,
+    bases: tuple[int, ...],
+    *,
+    history: mx.array | None = None,
+    attention_mask: mx.array | None = None,
+) -> tuple[mx.array, mx.array]:
+    """Causal polynomial rolling byte n-gram hashes supporting streaming ``history``.
+
+    Returns ``(indices, valid)`` each of shape ``[len(sizes), B, L]`` where ``L``
+    is ``input_ids.shape[1]``. Leading unfilled history slots use ``-1`` sentinel;
+    invalid positions produce safe index ``0`` with ``valid == False``.
+    """
+    from blt.ngram_hash import HASH_MODULUS
+
+    batch, step_len = input_ids.shape
+    if history is not None:
+        seq = mx.concatenate([history.astype(mx.int64), input_ids.astype(mx.int64)], axis=1)
+    else:
+        seq = input_ids.astype(mx.int64)
+    total_len = seq.shape[1]
+    running = mx.zeros((batch, total_len), dtype=mx.int64)
+    all_real = mx.ones((batch, total_len), dtype=mx.bool_)
+    wanted = {size: slot for slot, size in enumerate(sizes)}
+    indices: list[mx.array] = [None] * len(sizes)  # type: ignore[list-item]
+    valid: list[mx.array] = [None] * len(sizes)  # type: ignore[list-item]
+    for lag in range(max(sizes)):
+        if lag == 0:
+            shifted = seq
+        elif lag < total_len:
+            pad = mx.full((batch, lag), -1, dtype=mx.int64)
+            shifted = mx.concatenate([pad, seq[:, : total_len - lag]], axis=1)
+        else:
+            shifted = mx.full((batch, total_len), -1, dtype=mx.int64)
+        is_real = shifted >= 0
+        all_real = all_real & is_real
+        safe_shifted = mx.where(is_real, shifted, mx.zeros_like(shifted))
+        running = mx.remainder(running + safe_shifted * bases[lag], HASH_MODULUS)
+        size = lag + 1
+        if size in wanted:
+            slot = wanted[size]
+            idx_tail = mx.remainder(running[:, -step_len:], vocab_size)
+            val_tail = all_real[:, -step_len:]
+            if attention_mask is not None:
+                val_tail = val_tail & attention_mask.astype(mx.bool_)
+            indices[slot] = mx.stop_gradient(mx.where(val_tail, idx_tail, mx.zeros_like(idx_tail)))
+            valid[slot] = mx.stop_gradient(val_tail)
+    return mx.stack(indices, axis=0), mx.stack(valid, axis=0)
+
+
+class MLXByteNgramEmbedding(nn.Module):
+    """#1: Stage-0 byte-level hash n-gram embeddings summed into byte embeddings.
+
+    Strictly causal, zero-sync, ``mx.compile``-friendly, and streaming-exact via a
+    fixed-shape ``(B, max_size - 1)`` byte history window.
+    """
+
+    def __init__(
+        self,
+        out_dim: int,
+        *,
+        sizes: tuple[int, ...] = (3, 4, 5, 6, 7, 8),
+        vocab_size: int = 8192,
+        ngram_dim: int | None = None,
+    ) -> None:
+        super().__init__()
+        from blt.ngram_hash import hash_bases
+
+        self.sizes = tuple(sorted(int(s) for s in sizes))
+        self.max_size = max(self.sizes)
+        self.vocab_size = int(vocab_size)
+        self.dim = int(ngram_dim) if ngram_dim is not None else max(out_dim // 4, 16)
+        self.out_dim = int(out_dim)
+        self.embedding = nn.Embedding(len(self.sizes) * self.vocab_size, self.dim)
+        self.embedding.weight = self.embedding.weight * 0.05
+        self.proj = nn.Linear(self.dim, self.out_dim, bias=False) if self.dim != self.out_dim else None
+        self.bases = hash_bases(self.max_size)
+
+    def __call__(
+        self,
+        byte_embeddings: mx.array,
+        input_ids: mx.array,
+        *,
+        history: mx.array | None = None,
+        attention_mask: mx.array | None = None,
+    ) -> mx.array:
+        indices, valid = _rolling_byte_ngram_hashes(
+            input_ids,
+            self.sizes,
+            self.vocab_size,
+            self.bases,
+            history=history,
+            attention_mask=attention_mask,
+        )
+        offsets = (mx.arange(len(self.sizes), dtype=indices.dtype) * self.vocab_size)[:, None, None]
+        gathered = self.embedding(indices + offsets)
+        gathered = mx.where(valid[..., None], gathered, 0.0)
+        total = mx.sum(gathered, axis=0).astype(byte_embeddings.dtype)
+        if self.proj is not None:
+            total = self.proj(total.astype(self.proj.weight.dtype)).astype(byte_embeddings.dtype)
+        return byte_embeddings + total
+
+
+class MLXCoreByteEngram(nn.Module):
+    """#2: Boundary-invariant pooled byte-n-gram context-gated Engram at Core L0.
+
+    Pools rolling byte n-gram embeddings across each innermost chunk's full causal
+    byte span (making the lookup invariant to 1-byte H-Net boundary jitter), then
+    applies DeepSeek-style context gating + causal short depthwise conv at core
+    chunk rate (~1/20x byte rate, outside MoD-Loop).
+    """
+
+    def __init__(
+        self,
+        core_dim: int,
+        *,
+        sizes: tuple[int, ...] = (3, 4, 5, 6),
+        vocab_size: int = 8192,
+        head_dim: int = 16,
+        kernel_size: int = 4,
+    ) -> None:
+        super().__init__()
+        from blt.ngram_hash import hash_bases
+
+        self.sizes = tuple(sorted(int(s) for s in sizes))
+        self.max_size = max(self.sizes)
+        self.vocab_size = int(vocab_size)
+        self.head_dim = int(head_dim)
+        self.mem_dim = len(self.sizes) * self.head_dim
+        self.core_dim = int(core_dim)
+        self.kernel_size = int(kernel_size)
+        self.bases = hash_bases(self.max_size)
+
+        self.embedding = nn.Embedding(len(self.sizes) * self.vocab_size, self.head_dim)
+        self.key_proj = nn.Linear(self.mem_dim, self.core_dim, bias=False)
+        self.value_proj = nn.Linear(self.mem_dim, self.core_dim, bias=False)
+        self.value_proj.weight = self.value_proj.weight * 0.1
+        self.key_norm = nn.RMSNorm(self.core_dim, eps=1e-5)
+        self.query_norm = nn.RMSNorm(self.core_dim, eps=1e-5)
+        self.conv_norm = nn.RMSNorm(self.core_dim, eps=1e-5)
+        self.short_conv_weight = mx.random.uniform(
+            low=-(self.kernel_size**-0.5),
+            high=self.kernel_size**-0.5,
+            shape=(self.core_dim, self.kernel_size),
+        )
+
+    def byte_memory(
+        self,
+        input_ids: mx.array,
+        *,
+        history: mx.array | None = None,
+        attention_mask: mx.array | None = None,
+    ) -> mx.array:
+        """Lookup per-byte concatenated n-gram memory in float32 ``[B, L, mem_dim]``."""
+        indices, valid = _rolling_byte_ngram_hashes(
+            input_ids,
+            self.sizes,
+            self.vocab_size,
+            self.bases,
+            history=history,
+            attention_mask=attention_mask,
+        )
+        offsets = (mx.arange(len(self.sizes), dtype=indices.dtype) * self.vocab_size)[:, None, None]
+        gathered = self.embedding(indices + offsets)  # [S, B, L, head_dim]
+        gathered = mx.where(valid[..., None], gathered, 0.0)
+        # Transpose to [B, L, S, head_dim] -> [B, L, mem_dim] in float32 for exact cumsum pooling
+        return gathered.transpose(1, 2, 0, 3).reshape(
+            input_ids.shape[0], input_ids.shape[1], self.mem_dim
+        ).astype(mx.float32)
+
+    @staticmethod
+    def pool_chunks(
+        cum_mem: mx.array,
+        end_byte: mx.array,
+        chunk_mask: mx.array | None = None,
+    ) -> mx.array:
+        """Mean-pool ``byte_memory`` over each chunk's exact causal byte span ``(prev_end, end]``."""
+        batch_size = end_byte.shape[0]
+        safe_end = mx.stop_gradient(end_byte)
+        end_cum = mx.take_along_axis(cum_mem, safe_end[..., None], axis=1)
+        prev_cum = mx.concatenate([mx.zeros_like(end_cum[:, :1]), end_cum[:, :-1]], axis=1)
+        prev_end = mx.concatenate(
+            [mx.full((batch_size, 1), -1, dtype=safe_end.dtype), safe_end[:, :-1]], axis=1
+        )
+        span_len = mx.maximum(safe_end - prev_end, 1).astype(mx.float32)
+        pooled = (end_cum - prev_cum) / span_len[..., None]
+        if chunk_mask is not None:
+            pooled = mx.where(chunk_mask.astype(mx.bool_)[..., None], pooled, 0.0)
+        return pooled
+
+    def _gated_value(self, hidden: mx.array, chunk_mem: mx.array) -> tuple[mx.array, mx.array]:
+        mem = chunk_mem.astype(self.key_proj.weight.dtype)
+        h = hidden.astype(self.key_proj.weight.dtype)
+        key = self.key_norm(self.key_proj(mem))
+        query = self.query_norm(h)
+        score = mx.sum(key.astype(mx.float32) * query.astype(mx.float32), axis=-1) / math.sqrt(
+            float(self.core_dim)
+        )
+        score = mx.sign(score) * mx.sqrt(mx.maximum(mx.abs(score), 1e-6))
+        gate = mx.sigmoid(score).astype(h.dtype)[..., None]
+        value = gate * self.value_proj(mem)
+        normalized = self.conv_norm(value)
+        return value, normalized
+
+    def _convolve(self, normalized: mx.array, chunk_mask: mx.array | None = None) -> mx.array:
+        if chunk_mask is not None:
+            normalized = mx.where(chunk_mask.astype(mx.bool_)[..., None], normalized, 0.0)
+        convolved = mx.zeros_like(normalized)
+        w_all = self.short_conv_weight.astype(normalized.dtype)
+        seq_len = normalized.shape[1]
+        for lag in range(self.kernel_size):
+            if lag == 0:
+                shifted = normalized
+            elif lag >= seq_len:
+                shifted = mx.zeros_like(normalized)
+            else:
+                shifted = mx.concatenate([mx.zeros_like(normalized[:, :lag]), normalized[:, :-lag]], axis=1)
+            convolved = convolved + shifted * w_all[:, self.kernel_size - 1 - lag]
+        if chunk_mask is not None:
+            convolved = mx.where(chunk_mask.astype(mx.bool_)[..., None], convolved, 0.0)
+        return convolved
+
+    def __call__(
+        self,
+        hidden: mx.array,
+        chunk_mem: mx.array,
+        chunk_mask: mx.array | None = None,
+    ) -> mx.array:
+        value, normalized = self._gated_value(hidden, chunk_mem)
+        delta = (value + nn.silu(self._convolve(normalized, chunk_mask))).astype(hidden.dtype)
+        if chunk_mask is not None:
+            delta = mx.where(chunk_mask.astype(mx.bool_)[..., None], delta, 0.0)
+        return hidden + delta
+
+    def prefill(self, hidden: mx.array, chunk_mem: mx.array) -> tuple[mx.array, mx.array]:
+        value, normalized = self._gated_value(hidden, chunk_mem)
+        delta = (value + nn.silu(self._convolve(normalized, None))).astype(hidden.dtype)
+        keep = self.kernel_size - 1
+        if keep <= 0:
+            conv_hist = mx.zeros((hidden.shape[0], 0, self.core_dim), dtype=normalized.dtype)
+        elif normalized.shape[1] >= keep:
+            conv_hist = normalized[:, -keep:]
+        else:
+            pad = mx.zeros((hidden.shape[0], keep - normalized.shape[1], self.core_dim), dtype=normalized.dtype)
+            conv_hist = mx.concatenate([pad, normalized], axis=1)
+        return hidden + delta, conv_hist
+
+    def step(
+        self,
+        hidden_step: mx.array,
+        chunk_mem_step: mx.array,
+        conv_hist: mx.array,
+    ) -> tuple[mx.array, mx.array]:
+        value, normalized = self._gated_value(hidden_step, chunk_mem_step)
+        w_all = self.short_conv_weight.astype(normalized.dtype)
+        convolved = normalized * w_all[:, self.kernel_size - 1]
+        keep = self.kernel_size - 1
+        for lag in range(1, self.kernel_size):
+            idx = keep - lag
+            convolved = convolved + conv_hist[:, idx : idx + 1] * w_all[:, self.kernel_size - 1 - lag]
+        delta = (value + nn.silu(convolved)).astype(hidden_step.dtype)
+        if keep > 0:
+            next_hist = mx.concatenate([conv_hist[:, 1:], normalized], axis=1)
+        else:
+            next_hist = conv_hist
+        return hidden_step + delta, next_hist
