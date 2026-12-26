@@ -255,8 +255,12 @@ def add_rfmoe_experts(
 
     Rebuild the optimizer after calling this function so it owns the appended
     parameters. Train appended experts with ~15% negative-domain replay (85% new
-    / 15% base domains, base frozen) alongside the diversity loss so ``a_gate``
-    learns not to fire on old domains before raising bias into the cold tier.
+    / 15% base domains, base frozen) alongside the diversity loss before raising
+    bias into the cold tier. *Why:* each expert self-gates independently via
+    ``ReLU(||a_gate(x)|| - b_i)``; without old-domain replay, ``a_gate`` gets no
+    negative gradient on old inputs and fires indiscriminately on all domains,
+    whereas old tokens (already fit by the frozen base) supply contrastive CE
+    gradients that push ``||a_gate(x_old)||`` below threshold.
     """
     moes = list(iter_rfmoe(model))
     if not moes:

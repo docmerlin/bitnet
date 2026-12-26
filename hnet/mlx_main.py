@@ -724,9 +724,14 @@ def append_bitloom_rfmoe_experts(
 
     Training recipe (verified in Phase 4): train appended experts with **~15%
     negative-domain replay** (85% new domain / 15% base domains, base 100% frozen)
-    plus diversity regularization so ``a_gate`` receives negative CE gradients not
-    to fire on old domains, then raise the appended experts' biases into the cold
-    tier (``Δb ≈ 6–11``) for near-zero forgetting and strong niche selectivity.
+    plus diversity regularization, then raise appended biases into the cold tier
+    (``Δb ≈ 6–11``). *Why:* without a central softmax router, each appended expert
+    gates itself independently via ``ReLU(||a_gate(x)|| - b_i)``; on 100% new-domain
+    batches ``a_gate`` receives zero gradient on old inputs and grows generically
+    large (firing on everything and hurting old domains). Replay tokens already fit
+    well by the frozen base experts supply contrastive CE gradients that actively
+    suppress ``||a_gate(x_old)||`` while new-domain CE boosts ``||a_gate(x_new)||``,
+    yielding 15× less raw forgetting and 4.36×–14.9× niche selectivity at zero drift.
     """
     inner = getattr(model, "inner_main_network", None)
     if inner is None or not hasattr(inner, "backbone"):

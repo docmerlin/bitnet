@@ -1261,10 +1261,18 @@ routing (softmax over N), breaks load balance, needs router retrain. RFMoE has n
 `{W_up, W_mid, W_down, A_gate, B_gate, b_i}`, existing fire decisions unchanged, residual-add preserves old behavior when frozen.
 
 Procedure, after base training: append with low/moderate b_i (~1.5) so the new expert receives gradients → freeze
-everything else → train it on **85% new domain + 15% negative-domain replay** (required so `a_gate` receives
-negative CE gradients not to fire on old domains; Phase 4 showed 15× less raw forgetting and +74% more new-domain
-gain at equal retention vs 0% replay) + diversity term → raise b_i into the cold tier → re-tune θ so density stays
-pinned (else cost grows with N).
+everything else → train it on **85% new domain + 15% negative-domain replay** + diversity term → raise b_i into
+the cold tier → re-tune θ so density stays pinned (else cost grows with N).
+
+Why 15% negative-domain replay is required: RFMoE has no central softmax router forcing experts to compete; each
+appended expert gates itself independently via `ReLU(‖a_gate(x)‖ − b_i)`. On 100% new-domain batches, `a_gate` sees
+zero gradient on old-domain inputs, so `‖a_gate(x)‖` grows generically large and fires ~100% on *all* domains,
+corrupting old predictions (`+0.167 bpb` raw forgetting in Phase 4). Mixing ~15% old-domain replay (with the base
+still 100% frozen) gives direct contrastive CE gradients: because frozen base experts already fit old tokens well,
+firing a new-domain expert on old tokens raises old CE loss, actively pushing `‖a_gate(x_old)‖` down below `b_i`
+while new-domain CE pushes `‖a_gate(x_new)‖` up above `b_i` — cutting raw forgetting 15×, delivering +74% more
+new-domain gain at equal retention, and achieving 4.36×–14.9× niche selectivity at zero old drift once `b_i` is
+raised into the cold tier.
 
 Hard problems: niche-finding (bias too high=dead, too low=duplicates) is THE problem; density drift with N;
 joint-optimality loss vs from-scratch (frozen olds can't co-adapt); new-expert under-training (train flat
