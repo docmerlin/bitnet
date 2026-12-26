@@ -708,5 +708,40 @@ def build_bitloom(
     return MLXTernaryHNetModel(resolved_hnet, main_network=main_network)
 
 
+def append_bitloom_rfmoe_experts(
+    model,
+    *,
+    count: int = 1,
+    bias: float = 1e-6,
+    freeze_existing: bool = True,
+):
+    """Append ``count`` self-gating experts per RFMoE layer on a BitLoom model.
+
+    When ``freeze_existing=True``, freezes the entire base model (byte embeddings,
+    n-grams, core Engram, H-Net stages, attention, norms, and all existing experts)
+    and unfreezes only the newly appended experts so old weights and biases stay
+    untouched while new experts train on a new domain.
+    """
+    inner = getattr(model, "inner_main_network", None)
+    if inner is None or not hasattr(inner, "backbone"):
+        raise ValueError("append_bitloom_rfmoe_experts expects a BitLoom model with MLXBitNetMainNetwork")
+    if hasattr(model, "disable_compiled_decode") and getattr(model, "_compiled_decode", False):
+        model.disable_compiled_decode()
+    if hasattr(model, "clear_pinned_inference_weights"):
+        model.clear_pinned_inference_weights()
+    if freeze_existing:
+        model.freeze(recurse=True)
+    added = inner.backbone.add_rfmoe_experts(
+        count=count,
+        bias=bias,
+        freeze_existing=freeze_existing,
+    )
+    if inner.main_config is not inner.backbone.config:
+        object.__setattr__(
+            inner.main_config, "rfmoe_num_experts", int(inner.backbone.config.rfmoe_num_experts)
+        )
+    return added
+
+
 # Alias kept for backwards compatibility with existing callers/tests.
 build_hnet_bitnet = build_bitloom

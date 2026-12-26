@@ -2282,6 +2282,7 @@ def test_rfmoe_review_fixes_fp32_bias_accum_cache_and_validation(tmp_path) -> No
     mx.random.seed(811)
     model = build_bitloom(cfg, main_cfg, mod_loop_capacity=0.5, hidden_loop_gate=True)
     model.set_dtype(mx.bfloat16)
+    model.inner_main_network.backbone.ensure_rfmoe_fp32_state()
     mx.eval(model.parameters())
 
     tr_ctrl = MLXHNetTrainer(
@@ -2683,4 +2684,110 @@ def test_engram_review_fixes_masking_validation_cache_invalidation_and_defaults(
     mx.save_safetensors(str(ckpt / "model.safetensors"), weights)
     with pytest.raises(ValueError, match="shape mismatch"):
         load_hnet_model(ckpt, dtype=mx.float32)
+
+
+def test_append_bitloom_rfmoe_experts_preserves_output_trains_new_only_and_reloads(tmp_path) -> None:
+    """Phase 4 primitive: cold append is bit-exact, frozen base stays unchanged during training, reload preserves E+k."""
+    from hnet.mlx_main import append_bitloom_rfmoe_experts
+
+    cfg = bitloom_config(
+        num_stages=1,
+        stage_dims=(32, 64),
+        encoder_layers=(1,),
+        decoder_layers=(1,),
+        target_ratios=(2.0,),
+        capacity_factor=1.5,
+        capacity_align=8,
+        mamba_d_state=8,
+        mamba_head_dim=16,
+        mamba_chunk_size=16,
+        n_layers_main=3,
+        n_heads_main=4,
+        ffn_multiplier_main=2.0,
+        byte_ngram_vocab_size=128,
+        byte_ngram_dim=16,
+        core_engram_vocab_size=128,
+        core_engram_head_dim=8,
+        core_engram_kernel_size=3,
+    )
+    main_cfg = main_config_for(
+        cfg,
+        num_loops=2,
+        path_window_size=64,
+        use_rfmoe=True,
+        rfmoe_num_experts=4,
+        rfmoe_expert_dim=32,
+        rfmoe_rank=16,
+        rfmoe_backend="metal",
+    )
+    mx.random.seed(991)
+    model = build_bitloom(cfg, main_cfg, mod_loop_capacity=0.5, hidden_loop_gate=True)
+    model.set_dtype(mx.bfloat16)
+    model.inner_main_network.backbone.ensure_rfmoe_fp32_state()
+    mx.eval(model.parameters())
+    model.eval()
+
+    x = _tokens(1, 24, seed=41)
+    y_before = model(x, use_static_capacity=False).logits
+    mx.eval(y_before)
+
+    # Snapshot all base weights (trainable weights + old expert biases) before appending
+    base_snapshot = {k: mx.array(v) for k, v in tree_flatten(model.trainable_parameters())}
+    for bi, blk in enumerate(model.inner_main_network.backbone.blocks):
+        if blk.moe is not None:
+            for ei, exp in enumerate(blk.moe.experts):
+                base_snapshot[f"backbone.main_network.backbone.blocks.{bi}.moe.experts.{ei}.bias"] = mx.array(exp.bias)
+
+    # Cold append (bias=1e4 -> never fires) must preserve outputs bit-for-bit
+    added = append_bitloom_rfmoe_experts(model, count=2, bias=1e4, freeze_existing=True)
+    assert len(added) == 2 * len([b for b in model.inner_main_network.backbone.blocks if b.moe is not None])
+    assert model.inner_main_network.main_config.rfmoe_num_experts == 6
+    assert model.inner_main_network.backbone.config.rfmoe_num_experts == 6
+    for exp in added:
+        assert exp.bias.dtype == mx.float32
+        assert exp.w_up.weight.dtype == mx.bfloat16
+    y_cold = model(x, use_static_capacity=False).logits
+    mx.eval(y_cold)
+    assert float(mx.max(mx.abs(y_before.astype(mx.float32) - y_cold.astype(mx.float32))).item()) == 0.0
+
+    # Lower new experts' biases flat and train ONLY appended experts
+    for exp in added:
+        exp.bias = mx.array([0.0], dtype=mx.float32)
+    raw = b"Bonjour le monde! Ceci est un test de specialisation des experts.\n" * 64
+    cpath = write_byte_corpus(tmp_path / "fr_test.txt", raw)
+    corpus = ByteCorpus([cpath], seq_len=64, offset=cfg.offset)
+    model.train()
+    tr = MLXHNetTrainer(
+        model,
+        corpus,
+        HNetTrainingConfig(
+            steps=3,
+            batch_size=2,
+            learning_rate=2e-3,
+            rfmoe_bias_controller=False,
+            rfmoe_diversity_coef=0.05,
+            compile_step=True,
+            seed=7,
+        ),
+    )
+    hist = tr.train(log_fn=lambda *_: None)
+    assert all(np.isfinite(r["loss"]) for r in hist)
+
+    # Every base parameter (including old experts & old biases) must be bit-identical
+    after_params = dict(tree_flatten(model.parameters()))
+    for k, old_v in base_snapshot.items():
+        if k.endswith(("usage_ema", "last_usage", "last_fire_rate", "last_gate", "last_gate_mask", "last_density", "last_score_mean")):
+            continue
+        assert bool(mx.array_equal(old_v, after_params[k]).item()), f"Frozen base param mutated: {k}"
+
+    # Save & reload preserves rfmoe_num_experts=6 and exact forward output
+    ckpt = tr.save(tmp_path / "ext_ckpt")
+    reloaded = load_hnet_model(ckpt, dtype=mx.bfloat16)
+    assert reloaded.inner_main_network.main_config.rfmoe_num_experts == 6
+    model.eval()
+    reloaded.eval()
+    ya = model(x, use_static_capacity=False).logits
+    yb = reloaded(x, use_static_capacity=False).logits
+    mx.eval(ya, yb)
+    assert float(mx.max(mx.abs(ya.astype(mx.float32) - yb.astype(mx.float32))).item()) < 1e-4
 

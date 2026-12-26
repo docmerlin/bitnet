@@ -859,6 +859,9 @@ class MLXRFMoE(nn.Module):
         super().__init__()
         expert_dim = config.rfmoe_expert_dim or config.intermediate_size // 4
         rank = config.rfmoe_rank or max(1, config.hidden_size // 16)
+        self._config = config
+        self._expert_dim = expert_dim
+        self._rank = rank
         self.theta = config.rfmoe_theta
         self.norm_scores = bool(config.rfmoe_norm_scores)
         self.backend = (
@@ -889,6 +892,37 @@ class MLXRFMoE(nn.Module):
             ],
             recurse=False,
         )
+
+    def add_expert(self, bias: float = 10.0) -> MLXRFMoEExpert:
+        """Append a cold expert without changing existing expert parameters or keys."""
+        ref = self.experts[0]
+        ref_dtype = ref.w_up.weight.dtype
+        expert = MLXRFMoEExpert(self._config, self._expert_dim, self._rank)
+        if ref_dtype != expert.w_up.weight.dtype:
+            expert.set_dtype(ref_dtype)
+        expert.bias = mx.array([float(bias)], dtype=mx.float32)
+        expert.train(self.training)
+        self.experts.append(expert)
+        self.usage_ema = mx.concatenate([self.usage_ema.astype(mx.float32), mx.zeros((1,), dtype=mx.float32)], axis=0)
+        self.last_usage = mx.concatenate([self.last_usage.astype(mx.float32), mx.zeros((1,), dtype=mx.float32)], axis=0)
+        self.last_fire_rate = mx.concatenate([self.last_fire_rate.astype(mx.float32), mx.zeros((1,), dtype=mx.float32)], axis=0)
+        self.last_gate = mx.concatenate(
+            [self.last_gate, mx.zeros((1, int(self.last_gate.shape[1])), dtype=self.last_gate.dtype)], axis=0
+        )
+        self._pin_generation += 1
+        self.freeze(
+            keys=[
+                "usage_ema",
+                "last_usage",
+                "last_fire_rate",
+                "last_gate",
+                "last_gate_mask",
+                "last_density",
+                "last_score_mean",
+            ],
+            recurse=False,
+        )
+        return expert
 
     @staticmethod
     def _grouped_linear(x: mx.array, layers: list[MLXHBitLinear], expert_indices: mx.array) -> mx.array:
@@ -3936,6 +3970,34 @@ class MLXBitNet(nn.Module):
                 updated.append(expert.bias)
         if updated:
             mx.eval(*updated)
+
+    def add_rfmoe_experts(
+        self,
+        *,
+        count: int = 1,
+        bias: float = 1e-6,
+        freeze_existing: bool = True,
+    ) -> list[MLXRFMoEExpert]:
+        """Append ``count`` experts to every RFMoE layer on this backbone."""
+        if count < 1:
+            raise ValueError(f"count must be >= 1, got {count}")
+        moes = [block.moe for block in self.blocks if block.moe is not None]
+        if not moes:
+            return []
+        if freeze_existing:
+            self.freeze(recurse=True)
+        added: list[MLXRFMoEExpert] = []
+        for moe in moes:
+            for _ in range(count):
+                exp = moe.add_expert(bias=bias)
+                if freeze_existing:
+                    exp.unfreeze(recurse=True)
+                added.append(exp)
+        object.__setattr__(self.config, "rfmoe_num_experts", len(moes[0].experts))
+        from mlx.utils import tree_flatten
+
+        mx.eval(*[p for exp in added for _, p in tree_flatten(exp.parameters())])
+        return added
 
     def logits_from(self, hidden: mx.array) -> mx.array:
         """Unembed. The one place that knows whether the head is tied."""

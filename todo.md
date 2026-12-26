@@ -10,7 +10,7 @@ torch `HBitLinear` and BLT keep compute-dtype activations. Absmax fake-quant
 
 ## Status
 
-**Training status: Phase 2 complete (55.85M BitLoom-RFMoE-Engram-MTP3 trained for 1 full 2.10 GB epoch).** Base checkpoints live under `runs/bitloom_rfmoe_engram_2gb/` (`ckpt_best`, `ckpt_latest`) at **`1.473 bpb`** (`T 1.413 / M 1.670 / C 1.336`). Phase 3 & 4 evaluations in progress.
+**Training status: Phases 1–4 COMPLETE on 55.85M BitLoom-RFMoE-Engram-MTP3 (`2.10 GB` base checkpoint `1.473 bpb`).** Base checkpoints (`runs/bitloom_rfmoe_engram_2gb/ckpt_best`), Phase 3 inference/sparsity/16K-context eval, and Phase 4 extensible cold-expert append (`E=8 -> 10`, zero base drift) are all empirically verified.
 
 Training progress:
 - [x] Model, loss, curriculum, checkpoint, and RFMoE append paths implemented.
@@ -19,10 +19,10 @@ Training progress:
   checkpoint save/resume, and memory/runtime behavior.
 - [x] Phase 2: choose data and model scale; train the first base model from scratch
   (`runs/bitloom_rfmoe_engram_base/` 262 MB → `1.677 bpb`; `runs/bitloom_rfmoe_engram_2gb/` 2.10 GB → **`1.473 bpb`**).
-- [ ] Phase 3: evaluate base-model loss/quality, RFMoE density, expert usage, locality,
-  loop health, and inference performance.
-- [ ] Phase 4: only after a usable base checkpoint exists, append experts and run the
-  new-domain retention/specialization experiment.
+- [x] Phase 3: evaluate base-model loss/quality, RFMoE density, expert usage, locality,
+  loop health, and inference performance (`benchmarks/eval_bitloom_phase3.py`).
+- [x] Phase 4: append cold experts onto the trained base checkpoint and run the
+  new-domain retention/specialization experiment (`benchmarks/exp_bitloom_phase4_extensible.py`).
 
 Phase 1 smoke result (2026-07-11, MPS, FineWeb-Edu, 0.03M-parameter RFMoE diagnostic):
 - Step 1: 64 tokens, train loss 6.24388, grad norm 1.38943, val loss 6.20489.
@@ -1166,6 +1166,17 @@ val BPB 8.29 → 4.00, learned compression 2.02x → 3.42x (target 4.0x), stream
     - `56.62M` Dense (`56.6M` active): Val@500 `2.699`, Val@1000 `2.447`, Val@1500 `2.348` (`T 2.147 / M 2.571 / C 2.327`), `23.3 KB/s` (`1078s`), `5.93 GiB`, `445.9 B/s` stream.
     - **`51.89M` RFMoE-Zipf (`22.4M` active, `E=8 × 512, r=32, d=0.25, s=1.0, α=0.1`)**: Val@500 `2.716`, Val@1000 `2.450`, **Val@1500 `2.336`** (**−0.012 bpb** overall; `T 2.123 (−0.024) / M 2.591 / C 2.293 (−0.034)`), **`26.9 KB/s` (+15.5% faster, `921s`)**, `6.31 GiB`, **`453.7 B/s` (+1.7% faster) stream**, `max_w=4.78`, `rf_d=0.239`, **`top2=50.9% / top4=73.7%`** (matching `52.1% / 73.9%` theoretical Zipf).
   - At `D=512`, Astra's `simdgroup_matrix` sparse MMA kernel + Option A bias controller flips RFMoE from slower-than-dense to **faster than dense in both training and streaming decode** while beating dense on Val BPB with **2.5× fewer active parameters**. Checkpoint ready to `--resume` to full 16,000 steps (`262 MB`, ~2.2h remaining).
+- [x] **Phase 3 Base-Model Evaluation (`benchmarks/eval_bitloom_phase3.py`, `runs/bitloom_rfmoe_engram_2gb/phase3_eval.json` & `phase3_eval_dashboard.png`).**
+  - **Inference decode modes (`256` bytes, Text/Math/Code):** unpacked vanilla `501.8 B/s` → packed vanilla `577.7 B/s` (+15.1%) → **packed + MTP-3 speculative `624.2 B/s` (+24.4%)** with **70.1–76.1% MTP-3 acceptance** (`2.82–2.88 B/verify`).
+  - **Per-domain RFMoE hot-set locality:** Text `top2=77.6% / top4=89.5%`, Math `top2=80.4% / top4=91.4%`, Code `top2=80.2% / top4=91.7%` (~91% mass in 4/8 hot experts).
+  - **RFMoE `θ` sparsity Pareto:** `θ=0.01` (`1.473 bpb`, `1.39/8` active) → **`θ=2.0` (`1.473 bpb`, +0.000 loss, `0.75/8` active = −46% expert evals)** → **`θ=3.5` (`1.474 bpb`, +0.001 loss, `0.53/8` = −62%)** → `θ=5.0` (`1.478`, `0.37/8` = −73%) → `θ=30.0` (`1.575`, `0.00/8` = +0.102 bpb).
+  - **Eval-time loop depth (`R=1..4`):** Val BPB flat `1.473` across `R=1..4` (`R=2` streams at `490.8 B/s`).
+  - **16K-byte context extrapolation (16× training length `L=1024`):** Disjoint Val BPB continues dropping smoothly from `1.470` (`0–512 B`) → `1.438` (`2K–4K`) → `1.391` (`4K–8K`) → **`1.390 bpb` (`8K–16K`: Text `1.305`, Code `1.043`, Math `1.823`)**. Passkey NLL recall gain `+0.590 bpb` at `1K` and `+0.155 bpb` at `2K`, tapering to `~0` at `4K–16K` (training `L=1024` never flushed a 256-chunk Infini window).
+- [x] **Phase 4 Extensible RFMoE Cold-Expert Append (`mlx_model.py`, `hnet/mlx_main.py`, `benchmarks/exp_bitloom_phase4_extensible.py`, `runs/bitloom_rfmoe_engram_2gb/phase4_extensible_dashboard.png`).**
+  - Ported `MLXRFMoE.add_expert()`, `MLXBitNet.add_rfmoe_experts()`, and `append_bitloom_rfmoe_experts()` with FP32 bias, frozen-base integrity guard in `MLXHNetTrainer`, and unit test coverage.
+  - Appended `+2` experts/layer (`E=8 → 10`, `9.83M / 66.14M` trainable) onto frozen `ckpt_best` (`0.0` cold-append diff, **`0 / 538` base params mutated**, `0.0` reload diff on `ckpt_ext_french_e10`), evaluated on held-out French Wikipedia (`base 2.987 bpb`) vs Old Text/Math/Code (`base 1.473 bpb`) over `400` steps (`6.55 MB`):
+    - **Arm A (100% French, zero replay):** `db=0` French `−0.102 bpb` / Old `+0.1667` → raised to cold tier `db=15.0`: French **`−0.050 bpb`**, Old **`+0.0026`**, selectivity **`3.02×`** (`21.7%` French vs `7.2%` Old fire).
+    - **Arm B (85% French + 15% Old replay, base still 100% frozen):** `db=0` French **`−0.102 bpb`** / Old `+0.0110` (15× less forgetting!) → cold tier `db=4.5`: French **`−0.094 bpb`** / Old `+0.0046`; `db=6.0`: French **`−0.087 bpb`** / Old `+0.0028` (**+74% more gain than Arm A at equal drift**); `db=8.0`: French **`−0.072 bpb`** / Old **`+0.0010`** (`1.89×` sel); **`db=11.0`: French `−0.046 bpb` / Old `+0.0001` (zero forgetting, `4.36×` sel: `14.5%` vs `3.3%`)**; `db=15.0`: `14.90×` sel (`5.9%` vs `0.4%`, `+0.0000` drift).
 - [x] **Phase 2 Base Runs: 55.6M/55.85M BitLoom-RFMoE-Zipf + #1/#2 Engram at 262 MB and 2.10 GB (`runs/bitloom_rfmoe_engram_base/`, `runs/bitloom_rfmoe_engram_2gb/`).**
   - **262.14 MB full epoch** (`16,000 steps × B=16×1024`, `55.65M`, `mtp=0`, `2.76h`, `26.5 KB/s`, `6.67 GiB`): Val BPB **`1.677`** (`T 1.590 / M 1.895 / C 1.546`), context gain **`+0.158`**, comp `16.39×`, `top2=50.6% / top4=73.4%`, `max_w=7.91`, streaming `304.7 B/s`. At step 1,000 (`16.38 MB`) already beat both non-Engram 51.9M RFMoE (`2.336`) and 56.6M Dense (`2.348`) at 1,500 steps (`24.58 MB`) with 33% less data (`2.316 bpb`).
   - **2.10 GB full epoch** (`64,000 steps × B=32×1024`, `55.85M`, `mtp_depth=3`, `15.74h`, `37.4 KB/s`, `12.35 GiB`, identical `10.53 MB` val split via `runs/corpora/bitloom_mix_v2_2gb/`):

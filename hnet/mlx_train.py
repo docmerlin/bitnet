@@ -191,7 +191,7 @@ class MLXHNetTrainer:
                     for exp in blk.moe.experts:
                         if self.config.rfmoe_bias_controller:
                             exp.freeze(keys=["bias"], recurse=False)
-                        else:
+                        elif tree_flatten(exp.trainable_parameters()):
                             exp.unfreeze(keys=["bias"], recurse=False)
         self.optimizer = HNetCMUD(
             mud_learning_rate=self.config.learning_rate,
