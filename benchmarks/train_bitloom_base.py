@@ -60,6 +60,47 @@ def _load_optimizer_state(trainer: MLXHNetTrainer, path: Path) -> None:
     mx.eval(trainer.optimizer.state)
 
 
+def _apply_dry_penalty(
+    byte_scores: np.ndarray,
+    history: list[int],
+    *,
+    multiplier: float = 0.8,
+    base: float = 1.5,
+    allowed_length: int = 5,
+    window: int = 256,
+) -> np.ndarray:
+    """Byte-safe DRY ("Don't Repeat Yourself") penalty on raw 0..255 byte logits.
+
+    Penalizes only the specific next byte that would extend an earlier verbatim
+    suffix match of length >= ``allowed_length`` bytes, avoiding single-byte
+    spelling damage from standard token repetition penalties.
+    """
+    if multiplier <= 0.0 or len(history) < allowed_length + 1:
+        return byte_scores
+    tail = history[-window:] if len(history) > window else history
+    n = len(tail)
+    last_b = tail[-1]
+    max_match: dict[int, int] = {}
+    for idx in range(n - 2, -1, -1):
+        if tail[idx] != last_b:
+            continue
+        m = 1
+        while m < 32 and idx - m >= 0 and tail[idx - m] == tail[n - 1 - m]:
+            m += 1
+        if m >= allowed_length:
+            nxt = tail[idx + 1]
+            if m > max_match.get(nxt, 0):
+                max_match[nxt] = m
+    if not max_match:
+        return byte_scores
+    out = byte_scores.copy()
+    for b_val, m in max_match.items():
+        if 0 <= b_val < out.shape[0]:
+            pen = min(multiplier * (base ** (m - allowed_length)), 20.0)
+            out[b_val] -= pen
+    return out
+
+
 def _sample_completion(
     model,
     prompt_str: str,
@@ -67,11 +108,14 @@ def _sample_completion(
     max_new_bytes: int = 180,
     temperature: float = 0.75,
     top_p: float = 0.9,
+    min_p: float = 0.05,
+    dry_multiplier: float = 0.8,
+    dry_allowed_length: int = 5,
     seed: int = 0,
 ) -> str:
-    """Stream top-p sampled bytes from a raw UTF-8 prompt string."""
+    """Stream top-p + min-p + byte-safe DRY sampled bytes from a raw UTF-8 prompt string."""
     offset = model.config.offset
-    raw_bytes = prompt_str.encode("utf-8")
+    raw_bytes = list(prompt_str.encode("utf-8"))
     ids = [offset + b for b in raw_bytes]
     prompt = mx.array([ids], dtype=mx.int32)
     rng = np.random.default_rng(seed)
@@ -81,15 +125,28 @@ def _sample_completion(
     try:
         logits, cache = model.prefill(prompt)
         gen: list[int] = []
+        hist_bytes = list(raw_bytes)
         for _ in range(max_new_bytes):
             last = logits[0, -1].astype(mx.float32)
             mx.eval(last)
             scores = np.asarray(last, dtype=np.float64)
             # Restrict sampling to valid UTF-8 byte range [offset, offset + 256)
             byte_scores = scores[offset : offset + 256] / max(temperature, 1e-4)
+            byte_scores = _apply_dry_penalty(
+                byte_scores,
+                hist_bytes,
+                multiplier=dry_multiplier,
+                allowed_length=dry_allowed_length,
+            )
             byte_scores = byte_scores - np.max(byte_scores)
             probs = np.exp(byte_scores)
             probs /= np.sum(probs)
+            if min_p > 0.0:
+                thresh = min_p * float(np.max(probs))
+                probs = np.where(probs >= thresh, probs, 0.0)
+                s_p = float(np.sum(probs))
+                if s_p > 0.0:
+                    probs /= s_p
             order = np.argsort(probs)[::-1]
             cdf = np.cumsum(probs[order])
             cutoff = int(np.searchsorted(cdf, top_p)) + 1
@@ -97,6 +154,7 @@ def _sample_completion(
             top_probs = probs[top_idx]
             top_probs /= np.sum(top_probs)
             choice = int(rng.choice(top_idx, p=top_probs))
+            hist_bytes.append(choice)
             tok_id = offset + choice
             gen.append(tok_id)
             logits, cache = model.step(mx.array([[tok_id]], dtype=mx.int32), cache)
@@ -303,6 +361,9 @@ def main() -> None:
     parser.add_argument("--per-tensor-weight-scale", action="store_true")
     parser.add_argument("--byte-ngram-embeddings", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--core-engram", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--mtp-depth", type=int, default=0)
+    parser.add_argument("--mtp-loss-coef", type=float, default=0.3)
+    parser.add_argument("--init-from", type=str, default=None, help="Optional checkpoint dir to warm-start weights into a fresh schedule")
     parser.add_argument("--mud-max-row-rms", type=float, default=0.5)
     parser.add_argument("--use-rfmoe", action="store_true")
     parser.add_argument("--rfmoe-num-experts", type=int, default=8)
@@ -358,12 +419,18 @@ def main() -> None:
         print(f"[resume] Loading checkpoint from {latest_dir} ...", flush=True)
         model = load_hnet_model(latest_dir, dtype=mx.bfloat16)
         cfg = model.config
+    elif args.init_from is not None:
+        print(f"[init-from] Warm-starting weights from {args.init_from} ...", flush=True)
+        model = load_hnet_model(args.init_from, dtype=mx.bfloat16)
+        cfg = model.config
     else:
         cfg_overrides = {}
         if args.byte_ngram_embeddings is not None:
             cfg_overrides["byte_ngram_embeddings"] = bool(args.byte_ngram_embeddings)
         if args.core_engram is not None:
             cfg_overrides["core_engram"] = bool(args.core_engram)
+        if args.mtp_depth > 0:
+            cfg_overrides["mtp_depth"] = int(args.mtp_depth)
         cfg = bitloom_config(
             num_stages=3,
             n_layers_main=args.n_layers_main,
@@ -420,6 +487,7 @@ def main() -> None:
         log_every=args.log_every,
         seed=args.seed,
         mod_ratio_loss_weight=0.03,
+        mtp_loss_coef=args.mtp_loss_coef,
         rfmoe_density_target=args.rfmoe_density_target,
         rfmoe_bias_controller=True,
         rfmoe_bias_lr=args.rfmoe_bias_lr,

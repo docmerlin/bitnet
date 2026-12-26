@@ -12,6 +12,7 @@ Example:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, dataclass
 import json
 import os
@@ -164,6 +165,11 @@ def _stream_source(
     return info
 
 
+def _stream_source_task(task: tuple[SourceSpec, str, float, float]) -> dict:
+    spec, out_dir_str, scale, val_scale = task
+    return _stream_source(spec, out_dir=Path(out_dir_str), scale=scale, val_scale=val_scale)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Download multi-domain text/math/code byte corpus.")
     parser.add_argument("--out-dir", type=str, default="runs/corpora/bitloom_mix_v1")
@@ -179,17 +185,29 @@ def main() -> None:
         default=1.0,
         help="Multiplier on default validation sizes (1.0 = ~10 MB val)",
     )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="Number of parallel download worker processes (1..len(DEFAULT_SOURCES))",
+    )
     args = parser.parse_args()
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     t_all = time.perf_counter()
 
-    records: list[dict] = []
-    for spec in DEFAULT_SOURCES:
-        records.append(
+    workers = max(1, min(int(args.workers), len(DEFAULT_SOURCES)))
+    if workers > 1:
+        tasks = [(spec, str(out_dir), args.scale, args.val_scale) for spec in DEFAULT_SOURCES]
+        pool = ProcessPoolExecutor(max_workers=workers)
+        records = list(pool.map(_stream_source_task, tasks))
+        pool.shutdown(wait=False, cancel_futures=True)
+    else:
+        records = [
             _stream_source(spec, out_dir=out_dir, scale=args.scale, val_scale=args.val_scale)
-        )
+            for spec in DEFAULT_SOURCES
+        ]
 
     total_train = sum(r["train_bytes"] for r in records)
     total_val = sum(r["val_bytes"] for r in records)

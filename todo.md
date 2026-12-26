@@ -10,17 +10,15 @@ torch `HBitLinear` and BLT keep compute-dtype activations. Absmax fake-quant
 
 ## Status
 
-**Training status: COLD / phase 1 smoke complete.** Only two diagnostic optimization
-steps (128 tokens) have run. No usable trained checkpoint, baseline, convergence result,
-or downstream evaluation exists yet. Items below are implemented and unit-tested, not
-empirically validated by a real training run.
+**Training status: Phase 2 complete (55.85M BitLoom-RFMoE-Engram-MTP3 trained for 1 full 2.10 GB epoch).** Base checkpoints live under `runs/bitloom_rfmoe_engram_2gb/` (`ckpt_best`, `ckpt_latest`) at **`1.473 bpb`** (`T 1.413 / M 1.670 / C 1.336`). Phase 3 & 4 evaluations in progress.
 
 Training progress:
 - [x] Model, loss, curriculum, checkpoint, and RFMoE append paths implemented.
 - [x] Unit tests pass.
 - [x] Phase 1: run a short end-to-end smoke train; verify finite loss, gradients,
   checkpoint save/resume, and memory/runtime behavior.
-- [ ] Phase 2: choose data and model scale; train the first base model from scratch.
+- [x] Phase 2: choose data and model scale; train the first base model from scratch
+  (`runs/bitloom_rfmoe_engram_base/` 262 MB → `1.677 bpb`; `runs/bitloom_rfmoe_engram_2gb/` 2.10 GB → **`1.473 bpb`**).
 - [ ] Phase 3: evaluate base-model loss/quality, RFMoE density, expert usage, locality,
   loop health, and inference performance.
 - [ ] Phase 4: only after a usable base checkpoint exists, append experts and run the
@@ -1168,6 +1166,14 @@ val BPB 8.29 → 4.00, learned compression 2.02x → 3.42x (target 4.0x), stream
     - `56.62M` Dense (`56.6M` active): Val@500 `2.699`, Val@1000 `2.447`, Val@1500 `2.348` (`T 2.147 / M 2.571 / C 2.327`), `23.3 KB/s` (`1078s`), `5.93 GiB`, `445.9 B/s` stream.
     - **`51.89M` RFMoE-Zipf (`22.4M` active, `E=8 × 512, r=32, d=0.25, s=1.0, α=0.1`)**: Val@500 `2.716`, Val@1000 `2.450`, **Val@1500 `2.336`** (**−0.012 bpb** overall; `T 2.123 (−0.024) / M 2.591 / C 2.293 (−0.034)`), **`26.9 KB/s` (+15.5% faster, `921s`)**, `6.31 GiB`, **`453.7 B/s` (+1.7% faster) stream**, `max_w=4.78`, `rf_d=0.239`, **`top2=50.9% / top4=73.7%`** (matching `52.1% / 73.9%` theoretical Zipf).
   - At `D=512`, Astra's `simdgroup_matrix` sparse MMA kernel + Option A bias controller flips RFMoE from slower-than-dense to **faster than dense in both training and streaming decode** while beating dense on Val BPB with **2.5× fewer active parameters**. Checkpoint ready to `--resume` to full 16,000 steps (`262 MB`, ~2.2h remaining).
+- [x] **Phase 2 Base Runs: 55.6M/55.85M BitLoom-RFMoE-Zipf + #1/#2 Engram at 262 MB and 2.10 GB (`runs/bitloom_rfmoe_engram_base/`, `runs/bitloom_rfmoe_engram_2gb/`).**
+  - **262.14 MB full epoch** (`16,000 steps × B=16×1024`, `55.65M`, `mtp=0`, `2.76h`, `26.5 KB/s`, `6.67 GiB`): Val BPB **`1.677`** (`T 1.590 / M 1.895 / C 1.546`), context gain **`+0.158`**, comp `16.39×`, `top2=50.6% / top4=73.4%`, `max_w=7.91`, streaming `304.7 B/s`. At step 1,000 (`16.38 MB`) already beat both non-Engram 51.9M RFMoE (`2.336`) and 56.6M Dense (`2.348`) at 1,500 steps (`24.58 MB`) with 33% less data (`2.316 bpb`).
+  - **2.10 GB full epoch** (`64,000 steps × B=32×1024`, `55.85M`, `mtp_depth=3`, `15.74h`, `37.4 KB/s`, `12.35 GiB`, identical `10.53 MB` val split via `runs/corpora/bitloom_mix_v2_2gb/`):
+    - Val BPB **`1.473 bpb`** (**−0.204** vs 262 MB): **Text `1.413`**, **Math `1.670`**, **Code `1.336`** (`Train EMA 1.454`, gap `0.019`).
+    - Long-context gain (`0–255` vs `512–1023`): `1.632 → 1.427` (**`+0.205 bpb`**).
+    - Hierarchy & MoD-Loop: domain-adaptive compression (`Code 15.8× / Text 13.8× / Math 12.6×`, overall `14.06×`), gate `0.28` (`0.0%` MoD ovf, `0.4%` chunk ovf), emergent 73-byte `#` banner collapse into 1 core chunk.
+    - RFMoE-Zipf: `[29.7%, 17.3%, 13.7%, 10.4%, 9.2%, 7.9%, 6.7%, 5.2%]` (`top2=47.0% / top4=71.0%`, `rf_d=0.325`, `loc=0.065`, `max_w=8.62`, zero dead experts).
+    - Compiled streaming decode: **`432.6 B/s`** (`T 446 / M 401 / C 451`, **+42%** vs 262 MB, `44–56%` loop skip); added byte-safe DRY + `min_p` sampling, `--mtp-depth`, `--init-from` to `benchmarks/train_bitloom_base.py` and `--workers` parallel download to `data/download_bitloom_corpus.py`.
 - [x] **BitLoom Engram Ablation: #1 Stage-0 Byte Hash N-Grams vs #2 Core L0 Boundary-Invariant Pooled Engram vs #1+#2 (`runs/bitloom_engram_ab/`).**
   - Implemented `MLXByteNgramEmbedding` (#1, byte 3–8-grams at Stage 0) and `MLXCoreByteEngram` (#2, boundary-invariant chunk-span pooled byte 3–6-grams + DeepSeek context gating & 4-chunk causal conv at Core L0) in `hnet/config.py`, `hnet/mlx_layers.py`, `hnet/mlx_model.py`, and `hnet/mlx_train.py`, with strict causality, compiled streaming `generate()` parity, and `HNetCMUD` embedding-table routing (**252/252** tests passing).
   - Controlled 4-arm A/B (`8.19 MB`, `1,000 steps × B=8×1024`, 3-Stage RFMoE-Zipf `E=8, d=0.25`, `mud_max_row_rms=0.5`):
