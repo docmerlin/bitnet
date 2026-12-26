@@ -721,6 +721,12 @@ def append_bitloom_rfmoe_experts(
     n-grams, core Engram, H-Net stages, attention, norms, and all existing experts)
     and unfreezes only the newly appended experts so old weights and biases stay
     untouched while new experts train on a new domain.
+
+    Training recipe (verified in Phase 4): train appended experts with **~15%
+    negative-domain replay** (85% new domain / 15% base domains, base 100% frozen)
+    plus diversity regularization so ``a_gate`` receives negative CE gradients not
+    to fire on old domains, then raise the appended experts' biases into the cold
+    tier (``Δb ≈ 6–11``) for near-zero forgetting and strong niche selectivity.
     """
     inner = getattr(model, "inner_main_network", None)
     if inner is None or not hasattr(inner, "backbone"):

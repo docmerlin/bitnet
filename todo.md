@@ -72,8 +72,9 @@ Implemented (see `layers/rfmoe.py`, `train.py`, `config.py`, `model.py`):
 3. **Base-model evaluation:** establish loss/quality baseline and measure RFMoE density,
    expert usage/locality, loop health, PaTH long-context retrieval, throughput, and memory
    before adding experts. Compare 8K/16K/32K/64K contexts and local-window ablations.
-4. **Extensible MoE experiment:** choose domain/task boundary, append experts flat (`b≈0`),
-   train new-only with diversity, then raise bias into cold tier and measure retained old-domain loss.
+4. **Extensible MoE experiment:** choose domain/task boundary, append experts (`b≈1.5`),
+   train new-only with diversity + **~15% negative-domain replay** (85% new / 15% old, base 100% frozen)
+   so `a_gate` learns not to fire on old domains, then raise bias into cold tier and measure retained old-domain loss.
 5. **Serving:** tier experts by usage (hot→VRAM, warm→RAM, cold→SSD), offload + prefetch.
    Optional temporal-stickiness loss (penalize active-set change token-to-token → less page thrash).
 6. **PaTH performance:** replace the current correct PyTorch PaTH-FoX UT reference path with
@@ -1259,9 +1260,11 @@ Why self-gating enables it: standard router `G∈D×N` bakes in N — adding exp
 routing (softmax over N), breaks load balance, needs router retrain. RFMoE has no central router: append
 `{W_up, W_mid, W_down, A_gate, B_gate, b_i}`, existing fire decisions unchanged, residual-add preserves old behavior when frozen.
 
-Procedure, after base training: append with low b_i so the new expert receives gradients → freeze
-everything else → train it on a new domain → push into an unclaimed niche (diversity term) → raise
-b_i into the cold tier → re-tune θ so density stays pinned (else cost grows with N).
+Procedure, after base training: append with low/moderate b_i (~1.5) so the new expert receives gradients → freeze
+everything else → train it on **85% new domain + 15% negative-domain replay** (required so `a_gate` receives
+negative CE gradients not to fire on old domains; Phase 4 showed 15× less raw forgetting and +74% more new-domain
+gain at equal retention vs 0% replay) + diversity term → raise b_i into the cold tier → re-tune θ so density stays
+pinned (else cost grows with N).
 
 Hard problems: niche-finding (bias too high=dead, too low=duplicates) is THE problem; density drift with N;
 joint-optimality loss vs from-scratch (frozen olds can't co-adapt); new-expert under-training (train flat

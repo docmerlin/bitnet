@@ -254,7 +254,9 @@ def add_rfmoe_experts(
     """Append one expert per RFMoE layer, optionally training only new experts.
 
     Rebuild the optimizer after calling this function so it owns the appended
-    parameters. Existing diversity loss supplies the niche-finding objective.
+    parameters. Train appended experts with ~15% negative-domain replay (85% new
+    / 15% base domains, base frozen) alongside the diversity loss so ``a_gate``
+    learns not to fire on old domains before raising bias into the cold tier.
     """
     moes = list(iter_rfmoe(model))
     if not moes:
