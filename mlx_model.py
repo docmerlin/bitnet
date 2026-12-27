@@ -844,6 +844,7 @@ class MLXRFMoEExpert(nn.Module):
         self.w_mid = MLXHBitLinear(expert_dim, expert_dim, config)
         self.w_mid.weight = _identity_mid_weight(self.w_mid)
         self.w_down = MLXHBitLinear(expert_dim, hidden, config)
+        self.w_down.weight = self.w_down.weight * 0.01
         self.bias = mx.array([1e-6])
 
     def __call__(self, x: mx.array):
