@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 import mlx.core as mx
+
+from mlx_ternary_kernel import M1_PREP_MAX_DIM, _M1_HEADER
 
 
 # One SIMD group per expert. Keep token order for the weight-gradient reduction.
@@ -295,7 +299,7 @@ def routed_grouped_linear(
             or counts.dtype != mx.uint32
         ):
             raise ValueError("routes must be uint32 arrays with shapes (E, T) and (E,)")
-    if active.shape[1] == 1 and weight.shape[2] % 128 == 0:
+    if active.shape[1] == 1 and weight.shape[2] % 4 == 0:
         return _gemv(x, weight, active)
     if routes is None or active.shape[1] % 32 or weight.shape[1] % 32 or weight.shape[2] % 32:
         return mx.where(active[..., None], x @ weight.swapaxes(-1, -2), 0)
@@ -371,3 +375,558 @@ def _compacted_grouped_linear_vjp(primals, cotangent, _output):
         mx.zeros_like(token_indices),
         mx.zeros_like(expert_offsets),
     )
+
+
+# ---------------------------------------------------------------------------
+# Fused M=1 decode path for RFMoE: 4-launch sparse early-exit (packed 2-bit
+# ternary or pre-stacked dense weights). Inactive experts exit before reading
+# any weight or activation of b_gate / w_up / w_mid / w_down, and without
+# running Hadamard/FP8 input preparation.
+# ---------------------------------------------------------------------------
+
+_RFMOE_M1_HEADER = _M1_HEADER + r"""
+template <bool Hadamard, uint DIM, typename XT>
+inline void rfmoe_prep_from_reg(
+    thread float *v,
+    threadgroup float *xs,
+    uint tid,
+    uint sg,
+    uint lane
+) {
+    constexpr uint EPT = (DIM + 255u) / 256u;
+    constexpr uint SPAN = 32u * EPT;
+    constexpr uint XGROUPS = (Hadamard && DIM > SPAN) ? (DIM / SPAN) : 1u;
+    if (Hadamard) {
+        for (uint h = 1u; h < EPT; h <<= 1u) {
+            for (uint k = 0u; k < EPT; ++k) {
+                if ((k & h) == 0u) {
+                    float a = v[k];
+                    float c = v[k + h];
+                    v[k] = a + c;
+                    v[k + h] = a - c;
+                }
+            }
+        }
+        for (uint m = 1u; m < 32u && m * EPT < DIM; m <<= 1u) {
+            bool upper = (lane & m) != 0u;
+            for (uint k = 0u; k < EPT; ++k) {
+                float other = simd_shuffle_xor(v[k], ushort(m));
+                v[k] = upper ? other - v[k] : v[k] + other;
+            }
+        }
+        if (XGROUPS > 1u) {
+            for (uint k = 0u; k < EPT; ++k) {
+                uint i = tid * EPT + k;
+                if (i < DIM) xs[i] = v[k];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg < XGROUPS) {
+                for (uint k = 0u; k < EPT; ++k) {
+                    uint offset = (tid * EPT + k) % SPAN;
+                    float acc = 0.0f;
+                    for (uint g = 0u; g < XGROUPS; ++g) {
+                        float term = xs[g * SPAN + offset];
+                        acc += (popcount(g & sg) & 1u) ? -term : term;
+                    }
+                    v[k] = acc;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    float scale = Hadamard ? rsqrt(float(DIM)) : 1.0f;
+    for (uint k = 0u; k < EPT; ++k) {
+        uint i = tid * EPT + k;
+        if (i < DIM) {
+            xs[i] = fp8_e4m3_roundtrip(float(XT(v[k] * scale)));
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+template <bool Packed, uint DIM, uint GROUP_SIZE, uint ROWS>
+struct RfmoeDot;
+
+template <uint DIM, uint GROUP_SIZE, uint ROWS>
+struct RfmoeDot<true, DIM, GROUP_SIZE, ROWS> {
+    template <typename WtPtr, typename ScPtr>
+    static inline void run(
+        WtPtr pk,
+        ScPtr sc,
+        const threadgroup float *xs,
+        const thread uint (&rows)[ROWS],
+        uint lane,
+        thread float (&val)[ROWS]
+    ) {
+        constexpr uint WORDS = DIM / 16u;
+        constexpr uint GROUPS = DIM / GROUP_SIZE;
+        float acc[ROWS];
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < ROWS; ++r) acc[r] = 0.0f;
+        float xsum = 0.0f;
+        for (uint w = lane; w < WORDS; w += 32u) {
+            float xv[16];
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 16u; ++i) {
+                float v = xs[w * 16u + i];
+                xsum += v;
+                xv[i] = v * (1.0f / float(1u << (2u * i)));
+            }
+            #pragma clang loop unroll(full)
+            for (uint r = 0u; r < ROWS; ++r) {
+                uint word = pk[ulong(rows[r]) * WORDS + w];
+                float s = 0.0f;
+                #pragma clang loop unroll(full)
+                for (uint i = 0u; i < 16u; ++i) {
+                    s = fma(xv[i], float(word & (3u << (2u * i))), s);
+                }
+                acc[r] += s;
+            }
+        }
+        xsum = simd_sum(xsum);
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < ROWS; ++r) {
+            val[r] = (simd_sum(acc[r]) - xsum) * float(sc[ulong(rows[r]) * GROUPS]);
+        }
+    }
+};
+
+template <uint DIM, uint GROUP_SIZE, uint ROWS>
+struct RfmoeDot<false, DIM, GROUP_SIZE, ROWS> {
+    template <typename WtPtr, typename ScPtr>
+    static inline void run(
+        WtPtr wt,
+        ScPtr sc,
+        const threadgroup float *xs,
+        const thread uint (&rows)[ROWS],
+        uint lane,
+        thread float (&val)[ROWS]
+    ) {
+        (void)sc;
+        float acc[ROWS];
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < ROWS; ++r) acc[r] = 0.0f;
+        if (DIM % 4u == 0u) {
+            for (uint i = lane * 4u; i < DIM; i += 128u) {
+                float x0 = xs[i];
+                float x1 = xs[i + 1u];
+                float x2 = xs[i + 2u];
+                float x3 = xs[i + 3u];
+                #pragma clang loop unroll(full)
+                for (uint r = 0u; r < ROWS; ++r) {
+                    ulong base = ulong(rows[r]) * DIM + i;
+                    float s = fma(x0, float(wt[base]), 0.0f);
+                    s = fma(x1, float(wt[base + 1u]), s);
+                    s = fma(x2, float(wt[base + 2u]), s);
+                    s = fma(x3, float(wt[base + 3u]), s);
+                    acc[r] += s;
+                }
+            }
+        } else {
+            for (uint i = lane; i < DIM; i += 32u) {
+                float xv = xs[i];
+                #pragma clang loop unroll(full)
+                for (uint r = 0u; r < ROWS; ++r) {
+                    acc[r] = fma(xv, float(wt[ulong(rows[r]) * DIM + i]), acc[r]);
+                }
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < ROWS; ++r) {
+            val[r] = simd_sum(acc[r]);
+        }
+    }
+};
+"""
+
+
+_RFMOE_M1_SCORE = mx.fast.metal_kernel(
+    name="rfmoe_m1_score",
+    input_names=["x", "a_w", "a_s", "biases", "theta"],
+    output_names=["x_prep", "z_prep", "gate_out", "active_out", "raw_out"],
+    header=_RFMOE_M1_HEADER,
+    source=r"""
+        uint e = threadgroup_position_in_grid.y;
+        uint lane = thread_index_in_simdgroup;
+        uint sg = simdgroup_index_in_threadgroup;
+        uint tid = sg * 32u + lane;
+
+        constexpr uint EPT_D = (D + 255u) / 256u;
+        constexpr uint EPT_R = (R + 255u) / 256u;
+        constexpr uint A_W_STRIDE = PACKED ? (D / 16u) : D;
+        constexpr uint A_S_STRIDE = PACKED ? (D / GROUP_D) : 1u;
+
+        threadgroup float xs[D];
+        threadgroup float tg_z[R];
+        threadgroup float red[8];
+        threadgroup uint tg_act;
+
+        float vx[EPT_D];
+        for (uint k = 0u; k < EPT_D; ++k) {
+            uint i = tid * EPT_D + k;
+            vx[k] = i < D ? float(x[i]) : 0.0f;
+        }
+        if (NORM_SCORES) {
+            if (e == 0u) {
+                float raw_v[EPT_D];
+                for (uint k = 0u; k < EPT_D; ++k) raw_v[k] = vx[k];
+                rfmoe_prep_from_reg<HADAMARD_X, D, T>(raw_v, xs, tid, sg, lane);
+                for (uint i = tid; i < D; i += 256u) x_prep[i] = xs[i];
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            float ss = 0.0f;
+            for (uint k = 0u; k < EPT_D; ++k) ss += vx[k] * vx[k];
+            ss = simd_sum(ss);
+            if (lane == 0u) red[sg] = ss;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float total = 0.0f;
+            for (uint j = 0u; j < 8u; ++j) total += red[j];
+            float inv = rsqrt(total / float(D) + 1e-6f);
+            for (uint k = 0u; k < EPT_D; ++k) {
+                uint i = tid * EPT_D + k;
+                vx[k] = i < D ? float(T(vx[k] * inv)) : 0.0f;
+            }
+            rfmoe_prep_from_reg<HADAMARD_X, D, T>(vx, xs, tid, sg, lane);
+        } else {
+            rfmoe_prep_from_reg<HADAMARD_X, D, T>(vx, xs, tid, sg, lane);
+            if (e == 0u) {
+                for (uint i = tid; i < D; i += 256u) x_prep[i] = xs[i];
+            }
+        }
+
+        auto aw_e = a_w + ulong(e) * R * A_W_STRIDE;
+        auto as_e = a_s + ulong(e) * R * A_S_STRIDE;
+        for (uint r = sg; r < R; r += 8u) {
+            uint rows[1] = {r};
+            float val[1];
+            RfmoeDot<PACKED, D, GROUP_D, 1u>::run(aw_e, as_e, xs, rows, lane, val);
+            if (lane == 0u) tg_z[r] = float(T(val[0]));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float zss = 0.0f;
+        for (uint i = tid; i < R; i += 256u) {
+            float zv = tg_z[i];
+            zss += zv * zv;
+        }
+        zss = simd_sum(zss);
+        if (lane == 0u) red[sg] = zss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float total = 0.0f;
+            for (uint j = 0u; j < 8u; ++j) total += red[j];
+            float raw_s = sqrt(total + 1e-12f);
+            float gate_e = float(T(max(raw_s - biases[e], 0.0f)));
+            bool act_e = gate_e >= theta[0];
+            gate_out[e] = T(gate_e);
+            raw_out[e] = T(raw_s);
+            active_out[e] = act_e;
+            tg_act = act_e ? 1u : 0u;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!tg_act) return;
+
+        float vz[EPT_R];
+        for (uint k = 0u; k < EPT_R; ++k) {
+            uint i = tid * EPT_R + k;
+            vz[k] = i < R ? tg_z[i] : 0.0f;
+        }
+        rfmoe_prep_from_reg<HADAMARD_Z, R, T>(vz, tg_z, tid, sg, lane);
+        for (uint i = tid; i < R; i += 256u) {
+            z_prep[ulong(e) * R + i] = tg_z[i];
+        }
+    """,
+)
+
+
+_RFMOE_M1_UP_BGATE = mx.fast.metal_kernel(
+    name="rfmoe_m1_up_bgate",
+    input_names=["x_prep", "z_prep", "b_w", "b_s", "u_w", "u_s", "active"],
+    output_names=["h_raw"],
+    header=_RFMOE_M1_HEADER,
+    source=r"""
+        uint e = threadgroup_position_in_grid.y;
+        if (!active[e]) return;
+
+        constexpr uint ROWS = 4u;
+        constexpr uint B_W_STRIDE = PACKED ? (R / 16u) : R;
+        constexpr uint B_S_STRIDE = PACKED ? (R / GROUP_R) : 1u;
+        constexpr uint U_W_STRIDE = PACKED ? (D / 16u) : D;
+        constexpr uint U_S_STRIDE = PACKED ? (D / GROUP_D) : 1u;
+
+        uint lane = thread_index_in_simdgroup;
+        uint sg = simdgroup_index_in_threadgroup;
+        uint tid = sg * 32u + lane;
+        uint o0 = (threadgroup_position_in_grid.x * 8u + sg) * ROWS;
+
+        threadgroup float xs[D];
+        threadgroup float zs[R];
+        for (uint i = tid; i < D; i += 256u) xs[i] = x_prep[i];
+        for (uint i = tid; i < R; i += 256u) zs[i] = z_prep[ulong(e) * R + i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint rows[ROWS];
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < ROWS; ++r) rows[r] = min(o0 + r, uint(EXP_DIM - 1u));
+
+        auto bw_e = b_w + ulong(e) * EXP_DIM * B_W_STRIDE;
+        auto bs_e = b_s + ulong(e) * EXP_DIM * B_S_STRIDE;
+        auto uw_e = u_w + ulong(e) * EXP_DIM * U_W_STRIDE;
+        auto us_e = u_s + ulong(e) * EXP_DIM * U_S_STRIDE;
+
+        float b_val[ROWS];
+        float u_val[ROWS];
+        RfmoeDot<PACKED, R, GROUP_R, ROWS>::run(bw_e, bs_e, zs, rows, lane, b_val);
+        RfmoeDot<PACKED, D, GROUP_D, ROWS>::run(uw_e, us_e, xs, rows, lane, u_val);
+
+        if (lane == 0u) {
+            #pragma clang loop unroll(full)
+            for (uint r = 0u; r < ROWS; ++r) {
+                uint o = o0 + r;
+                if (o < EXP_DIM) {
+                    float bv = float(T(b_val[r]));
+                    float g = float(T(1.0f / (1.0f + exp(-bv))));
+                    float uv = float(T(u_val[r]));
+                    h_raw[ulong(e) * EXP_DIM + o] = T(g * uv);
+                }
+            }
+        }
+    """,
+)
+
+
+_RFMOE_M1_MID = mx.fast.metal_kernel(
+    name="rfmoe_m1_mid",
+    input_names=["h_raw", "m_w", "m_s", "active"],
+    output_names=["m_raw"],
+    header=_RFMOE_M1_HEADER,
+    source=r"""
+        uint e = threadgroup_position_in_grid.y;
+        if (!active[e]) return;
+
+        constexpr uint ROWS = 4u;
+        constexpr uint EPT_H = (EXP_DIM + 255u) / 256u;
+        constexpr uint M_W_STRIDE = PACKED ? (EXP_DIM / 16u) : EXP_DIM;
+        constexpr uint M_S_STRIDE = PACKED ? (EXP_DIM / GROUP_H) : 1u;
+
+        uint lane = thread_index_in_simdgroup;
+        uint sg = simdgroup_index_in_threadgroup;
+        uint tid = sg * 32u + lane;
+        uint o0 = (threadgroup_position_in_grid.x * 8u + sg) * ROWS;
+
+        threadgroup float xs[EXP_DIM];
+        const device T *he = h_raw + ulong(e) * EXP_DIM;
+        float vh[EPT_H];
+        for (uint k = 0u; k < EPT_H; ++k) {
+            uint i = tid * EPT_H + k;
+            vh[k] = i < EXP_DIM ? float(he[i]) : 0.0f;
+        }
+        rfmoe_prep_from_reg<HADAMARD_H, EXP_DIM, T>(vh, xs, tid, sg, lane);
+
+        uint rows[ROWS];
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < ROWS; ++r) rows[r] = min(o0 + r, uint(EXP_DIM - 1u));
+
+        auto mw_e = m_w + ulong(e) * EXP_DIM * M_W_STRIDE;
+        auto ms_e = m_s + ulong(e) * EXP_DIM * M_S_STRIDE;
+
+        float m_val[ROWS];
+        RfmoeDot<PACKED, EXP_DIM, GROUP_H, ROWS>::run(mw_e, ms_e, xs, rows, lane, m_val);
+
+        if (lane == 0u) {
+            #pragma clang loop unroll(full)
+            for (uint r = 0u; r < ROWS; ++r) {
+                uint o = o0 + r;
+                if (o < EXP_DIM) {
+                    float mv = float(T(m_val[r]));
+                    m_raw[ulong(e) * EXP_DIM + o] = T(mv / (1.0f + exp(-mv)));
+                }
+            }
+        }
+    """,
+)
+
+
+_RFMOE_M1_DOWN_SUM = mx.fast.metal_kernel(
+    name="rfmoe_m1_down_sum",
+    input_names=["m_raw", "d_w", "d_s", "gate", "active"],
+    output_names=["out"],
+    header=_RFMOE_M1_HEADER,
+    source=r"""
+        constexpr uint ROWS = 4u;
+        constexpr uint EPT_H = (EXP_DIM + 255u) / 256u;
+        constexpr uint D_W_STRIDE = PACKED ? (EXP_DIM / 16u) : EXP_DIM;
+        constexpr uint D_S_STRIDE = PACKED ? (EXP_DIM / GROUP_H) : 1u;
+
+        uint lane = thread_index_in_simdgroup;
+        uint sg = simdgroup_index_in_threadgroup;
+        uint tid = sg * 32u + lane;
+        uint o0 = (threadgroup_position_in_grid.x * 8u + sg) * ROWS;
+
+        uint rows[ROWS];
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < ROWS; ++r) rows[r] = min(o0 + r, uint(D - 1u));
+
+        threadgroup float xs[EXP_DIM];
+        float total[ROWS];
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < ROWS; ++r) total[r] = 0.0f;
+
+        for (uint e = 0u; e < E; ++e) {
+            if (!active[e]) continue;
+            const device T *me = m_raw + ulong(e) * EXP_DIM;
+            float vm[EPT_H];
+            for (uint k = 0u; k < EPT_H; ++k) {
+                uint i = tid * EPT_H + k;
+                vm[k] = i < EXP_DIM ? float(me[i]) : 0.0f;
+            }
+            rfmoe_prep_from_reg<HADAMARD_M, EXP_DIM, T>(vm, xs, tid, sg, lane);
+
+            auto dw_e = d_w + ulong(e) * D * D_W_STRIDE;
+            auto ds_e = d_s + ulong(e) * D * D_S_STRIDE;
+            float d_val[ROWS];
+            RfmoeDot<PACKED, EXP_DIM, GROUP_H, ROWS>::run(dw_e, ds_e, xs, rows, lane, d_val);
+
+            float ge = float(gate[e]);
+            #pragma clang loop unroll(full)
+            for (uint r = 0u; r < ROWS; ++r) {
+                total[r] += float(T(ge * float(T(d_val[r]))));
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        if (lane == 0u) {
+            #pragma clang loop unroll(full)
+            for (uint r = 0u; r < ROWS; ++r) {
+                uint o = o0 + r;
+                if (o < D) out[o] = T(total[r]);
+            }
+        }
+    """,
+)
+
+
+@lru_cache(maxsize=64)
+def _theta_scalar(value: float) -> mx.array:
+    return mx.array([value], dtype=mx.float32)
+
+
+def rfmoe_m1_forward(
+    x: mx.array,
+    a_w: mx.array,
+    a_s: mx.array,
+    b_w: mx.array,
+    b_s: mx.array,
+    u_w: mx.array,
+    u_s: mx.array,
+    m_w: mx.array,
+    m_s: mx.array,
+    d_w: mx.array,
+    d_s: mx.array,
+    biases: mx.array,
+    theta: float,
+    *,
+    num_experts: int,
+    hidden_dim: int,
+    expert_dim: int,
+    rank: int,
+    packed: bool,
+    group_d: int,
+    group_r: int,
+    group_h: int,
+    norm_scores: bool,
+    hadamard_x: bool,
+    hadamard_z: bool,
+    hadamard_h: bool,
+    hadamard_m: bool,
+) -> tuple[mx.array, mx.array, mx.array, mx.array]:
+    """Fused 4-launch sparse early-exit RFMoE forward for single-token decode (M=1).
+
+    Returns ``(output [1, D], gate_stack [E, 1], hard_density [], raw_score [E, 1])``.
+    """
+    if max(hidden_dim, expert_dim, rank) > M1_PREP_MAX_DIM:
+        raise ValueError(f"rfmoe_m1_forward supports dims <= {M1_PREP_MAX_DIM}")
+    dtype = x.dtype
+    w_dtype = a_w.dtype
+    theta_arr = _theta_scalar(float(theta))
+
+    x_prep, z_prep, gate_stack, active, raw_score = _RFMOE_M1_SCORE(
+        inputs=[x, a_w, a_s, biases, theta_arr],
+        template=[
+            ("T", dtype),
+            ("WT", w_dtype),
+            ("PACKED", packed),
+            ("D", hidden_dim),
+            ("R", rank),
+            ("GROUP_D", group_d),
+            ("NORM_SCORES", norm_scores),
+            ("HADAMARD_X", hadamard_x),
+            ("HADAMARD_Z", hadamard_z),
+        ],
+        grid=(256, num_experts, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[
+            (hidden_dim,),
+            (num_experts, rank),
+            (num_experts, 1),
+            (num_experts, 1),
+            (num_experts, 1),
+        ],
+        output_dtypes=[mx.float32, mx.float32, dtype, mx.bool_, dtype],
+    )
+
+    h_tiles = (expert_dim + 31) // 32
+    h_raw = _RFMOE_M1_UP_BGATE(
+        inputs=[x_prep, z_prep, b_w, b_s, u_w, u_s, active],
+        template=[
+            ("T", dtype),
+            ("WT", w_dtype),
+            ("PACKED", packed),
+            ("D", hidden_dim),
+            ("R", rank),
+            ("EXP_DIM", expert_dim),
+            ("GROUP_D", group_d),
+            ("GROUP_R", group_r),
+        ],
+        grid=(256 * h_tiles, num_experts, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(num_experts, expert_dim)],
+        output_dtypes=[dtype],
+    )[0]
+
+    m_raw = _RFMOE_M1_MID(
+        inputs=[h_raw, m_w, m_s, active],
+        template=[
+            ("T", dtype),
+            ("WT", w_dtype),
+            ("PACKED", packed),
+            ("EXP_DIM", expert_dim),
+            ("GROUP_H", group_h),
+            ("HADAMARD_H", hadamard_h),
+        ],
+        grid=(256 * h_tiles, num_experts, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(num_experts, expert_dim)],
+        output_dtypes=[dtype],
+    )[0]
+
+    d_tiles = (hidden_dim + 31) // 32
+    out = _RFMOE_M1_DOWN_SUM(
+        inputs=[m_raw, d_w, d_s, gate_stack, active],
+        template=[
+            ("T", dtype),
+            ("WT", w_dtype),
+            ("PACKED", packed),
+            ("E", num_experts),
+            ("D", hidden_dim),
+            ("EXP_DIM", expert_dim),
+            ("GROUP_H", group_h),
+            ("HADAMARD_M", hadamard_m),
+        ],
+        grid=(256 * d_tiles, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(1, hidden_dim)],
+        output_dtypes=[dtype],
+    )[0]
+
+    return out, gate_stack, mx.mean(active), raw_score

@@ -21,7 +21,7 @@ from mlx_decode_kernels import (
     path_decode_step_m1,
 )
 from mlx_path_kernel import path_triangular_solve, reference_triangular_solve
-from mlx_rfmoe_kernel import compact_routes, compacted_grouped_linear, routed_grouped_linear
+from mlx_rfmoe_kernel import compact_routes, compacted_grouped_linear, rfmoe_m1_forward, routed_grouped_linear
 from mlx_ternary_kernel import (
     M1_PREP_MAX_DIM,
     pack_ternary_weight,
@@ -880,6 +880,9 @@ class MLXRFMoE(nn.Module):
         self.last_density = mx.array(0.0)
         self.last_score_mean = mx.array(1.0)
         self._pin_generation = 0
+        self._pinned_rfmoe_packed = None
+        self._pinned_rfmoe_dense = None
+        self._pinned_rfmoe_dtype = None
         self.freeze(
             keys=[
                 "usage_ema",
@@ -909,7 +912,7 @@ class MLXRFMoE(nn.Module):
         self.last_gate = mx.concatenate(
             [self.last_gate, mx.zeros((1, int(self.last_gate.shape[1])), dtype=self.last_gate.dtype)], axis=0
         )
-        self._pin_generation += 1
+        self.clear_pinned_stacked_weights()
         self.freeze(
             keys=[
                 "usage_ema",
@@ -1118,7 +1121,118 @@ class MLXRFMoE(nn.Module):
         output = mx.sum(gate_stack[..., None] * contribution, axis=0)
         return output.reshape(x.shape), gate_stack, mx.mean(active), raw_score
 
+    def pin_stacked_weights(self, dtype, *, prefer_packed: bool = True) -> list[mx.array]:
+        """Pre-stack per-expert pinned weights for M=1 sparse early-exit decode."""
+        self.clear_pinned_stacked_weights()
+        if not mx.metal.is_available():
+            return []
+        hidden = self._config.hidden_size
+        if max(hidden, self._expert_dim, self._rank) > M1_PREP_MAX_DIM:
+            return []
+        groups = [
+            [exp.a_gate for exp in self.experts],
+            [exp.b_gate for exp in self.experts],
+            [exp.w_up for exp in self.experts],
+            [exp.w_mid for exp in self.experts],
+            [exp.w_down for exp in self.experts],
+        ]
+        all_packed = (
+            prefer_packed
+            and all(layer._pinned_packed is not None for grp in groups for layer in grp)
+        )
+        if all_packed:
+            packed_list = []
+            scales_list = []
+            group_sizes = []
+            for grp in groups:
+                packed_list.append(mx.stack([layer._pinned_packed[0] for layer in grp]))
+                scales_list.append(mx.stack([layer._pinned_packed[1].astype(dtype) for layer in grp]))
+                group_sizes.append(int(grp[0]._pinned_packed[2]))
+            self._pinned_rfmoe_packed = (
+                tuple(packed_list),
+                tuple(scales_list),
+                (group_sizes[0], group_sizes[1], group_sizes[3]),
+            )
+            self._pinned_rfmoe_dtype = dtype
+            self._pin_generation += 1
+            return [*packed_list, *scales_list]
+
+        dense_list = []
+        for grp in groups:
+            if all(layer._pinned_dense is not None and layer._pinned_dense.dtype == dtype for layer in grp):
+                w = mx.stack([layer._pinned_dense for layer in grp])
+            else:
+                w = grp[0].effective_weight(dtype, mx.stack([layer.weight for layer in grp]))
+            dense_list.append(w)
+        dummy_scale = mx.zeros((1,), dtype=dtype)
+        self._pinned_rfmoe_dense = (tuple(dense_list), dummy_scale)
+        self._pinned_rfmoe_dtype = dtype
+        self._pin_generation += 1
+        return [*dense_list, dummy_scale]
+
+    def clear_pinned_stacked_weights(self) -> None:
+        self._pinned_rfmoe_packed = None
+        self._pinned_rfmoe_dense = None
+        self._pinned_rfmoe_dtype = None
+        self._pin_generation += 1
+
+    def _can_fused_m1(self, x: mx.array) -> bool:
+        return (
+            not self.training
+            and self.backend in ("metal", "hybrid")
+            and x.size == x.shape[-1]
+            and self._pinned_rfmoe_dtype is not None
+            and x.dtype == self._pinned_rfmoe_dtype
+            and (self._pinned_rfmoe_packed is not None or self._pinned_rfmoe_dense is not None)
+        )
+
+    def _fused_m1_forward(self, x: mx.array):
+        flat = x.reshape(1, x.shape[-1])
+        biases = mx.concatenate([exp.bias.astype(mx.float32) for exp in self.experts], axis=0)
+        exp0 = self.experts[0]
+        if self._pinned_rfmoe_packed is not None:
+            ws, ss, (gd, gr, gh) = self._pinned_rfmoe_packed
+            packed = True
+        else:
+            ws, dummy_s = self._pinned_rfmoe_dense
+            ss = (dummy_s, dummy_s, dummy_s, dummy_s, dummy_s)
+            gd = gr = gh = 1
+            packed = False
+        out, gate_stack, hard_density, raw_score = rfmoe_m1_forward(
+            flat,
+            ws[0], ss[0],
+            ws[1], ss[1],
+            ws[2], ss[2],
+            ws[3], ss[3],
+            ws[4], ss[4],
+            biases,
+            float(self.theta),
+            num_experts=len(self.experts),
+            hidden_dim=self._config.hidden_size,
+            expert_dim=self._expert_dim,
+            rank=self._rank,
+            packed=packed,
+            group_d=gd,
+            group_r=gr,
+            group_h=gh,
+            norm_scores=self.norm_scores,
+            hadamard_x=exp0.a_gate.uses_hadamard,
+            hadamard_z=exp0.b_gate.uses_hadamard,
+            hadamard_h=exp0.w_mid.uses_hadamard,
+            hadamard_m=exp0.w_down.uses_hadamard,
+        )
+        return out.reshape(x.shape), gate_stack, hard_density, raw_score
+
     def forward_arrays(self, x: mx.array):
+        if self._can_fused_m1(x):
+            cache = _effective_weight_cache.get()
+            if not _in_compiled_decode.get() and cache is not None:
+                bias_sig = tuple(id(exp.bias) for exp in self.experts)
+                key = (("rfmoe_m1_fused", id(self), self._pin_generation, float(self.theta), bias_sig), str(x.dtype))
+                if key not in cache:
+                    cache[key] = mx.compile(self._fused_m1_forward)
+                return cache[key](x)
+            return self._fused_m1_forward(x)
         if self.backend == "metal":
             return self._metal_forward_arrays(x)
         if self.backend == "hybrid":
@@ -2983,12 +3097,15 @@ class MLXBitNet(nn.Module):
             ]
             if pinned or packed:
                 mx.eval(*(pinned + packed))
+            stacked_rfmoe: list[mx.array] = []
             for _, module in self.named_modules():
                 if isinstance(module, MLXPaTHAttention):
                     module.pin_merged_projection()
                     module.pin_decode_head_weights()
                 elif isinstance(module, MLXRFMoE):
-                    module._pin_generation += 1
+                    stacked_rfmoe.extend(module.pin_stacked_weights(dtype, prefer_packed=prefer_packed))
+            if stacked_rfmoe:
+                mx.eval(*stacked_rfmoe)
         finally:
             _recurrent_quantized_matmul.reset(token)
 
@@ -3001,7 +3118,7 @@ class MLXBitNet(nn.Module):
                 module._merged_projection = None
                 module._decode_head_pack = None
             elif isinstance(module, MLXRFMoE):
-                module._pin_generation += 1
+                module.clear_pinned_stacked_weights()
 
         self.apply_to_modules(clear)
 

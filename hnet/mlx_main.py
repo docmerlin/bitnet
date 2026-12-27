@@ -614,11 +614,21 @@ class MLXBitNetMainNetwork(nn.Module):
             self.last_skipped_loops += int(skip_n)
         return self.output_norm(hidden), cache
 
-    def pin_inference_weights(self) -> None:
+    def pin_inference_weights(self, *, prefer_packed: bool | None = None) -> None:
         if hasattr(self.backbone, "pin_inference_weights"):
-            self.backbone.pin_inference_weights()
+            if prefer_packed is None:
+                self.backbone.pin_inference_weights()
+            else:
+                if prefer_packed and hasattr(self.backbone, "recurrent_quantized_matmul"):
+                    if not hasattr(self, "_saved_rqm"):
+                        self._saved_rqm = self.backbone.recurrent_quantized_matmul
+                    self.backbone.recurrent_quantized_matmul = True
+                self.backbone.pin_inference_weights(prefer_packed=prefer_packed)
 
     def clear_pinned_inference_weights(self) -> None:
+        if hasattr(self, "_saved_rqm") and hasattr(self.backbone, "recurrent_quantized_matmul"):
+            self.backbone.recurrent_quantized_matmul = self._saved_rqm
+            delattr(self, "_saved_rqm")
         if hasattr(self.backbone, "clear_pinned_inference_weights"):
             self.backbone.clear_pinned_inference_weights()
         else:

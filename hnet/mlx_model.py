@@ -1498,7 +1498,10 @@ class MLXTernaryHNetModel(nn.Module):
             mx.eval(*to_eval)
         inner = self.inner_main_network
         if hasattr(inner, "pin_inference_weights"):
-            inner.pin_inference_weights()
+            try:
+                inner.pin_inference_weights(prefer_packed=prefer_packed)
+            except TypeError:
+                inner.pin_inference_weights()
         self._invalidate_compiled_decode()
 
     def clear_pinned_inference_weights(self) -> None:
