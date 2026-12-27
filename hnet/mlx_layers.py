@@ -195,6 +195,11 @@ class MLXTernaryMamba2Block(nn.Module):
         - ``b_ssm``, ``c_ssm``: ``[B, L, N]`` (shared across heads, ``n_groups=1``)
         - ``dt``: ``[B, L, H]``
         """
+        if mlx_kernels.enabled():
+            return mlx_kernels.mamba_ssd(
+                x_ssm, b_ssm, c_ssm, dt, self.A_log, self.D, self.chunk_size,
+                return_state=return_state,
+            )
         batch_size, seq_len, num_heads, head_dim = x_ssm.shape
         d_state = self.d_state
         q = min(self.chunk_size, max(seq_len, 1))
@@ -281,8 +286,14 @@ class MLXTernaryMamba2Block(nn.Module):
             mask_f = attention_mask.astype(xbc.dtype)[..., None]
             xbc = xbc * mask_f
 
-        xbc_conv, conv_state = self._causal_depthwise_conv(xbc)
-        xbc_act = nn.silu(xbc_conv)
+        if mlx_kernels.enabled() and self.d_conv > 1:
+            act = mlx_kernels.causal_conv1d_silu(
+                xbc, self.conv_weight, self.conv_bias, return_state=return_state,
+            )
+            xbc_act, conv_state = act if return_state else (act, None)
+        else:
+            xbc_conv, conv_state = self._causal_depthwise_conv(xbc)
+            xbc_act = nn.silu(xbc_conv)
         x_ssm = xbc_act[..., : self.d_inner].reshape(batch_size, seq_len, self.num_heads, self.head_dim)
         b_ssm = xbc_act[..., self.d_inner : self.d_inner + self.d_state]
         c_ssm = xbc_act[..., self.d_inner + self.d_state :]
@@ -355,27 +366,23 @@ class MLXTernaryMamba2Block(nn.Module):
             and proj_all.dtype == self.conv_weight.dtype == self.conv_bias.dtype == state.conv_state.dtype
             and state.ssm_state.dtype == mx.float32
         )
-        update = mlx_kernels.mamba_step if use_metal else mlx_kernels.reference_mamba_step
-
-        cur_conv = state.conv_state
-        cur_ssm = state.ssm_state
-        ys: list[mx.array] = []
-        snaps: list[MLXMamba2State] = []
-        for t in range(steps):
-            y_t, cur_conv, cur_ssm = update(
-                proj_all[:, t : t + 1, :],
-                cur_conv,
-                cur_ssm,
-                self.conv_weight,
-                self.conv_bias,
-                self.dt_bias,
-                self.A_log,
-                self.D,
+        params = (self.conv_weight, self.conv_bias, self.dt_bias, self.A_log, self.D)
+        if use_metal:
+            ys, histories, states = mlx_kernels.mamba_extend_snapshots(
+                proj_all, state.conv_state, state.ssm_state, *params,
             )
-            ys.append(y_t.astype(x_chunk.dtype))
-            snaps.append(MLXMamba2State(conv_state=cur_conv, ssm_state=cur_ssm))
-
-        y_all = mx.stack(ys, axis=1)  # [B, S, d_inner]
+            y_all = ys.astype(x_chunk.dtype)
+            snaps = [MLXMamba2State(histories[t], states[t]) for t in range(steps)]
+        else:
+            cur_conv, cur_ssm = state.conv_state, state.ssm_state
+            outputs, snaps = [], []
+            for t in range(steps):
+                y_t, cur_conv, cur_ssm = mlx_kernels.reference_mamba_step(
+                    proj_all[:, t:t + 1], cur_conv, cur_ssm, *params,
+                )
+                outputs.append(y_t.astype(x_chunk.dtype))
+                snaps.append(MLXMamba2State(cur_conv, cur_ssm))
+            y_all = mx.stack(outputs, axis=1)
         y_all = self.out_norm(y_all * nn.silu(z_all))
         out = x_chunk + self.out_proj(y_all)
         return out, snaps
