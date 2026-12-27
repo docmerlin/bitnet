@@ -32,8 +32,10 @@ from hnet.mlx_layers import (
     MLXCoreByteEngram,
     MLXDeChunkLayer,
     MLXMamba2State,
+    MLXMamba3State,
     MLXRoutingModule,
     MLXTernaryMamba2Block,
+    MLXTernaryMamba3Block,
     mlx_ratio_loss,
     mlx_ste_ones,
 )
@@ -79,8 +81,8 @@ class MLXMainCache:
 class MLXStageCache:
     """Recursive streaming state for one :class:`MLXHNetStage`."""
 
-    enc_states: list[MLXMamba2State | tuple[mx.array, mx.array]]
-    dec_states: list[MLXMamba2State | tuple[mx.array, mx.array]]
+    enc_states: list[MLXMamba2State | MLXMamba3State | tuple[mx.array, mx.array]]
+    dec_states: list[MLXMamba2State | MLXMamba3State | tuple[mx.array, mx.array]]
     prev_q: mx.array | None          # [B, 1, D_s] normalized last router query
     ema_state: mx.array | None       # [B, 1, D_s] last smoothed chunk output
     main_cache: MLXStageCache | MLXMainCache
@@ -108,6 +110,8 @@ class _MLXIsotropicStack(nn.Module):
         self.mixer = config.mixer
         if config.mixer == "mamba2":
             self.blocks = [MLXTernaryMamba2Block(dim, config=config) for _ in range(num_layers)]
+        elif config.mixer == "mamba3":
+            self.blocks = [MLXTernaryMamba3Block(dim, config=config) for _ in range(num_layers)]
         else:
             self.blocks = [
                 MLXTransformerBlock(
@@ -139,7 +143,7 @@ class _MLXIsotropicStack(nn.Module):
         hidden = x_step
         next_states: list = []
         for block, state in zip(self.blocks, states):
-            if self.mixer == "mamba2":
+            if self.mixer in ("mamba2", "mamba3"):
                 hidden, next_state = block.step(hidden, state)
             else:
                 hidden, next_state = block.extend(hidden, state, offset=offset)
@@ -155,9 +159,9 @@ class _MLXIsotropicStack(nn.Module):
     ) -> tuple[mx.array, list[list]]:
         """Extend stack by ``S`` steps and return per-position state snapshots."""
         steps = x_chunk.shape[1]
-        if self.mixer == "mamba2":
+        if self.mixer in ("mamba2", "mamba3"):
             hidden = x_chunk
-            per_layer_snaps: list[list[MLXMamba2State]] = []
+            per_layer_snaps: list[list] = []
             for block, state in zip(self.blocks, states):
                 hidden, layer_snaps = block.extend_with_snapshots(hidden, state)
                 per_layer_snaps.append(layer_snaps)
@@ -314,23 +318,39 @@ class MLXHNetStage(nn.Module):
         self._compiled_enc_route = None
         self._compiled_dec = None
 
-    @staticmethod
-    def _flatten_mamba_states(states: list[MLXMamba2State]) -> list[mx.array]:
+    @property
+    def _mamba_state_arity(self) -> int:
+        return 4 if self.encoder.mixer == "mamba3" else 2
+
+    def _flatten_mamba_states(self, states: list) -> list[mx.array]:
         flat: list[mx.array] = []
-        for st in states:
-            flat.append(st.conv_state)
-            flat.append(st.ssm_state)
+        if self.encoder.mixer == "mamba3":
+            for st in states:
+                flat.extend((st.ssm_state, st.prev_x, st.prev_b, st.phase))
+        else:
+            for st in states:
+                flat.append(st.conv_state)
+                flat.append(st.ssm_state)
         return flat
 
-    @staticmethod
-    def _unflatten_mamba_states(flat: list[mx.array]) -> list[MLXMamba2State]:
+    def _unflatten_mamba_states(self, flat: list[mx.array]) -> list:
+        if self.encoder.mixer == "mamba3":
+            return [
+                MLXMamba3State(
+                    ssm_state=flat[4 * i],
+                    prev_x=flat[4 * i + 1],
+                    prev_b=flat[4 * i + 2],
+                    phase=flat[4 * i + 3],
+                )
+                for i in range(len(flat) // 4)
+            ]
         return [
             MLXMamba2State(conv_state=flat[2 * i], ssm_state=flat[2 * i + 1])
             for i in range(len(flat) // 2)
         ]
 
     def enable_compiled_decode(self) -> None:
-        self._compiled_decode = self.encoder.mixer == "mamba2"
+        self._compiled_decode = self.encoder.mixer in ("mamba2", "mamba3")
         self._compiled_enc_route = None
         self._compiled_dec = None
         if isinstance(self.main_network, MLXHNetStage):
@@ -767,7 +787,7 @@ class MLXTernaryHNetModel(nn.Module):
         """Enable compiled streaming decode for outer Mamba-2 stages and main network."""
         if self._compiled_decode:
             return
-        self._compiled_decode = self.config.mixer == "mamba2"
+        self._compiled_decode = self.config.mixer in ("mamba2", "mamba3")
         self._compiled_top_enc_route = None
         self._compiled_top_dec_head = None
         self._compiled_ext_enc_route = {}
@@ -1268,7 +1288,7 @@ class MLXTernaryHNetModel(nn.Module):
         stage0 = self.backbone
         use_comp = self._compiled_decode and stage0._compiled_decode and cache.prev_q is not None
         if use_comp:
-            n_enc_arr = 2 * len(cache.enc_states)
+            n_enc_arr = stage0._mamba_state_arity * len(cache.enc_states)
             if self._history_len > 0:
                 res = self._get_compiled_ext_enc_route(steps)(
                     tokens,
@@ -1404,7 +1424,7 @@ class MLXTernaryHNetModel(nn.Module):
         ema_all = mx.concatenate(ema_list, axis=1)
         rel_offsets = mx.array([rel_off_list], dtype=mx.int32)
         if use_comp:
-            n_dec_arr = 2 * len(cache.dec_states)
+            n_dec_arr = stage0._mamba_state_arity * len(cache.dec_states)
             dres = self._get_compiled_ext_dec_head(steps)(
                 enc, ema_all, rel_offsets, *stage0._flatten_mamba_states(cache.dec_states)
             )

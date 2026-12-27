@@ -942,7 +942,7 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--capacity-anneal-factor", type=float, default=None)
     parser.add_argument("--capacity-anneal-after", type=float, default=0.25)
     parser.add_argument("--capacity-buckets", type=float, nargs="+", default=None)
-    parser.add_argument("--mixer", choices=("mamba2", "transformer"), default="mamba2")
+    parser.add_argument("--mixer", choices=("mamba2", "mamba3", "transformer"), default="mamba2")
     parser.add_argument("--dtype", choices=("bfloat16", "float16", "float32"), default="bfloat16")
     parser.add_argument("--mud-eight-bit", action="store_true")
     parser.add_argument("--mud-momentum-start", type=float, default=0.85)

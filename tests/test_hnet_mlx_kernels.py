@@ -9,6 +9,7 @@ from hnet import mlx_kernels
 from hnet.config import TernaryHNetConfig
 from hnet.mlx_layers import (
     MLXTernaryMamba2Block,
+    MLXTernaryMamba3Block,
     parallel_linear_recurrence,
     reference_linear_recurrence,
 )
@@ -279,3 +280,84 @@ def test_compiled_extend_every_snapshot(monkeypatch, dtype, steps, n, k):
     monkeypatch.setattr(mlx_kernels, "USE_METAL", False)
     for fast, ref in zip(actual, extend(suffix), strict=True):
         _check(fast, ref)
+
+
+def _block3(state_size=8):
+    cfg = TernaryHNetConfig(
+        stage_dims=(32, 64), mixer="mamba3", mamba_d_state=state_size,
+        mamba_head_dim=16, mamba_chunk_size=8,
+    )
+    return MLXTernaryMamba3Block(32, config=cfg)
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize("length,p,n,q", [
+    (1, 3, 6, 8), (35, 13, 8, 11), (19, 16, 8, 8), (64, 64, 32, 64),
+])
+def test_mamba3_block_forward_vjp_and_mask_parity(monkeypatch, dtype, length, p, n, q):
+    mx.random.seed(131)
+    dim = 2 * p
+    cfg = TernaryHNetConfig(
+        stage_dims=(dim, max(64, ((dim + 15) // 16) * 16)), mixer="mamba3", mamba_d_state=n,
+        mamba_head_dim=p, mamba_chunk_size=q,
+    )
+    block = MLXTernaryMamba3Block(dim, config=cfg)
+    block.set_dtype(dtype)
+    x = (mx.random.normal((2, length, dim)) * 0.25).astype(dtype)
+    mask = mx.random.uniform(shape=(2, length)) > 0.25
+    g = (mx.random.normal(x.shape) * 0.05).astype(dtype)
+    mx.eval(x, mask, g, block.parameters())
+
+    def run(use_metal):
+        monkeypatch.setattr(mlx_kernels, "USE_METAL", use_metal)
+        vg = nn.value_and_grad(block, lambda inp: mx.sum(block(inp, attention_mask=mask).astype(mx.float32) * g.astype(mx.float32)))
+        fn = mx.compile(lambda inp: vg(inp), inputs=block.state, outputs=block.state)
+        val, grads = fn(x)
+        out = block(x, attention_mask=mask)
+        mx.eval(val, out, grads)
+        return out, val, dict(tree_flatten(grads))
+
+    out_m, val_m, grads_m = run(True)
+    out_r, val_r, grads_r = run(False)
+    rtol = {mx.bfloat16: 0.025, mx.float16: 0.005, mx.float32: 1e-4}[dtype]
+    atol = {mx.bfloat16: 3e-2, mx.float16: 3e-3, mx.float32: 1e-4}[dtype]
+    assert mx.allclose(out_m.astype(mx.float32), out_r.astype(mx.float32), rtol=rtol, atol=atol).item()
+    assert abs(float(val_m.item()) - float(val_r.item())) < atol * 10
+    assert grads_m.keys() == grads_r.keys()
+    for name in grads_m:
+        assert mx.allclose(
+            grads_m[name].astype(mx.float32), grads_r[name].astype(mx.float32), rtol=rtol, atol=atol
+        ).item(), f"Mamba-3 Metal grad mismatch on {name} ({dtype})"
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize("steps,n", [(1, 8), (4, 32), (6, 10)])
+def test_mamba3_compiled_extend_and_step_snapshots(monkeypatch, dtype, steps, n):
+    mx.random.seed(149)
+    block = _block3(n)
+    block.set_dtype(dtype)
+    x = (mx.random.normal((2, 11 + steps, 32)) * 0.25).astype(dtype)
+    prefix, suffix = x[:, :11], x[:, 11:]
+    _, initial = block.prefill(prefix)
+    mx.eval(initial.ssm_state, initial.prev_x, initial.prev_b, initial.phase, block.parameters())
+
+    def extend(inp):
+        out, snaps = block.extend_with_snapshots(inp, initial)
+        return [out, *[v for s in snaps for v in (s.ssm_state, s.prev_x, s.prev_b, s.phase)]]
+
+    actual = mx.compile(extend)(suffix)
+    cache = initial
+    ys = []
+    for t in range(steps):
+        y, cache = block.step(suffix[:, t : t + 1], cache)
+        ys.append(y)
+        for offset, ref_arr in enumerate((cache.ssm_state, cache.prev_x, cache.prev_b, cache.phase)):
+            assert mx.array_equal(actual[1 + 4 * t + offset], ref_arr).item()
+    _check(actual[0], mx.concatenate(ys, axis=1))
+
+    monkeypatch.setattr(mlx_kernels, "USE_METAL", False)
+    rtol = {mx.bfloat16: 0.02, mx.float16: 0.005, mx.float32: 1e-4}[dtype]
+    atol = {mx.bfloat16: 2e-2, mx.float16: 2e-3, mx.float32: 1e-4}[dtype]
+    for fast, ref in zip(actual, extend(suffix), strict=True):
+        assert fast.shape == ref.shape and fast.dtype == ref.dtype
+        assert mx.allclose(fast.astype(mx.float32), ref.astype(mx.float32), rtol=rtol, atol=atol).item()

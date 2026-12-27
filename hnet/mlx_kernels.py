@@ -609,7 +609,10 @@ _SSD_OUTPUT = mx.fast.metal_kernel(
                     uint col = a+c+v;
                     uint hi = REV ? col : row;
                     uint lo = REV ? row : col;
-                    float decay = hi < length && hi >= lo ? exp(CS[hi] - CS[lo]) : 0;
+                    // Mamba-3's second tap belongs only to *later* rows.
+                    // Exclude the diagonal in all four contractions.
+                    float decay = hi < length && (TRAP ? hi > lo : hi >= lo)
+                        ? exp(CS[hi] - CS[lo]) : 0;
                     score[i][j].thread_elements()[v] *= decay;
                 }
             }
@@ -705,13 +708,13 @@ _SSD_OUTPUT = mx.fast.metal_kernel(
                         float g = float(G[idx]);
                         dot += val * float(X[idx]);
                         dskip += g * float(X[idx]);
-                        // The reference casts X to float separately for the
-                        // recurrence and skip. Round both adjoints before adding.
-                        T dx = T(val * float(DT[ulong(t)*H]));
-                        T direct = T(g * float(skip[h]));
-                        out[token*stride + h*P + idx] = dx + direct;
+                        float dx = val * float(DT[ulong(t)*H]);
+                        float direct = g * float(skip[TRAP ? (token+t)*H+h : h]);
+                        // Mamba-3 shares one cast of X across both paths.
+                        out[token*stride + h*P + idx] = TRAP ? T(dx + direct) : T(dx) + T(direct);
                     } else {
-                        out[token*stride + h*P + idx] = T(val + float(X[idx]) * float(skip[h]));
+                        float diag = skip[TRAP ? (token+t)*H+h : h];
+                        out[token*stride + h*P + idx] = T(val + float(X[idx]) * diag);
                     }
                 }
         }
@@ -751,6 +754,7 @@ def _ssd_dispatch(x, bc, dt, cs, *, back=False, mode=None, extra=()):
         template.extend([("MODE", mode), ("T", mx.float32 if mode >= 2 else x.dtype)])
         rows, cols = q, n if mode >= 2 else p
         c, skip, state, dy = extra
+        template.append(("TRAP", skip.ndim == 3))
         inputs = [x, bc, c, dt, cs, skip, state, dy]
         shapes = [(batch, length, heads, cols)]
         dtypes = [mx.float32 if mode >= 2 else x.dtype]
@@ -801,7 +805,10 @@ def _ssd_vjp(primals, cotangents, output):
     dcs = positive.sum(-1) - negative.sum(-1)
     dcs = dcs + mx.where(mx.arange(q) == q-1, boundary.sum(-1, keepdims=True), 0.0)
     ddt = scalar[..., 0].sum(-1).reshape(batch, heads, -1)[:, :, :x.shape[1]]
-    dskip = scalar[..., 1].sum(axis=(0, 2, 3, 4))
+    if skip.ndim == 3:
+        dskip = scalar[..., 1].sum(-1).reshape(batch, heads, -1)[:, :, :x.shape[1]].transpose(0, 2, 1)
+    else:
+        dskip = scalar[..., 1].sum(axis=(0, 2, 3, 4))
     return (dx, db.sum(2).astype(b.dtype), dc.sum(2).astype(c.dtype),
             ddt.transpose(0, 2, 1), dcs, dskip)
 
@@ -816,12 +823,229 @@ def mamba_ssd(x, b, c, dt, a_log, skip, chunk_size, *, return_state=False):
     if not length:
         state = mx.zeros((batch, heads, p, b.shape[-1])) if return_state else None
         return x, state
-    q = min(chunk_size, length)
     dt = dt.astype(mx.float32)
+    cs = _chunk_log_decay(dt, a_log, chunk_size)
+    y, states = _ssd(x, b, c, dt, cs, skip.astype(mx.float32))
+    return y, states[:, :, -1] if return_state else None
+
+
+def mamba3_ssd(x, b, c, dt, w_eff, a_log, diag_skip, chunk_size, *, return_state=False):
+    """Chunked Mamba-3 trapezoidal SSD with strictly lower-triangular intra-chunk mask.
+
+    ``dt`` controls the exponential decay ``cs = cumsum(-exp(a_log) * dt)``,
+    ``w_eff`` weights off-diagonal state inputs ``gamma[s] + (1 - lam[s+1]) * dt[s+1]``,
+    and ``diag_skip`` ``[B, L, H]`` supplies ``gamma[t] * <b[t], c[t]> + D`` directly
+    in the output epilogue so row ``t`` never touches ``t + 1`` (exact BF16 causality).
+    """
+    batch, length, heads, p = x.shape
+    if (b.shape != c.shape or b.shape[:2] != (batch, length) or b.ndim != 3
+            or dt.shape != x.shape[:3] or w_eff.shape != x.shape[:3]
+            or diag_skip.shape != x.shape[:3] or a_log.shape != (heads,)
+            or chunk_size < 1):
+        raise ValueError("Incompatible Mamba-3 SSD inputs")
+    if not length:
+        state = mx.zeros((batch, heads, p, b.shape[-1])) if return_state else None
+        return x, state
+    dt_f = dt.astype(mx.float32)
+    cs = _chunk_log_decay(dt_f, a_log, chunk_size)
+    y, states = _ssd(x, b, c, w_eff.astype(mx.float32), cs, diag_skip.astype(mx.float32))
+    return y, states[:, :, -1] if return_state else None
+
+
+def _chunk_log_decay(dt, a_log, chunk_size):
+    batch, length, heads = dt.shape
+    q = min(chunk_size, length)
     da = (dt * -mx.exp(a_log.astype(mx.float32))).transpose(0, 2, 1)
     if length % q:
         da = mx.pad(da, [(0, 0), (0, 0), (0, q - length % q)])
-    # MLX supplies the reverse cumulative sum and chain rule to dt and A_log.
-    cs = mx.cumsum(da.reshape(batch, heads, -1, q), axis=-1)
-    y, states = _ssd(x, b, c, dt, cs, skip.astype(mx.float32))
-    return y, states[:, :, -1] if return_state else None
+    # Materialize contiguous [B, H, K, Q] before last-axis cumsum: MLX 0.32's
+    # strided GPU scan reads garbage when a transposed view has odd chunk size Q.
+    return mx.cumsum(mx.contiguous(da.reshape(batch, heads, -1, q)), axis=-1)
+
+
+_MAMBA3_HEADER = r"""
+template <typename U>
+inline U sigmoid3(U v) {
+    auto s = 1 / (1 + metal::exp(metal::abs(v)));
+    return U(v < 0 ? s : 1 - s);
+}
+
+inline float softplus3(float v) {
+    return max(v, 0.0f) + log1p(exp(-abs(v)));
+}
+
+template <int Size, typename U>
+inline float inv_rms(const device U* a, uint lane) {
+    float sum = 0;
+    for (uint n = lane; n < Size; n += 32)
+        sum += float(a[n]) * float(a[n]);
+    return rsqrt(simd_sum(sum) / float(Size) + 1.1920928955078125e-7f);
+}
+
+template <typename U>
+inline float norm_bias(U v, float inv, U weight, U bias) {
+    // MLX rounds the normalized value before applying the learned weight.
+    volatile U scaled = U(float(v) * inv) * weight;
+    return float(U(scaled + bias));
+}
+
+inline float2 rotate3(float re, float im, float co, float si) {
+    return float2(re * co + im * si, im * co - re * si);
+}
+"""
+
+_MAMBA3_PARAMS = ["bw", "cw", "bb", "cb", "dt_bias", "lam_bias", "a_log", "skip"]
+
+_MAMBA3_STEP = mx.fast.metal_kernel(
+    name="bitloom_mamba3_step",
+    input_names=["proj", "state", "prev_x", "prev_b", "phase", *_MAMBA3_PARAMS],
+    output_names=["y", "states", "xs", "bs", "phases"],
+    header=_MAMBA3_HEADER,
+    source=r"""
+    constexpr ulong I = ulong(H)*P, K = N/2, R = 2*I + 2*N + 2*H + K;
+    ulong batch = threadgroup_position_in_grid.y;
+    ulong first = ulong(threadgroup_position_in_grid.x)*8;
+    uint group = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+    ulong channel = first + group;
+    threadgroup float b[2][N], c[N], dt[H], lam[H];
+    float row[(N+31)/32], last_x = 0;
+    if (channel < I) {
+        last_x = prev_x[batch*I + channel];
+        for (uint n = lane; n < N; n += 32)
+            row[n/32] = state[(batch*I + channel)*N + n];
+    }
+    // Ping-pong B so the previous tap stays live through the update.
+    if (group == 0)
+        for (uint n = lane; n < N; n += 32) b[0][n] = prev_b[batch*N+n];
+    float angle[(K+31)/32];
+    if (group == 0)
+        for (uint n = lane; n < K; n += 32) angle[n/32] = phase[batch*K+n];
+
+    for (ulong t = 0; t < S; ++t) {
+        if (t) threadgroup_barrier(mem_flags::mem_threadgroup);
+        ulong snap = t*ulong(proj_shape[0]) + batch;
+        ulong token = batch*S+t;
+        auto a = proj + token*R + 2*I;
+        if (group == 0) {
+            float total = 0;
+            for (uint h = lane; h < H; h += 32) {
+                float d = softplus3(float(a[2*N+h]) + float(dt_bias[h]));
+                total += d;
+                dt[h] = d;
+                lam[h] = sigmoid3(float(a[2*N+H+h]) + float(lam_bias[h]));
+            }
+            float mean = simd_sum(total) / float(H);
+            float ib = inv_rms<N>(a, lane), ic = inv_rms<N>(a+N, lane);
+            for (uint n = lane; n < K; n += 32) {
+                float p = angle[n/32] + mean * float(a[2*N+2*H+n]);
+                angle[n/32] = p;
+                float co = cos(p), si = sin(p);
+                float2 bv = rotate3(norm_bias(a[n], ib, bw[n], bb[n]),
+                                    norm_bias(a[n+K], ib, bw[n+K], bb[n+K]), co, si);
+                float2 cv = rotate3(norm_bias(a[N+n], ic, cw[n], cb[n]),
+                                    norm_bias(a[N+n+K], ic, cw[n+K], cb[n+K]), co, si);
+                b[1-(t&1)][n] = bv.x;
+                b[1-(t&1)][n+K] = bv.y;
+                c[n] = cv.x;
+                c[n+K] = cv.y;
+                if (first == 0) {
+                    phases[snap*K+n] = p;
+                    bs[snap*N+n] = bv.x;
+                    bs[snap*N+n+K] = bv.y;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (channel >= I) continue;
+        ulong h = channel/P;
+        T v = proj[token*R+I+channel];
+        float x = float(T(v * sigmoid3(v)));
+        float alpha = exp(-exp(float(a_log[h])) * dt[h]);
+        float beta = (1-lam[h]) * dt[h] * alpha, gamma = lam[h] * dt[h];
+        float dot = 0;
+        for (uint n = lane; n < N; n += 32) {
+            float u = alpha * row[n/32] + beta * (last_x * b[t&1][n])
+                    + gamma * (x * b[1-(t&1)][n]);
+            row[n/32] = u;
+            states[(snap*I+channel)*N+n] = u;
+            dot += u * c[n];
+        }
+        last_x = x;
+        float sum = simd_sum(dot);
+        if (!lane) {
+            xs[snap*I+channel] = x;
+            y[token*I+channel] = sum + x * float(skip[h]);
+        }
+    }
+    """,
+)
+
+
+@mx.custom_function
+def _mamba3_extend(proj, state, prev_x, prev_b, phase, bw, cw, bb, cb, dt_bias, lam_bias, a_log, skip):
+    batch, heads, p, n = state.shape
+    steps, inner = proj.shape[1], heads * p
+    if (steps < 1 or n % 2 or n < 2
+            or proj.shape != (batch, steps, 2*inner + 2*n + 2*heads + n//2)
+            or prev_x.shape != state.shape[:-1] or prev_b.shape != (batch, n)
+            or phase.shape != (batch, n//2)
+            or any(v.shape != (n,) for v in (bw, cw, bb, cb))
+            or any(v.shape != (heads,) for v in (dt_bias, lam_bias, a_log, skip))):
+        raise ValueError("Incompatible Mamba-3 projection, parameters or streaming state")
+    caches = [state, prev_x, prev_b, phase]
+    return _MAMBA3_STEP(
+        inputs=[proj, *caches, bw, cw, bb, cb, dt_bias, lam_bias, a_log, skip],
+        template=[("T", proj.dtype), ("H", heads), ("P", p), ("N", n), ("S", steps)],
+        grid=(256*((inner+7)//8), batch, 1), threadgroup=(256, 1, 1),
+        output_shapes=[(batch, steps, inner), *((steps, *v.shape) for v in caches)],
+        output_dtypes=[mx.float32]*5,
+    )
+
+
+@_mamba3_extend.vjp
+def _mamba3_extend_vjp(primals, cotangents, output):
+    # Decode does not retain a tape. Replay all four caches for suffix VJPs.
+    def replay(proj, state, prev_x, prev_b, phase, bw, cw, bb, cb, dt_bias, lam_bias, a_log, skip):
+        batch, heads, p, n = state.shape
+        i = heads*p
+        a = 2*i + 2*n
+        _, raw, b, c, d, l, theta = mx.split(proj, [i, 2*i, 2*i+n, a, a+heads, a+2*heads], axis=-1)
+        x = nn.silu(raw).reshape(batch, -1, heads, p).astype(mx.float32)
+        dt = nn.softplus(d.astype(mx.float32) + dt_bias.astype(mx.float32))
+        lam = mx.sigmoid(l.astype(mx.float32) + lam_bias.astype(mx.float32))
+        phi = dt.mean(-1, keepdims=True) * theta.astype(mx.float32)
+        alpha = mx.exp(-mx.exp(a_log.astype(mx.float32)) * dt)
+        beta, gamma = (1-lam)*dt*alpha, lam*dt
+
+        def rotate(v, w, bias, angle):
+            v = (mx.fast.rms_norm(v, w, 1.1920928955078125e-7) + bias).astype(mx.float32)
+            re, im = mx.split(v, 2, axis=-1)
+            co, si = mx.cos(angle), mx.sin(angle)
+            return mx.concatenate([re*co + im*si, im*co - re*si], axis=-1)
+
+        ys, snapshots = [], []
+        for t in range(proj.shape[1]):
+            phase = phase + phi[:, t]
+            bt = rotate(b[:, t], bw, bb, phase)
+            ct = rotate(c[:, t], cw, cb, phase)
+            state = (alpha[:, t, :, None, None] * state
+                     + beta[:, t, :, None, None] * (prev_x[..., None] * prev_b[:, None, None])
+                     + gamma[:, t, :, None, None] * (x[:, t, ..., None] * bt[:, None, None]))
+            prev_x, prev_b = x[:, t], bt
+            y = (state * ct[:, None, None]).sum(-1) + prev_x * skip.astype(mx.float32)[None, :, None]
+            ys.append(y.reshape(batch, i))
+            snapshots.append((state, prev_x, prev_b, phase))
+        return mx.stack(ys, axis=1), *(mx.stack(v) for v in zip(*snapshots))
+
+    return tuple(mx.vjp(replay, primals, cotangents)[1])
+
+
+def _mamba3_step(proj, *args):
+    if proj.shape[1] != 1:
+        raise ValueError("Expected a single Mamba-3 projection")
+    y, *caches = _mamba3_extend(proj, *args)
+    return y[:, 0], *(v[0] for v in caches)
+
+
+mamba3_step = mx.compile(_mamba3_step)
+mamba3_extend_snapshots = mx.compile(_mamba3_extend)

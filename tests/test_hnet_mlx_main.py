@@ -2791,3 +2791,115 @@ def test_append_bitloom_rfmoe_experts_preserves_output_trains_new_only_and_reloa
     mx.eval(ya, yb)
     assert float(mx.max(mx.abs(ya.astype(mx.float32) - yb.astype(mx.float32))).item()) < 1e-4
 
+
+def test_bitloom_mamba3_causality_streaming_extend_and_compiled_train(tmp_path, monkeypatch) -> None:
+    """Verify SISO Mamba-3: strict FP32/BF16 causality, Metal vs MLX parity,
+    compiled streaming + MTP speculative parity, and compiled RFMoE training/reload."""
+    from hnet import mlx_kernels
+
+    cfg = bitloom_config(
+        num_stages=3,
+        stage_dims=(32, 40, 48, 64),
+        encoder_layers=(1, 1, 1),
+        decoder_layers=(1, 1, 1),
+        target_ratios=(2.0, 2.0, 2.0),
+        capacity_factor=1.5,
+        capacity_align=8,
+        mixer="mamba3",
+        mamba_d_state=8,
+        mamba_head_dim=16,
+        mamba_chunk_size=16,
+        n_layers_main=3,
+        n_heads_main=4,
+        ffn_multiplier_main=2.0,
+        mtp_depth=3,
+        byte_ngram_vocab_size=128,
+        byte_ngram_dim=16,
+        core_engram_vocab_size=128,
+        core_engram_head_dim=8,
+        core_engram_kernel_size=3,
+    )
+    main_cfg = main_config_for(
+        cfg,
+        num_loops=2,
+        path_window_size=64,
+        use_rfmoe=True,
+        rfmoe_num_experts=4,
+        rfmoe_expert_dim=32,
+        rfmoe_rank=16,
+        rfmoe_backend="metal",
+    )
+    mx.random.seed(1009)
+    model = build_bitloom(cfg, main_cfg, mod_loop_capacity=0.5, hidden_loop_gate=True)
+    model.set_dtype(mx.float32)
+    mx.eval(model.parameters())
+    model.eval()
+
+    # 1. Strict causality in FP32 AND BF16 (trapezoidal cancellation must leak 0 from suffix)
+    seq_a = _tokens(1, 28, seed=21)
+    seq_b = mx.concatenate([seq_a[:, :16], _tokens(1, 12, seed=88)], axis=1)
+    for dt in (mx.float32, mx.bfloat16):
+        model.set_dtype(dt)
+        mx.eval(model.parameters())
+        la = model(seq_a, use_static_capacity=False).logits[:, :16]
+        lb = model(seq_b, use_static_capacity=False).logits[:, :16]
+        mx.eval(la, lb)
+        diff = float(mx.max(mx.abs(la.astype(mx.float32) - lb.astype(mx.float32))).item())
+        assert diff < 1e-4, f"Mamba-3 causality violated in {dt}: {diff}"
+
+    # 2. Metal vs pure-MLX parity + compiled vanilla & MTP-3 speculative generate parity
+    model.set_dtype(mx.float32)
+    mx.eval(model.parameters())
+    out_metal = model(seq_a, use_static_capacity=False).logits
+    monkeypatch.setattr(mlx_kernels, "USE_METAL", False)
+    out_ref = model(seq_a, use_static_capacity=False).logits
+    monkeypatch.setattr(mlx_kernels, "USE_METAL", True)
+    mx.eval(out_metal, out_ref)
+    assert float(mx.max(mx.abs(out_metal - out_ref)).item()) < 1e-4
+
+    prompt = _tokens(1, 12, seed=37)
+    s_van, _ = generate(model, prompt, max_new_bytes=8, eos_id=-1, compile_decode=True, speculative=False)
+    s_spec, _ = generate(model, prompt, max_new_bytes=8, eos_id=-1, compile_decode=True, speculative=True)
+    ref_seq = prompt
+    for _ in range(8):
+        nxt = mx.argmax(model(ref_seq, use_static_capacity=False).logits[:, -1:], axis=-1).astype(mx.int32)
+        ref_seq = mx.concatenate([ref_seq, nxt], axis=1)
+        mx.eval(ref_seq)
+    mx.eval(s_van, s_spec)
+    assert s_van[0].tolist() == ref_seq[0].tolist()
+    assert s_spec[0].tolist() == ref_seq[0].tolist()
+
+    # 3. Compiled BF16 training + checkpoint save/reload roundtrip
+    model.train()
+    model.set_dtype(mx.bfloat16)
+    mx.eval(model.parameters())
+    raw = b"def fib(n: int) -> int:\n    return n if n < 2 else fib(n - 1) + fib(n - 2)\n" * 64
+    cpath = write_byte_corpus(tmp_path / "m3_train.txt", raw)
+    corpus = ByteCorpus([cpath], seq_len=128, offset=cfg.offset)
+    tr = MLXHNetTrainer(
+        model,
+        corpus,
+        HNetTrainingConfig(
+            steps=4,
+            batch_size=2,
+            mud_max_row_rms=0.5,
+            rfmoe_bias_controller=True,
+            rfmoe_use_zipf_bias=True,
+            compile_step=True,
+            seed=11,
+        ),
+    )
+    hist = tr.train(log_fn=lambda *_: None)
+    assert all(np.isfinite(r["loss"]) for r in hist)
+    ckpt = tr.save(tmp_path / "m3_ckpt")
+    reloaded = load_hnet_model(ckpt, dtype=mx.float32)
+    assert reloaded.config.mixer == "mamba3"
+    model.set_dtype(mx.float32)
+    mx.eval(model.parameters(), reloaded.parameters())
+    model.eval()
+    reloaded.eval()
+    ya = model(prompt, use_static_capacity=False).logits
+    yb = reloaded(prompt, use_static_capacity=False).logits
+    mx.eval(ya, yb)
+    assert float(mx.max(mx.abs(ya - yb)).item()) < 1e-4
+
