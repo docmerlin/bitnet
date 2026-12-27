@@ -2125,7 +2125,8 @@ class MLXPaTHAttention(nn.Module):
         q_used = qf if query_start <= 0 else qf[:, :, query_start:]
         qk = q_used @ kf.transpose(0, 1, 3, 2)
         qw = q_used @ wf.transpose(0, 1, 3, 2)
-        prefix = mx.cumsum(log_forget.transpose(0, 2, 1), axis=-1)
+        lf_t = mx.contiguous(log_forget.transpose(0, 2, 1))
+        prefix = lf_t if length <= 1 else mx.cumsum(lf_t, axis=-1)
         if query_start <= 0:
             qw = mx.tril(qw)
             keep = mx.tril(mx.ones((length, length), dtype=mx.bool_))
@@ -2241,7 +2242,8 @@ class MLXPaTHAttention(nn.Module):
             wk = mx.tril(wf @ kf.transpose(0, 1, 3, 2), k=-1)
         corrected = (qw_last @ t_inverse) @ wk
         logits = (qk - corrected) * self.head_dim**-0.5
-        prefix = mx.cumsum(log_forget.transpose(0, 2, 1).astype(mx.float32), axis=-1)
+        lf_t = mx.contiguous(log_forget.transpose(0, 2, 1).astype(mx.float32))
+        prefix = lf_t if length <= 1 else mx.cumsum(lf_t, axis=-1)
         logits = logits + prefix[:, :, length - 1 : length, None] - prefix[:, :, None, :]
         if key_gate is not None and length > 1:
             bias = _key_gate_logit_bias(key_gate[:, : length - 1])[:, None, None, :]
@@ -4407,7 +4409,8 @@ class MLXBitNet(nn.Module):
                                 else:
                                     cap = max_c
 
-                            raw_pos = mx.cumsum(eligible_r.astype(mx.int32), axis=1) - 1
+                            elig_i32 = eligible_r.astype(mx.int32)
+                            raw_pos = (elig_i32 if seq_m <= 1 else mx.cumsum(elig_i32, axis=1)) - 1
                             effective_a = mx.stop_gradient(eligible_r & (raw_pos < cap))
                             prev_active = effective_a
                             mod_effective_masks.append(effective_a)

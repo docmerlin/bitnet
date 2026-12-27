@@ -32,6 +32,23 @@ from hnet.config import TernaryHNetConfig
 _TORCH_FLOAT32_EPS = 1.1920928955078125e-07
 
 
+def _safe_cumsum(x: mx.array, *, axis: int) -> mx.array:
+    """Cumulative sum guarded against MLX 0.32 Metal GPU scan bugs.
+
+    MLX 0.32 has two Metal scan hazards:
+      1. ``mx.cumsum`` along an axis of size 1 can corrupt adjacent live
+         ``SmallSizePool`` parameter buffers on GPU.
+      2. Last-axis ``mx.cumsum`` on a non-contiguous view with odd length
+         can read stale recycled Metal buffers.
+    """
+    ax = axis if axis >= 0 else x.ndim + axis
+    if x.shape[ax] <= 1:
+        return x
+    if ax == x.ndim - 1:
+        x = mx.contiguous(x)
+    return mx.cumsum(x, axis=ax)
+
+
 def mlx_ste_ones(p: mx.array) -> mx.array:
     """Straight-through estimator with forward value 1.0 and unit gradient w.r.t. ``p``.
 
@@ -219,14 +236,14 @@ class MLXTernaryMamba2Block(nn.Module):
             c_f = mx.concatenate([c_f, mx.zeros((batch_size, pad_len, d_state), dtype=mx.float32)], axis=1)
             dt_f = mx.concatenate([dt_f, mx.zeros((batch_size, pad_len, num_heads), dtype=mx.float32)], axis=1)
 
-        # Reshape into chunks [B, H, K, Q, ...]. Materialize dA contiguously before
-        # last-axis cumsum to avoid MLX 0.32's strided GPU scan bug on odd Q.
-        dA = mx.contiguous((dt_f * a_neg[None, None, :]).transpose(0, 2, 1).reshape(batch_size, num_heads, num_chunks, q))
+        # Reshape into chunks [B, H, K, Q, ...]. _safe_cumsum handles MLX 0.32's
+        # GPU scan bugs on Q <= 1 and strided odd-Q last-axis views.
+        dA = (dt_f * a_neg[None, None, :]).transpose(0, 2, 1).reshape(batch_size, num_heads, num_chunks, q)
         x_scaled = (x_f * dt_f[..., None]).transpose(0, 2, 1, 3).reshape(batch_size, num_heads, num_chunks, q, head_dim)
         b_c = b_f.reshape(batch_size, 1, num_chunks, q, d_state)
         c_c = c_f.reshape(batch_size, 1, num_chunks, q, d_state)
 
-        dA_cs = mx.cumsum(dA, axis=-1)  # [B, H, K, Q] (fp32)
+        dA_cs = _safe_cumsum(dA, axis=-1)  # [B, H, K, Q] (fp32)
         compute_dtype = x_ssm.dtype
 
         # 1. Intra-chunk causal decayed GEMM in fp32 (matches streaming step() and PyTorch
@@ -504,12 +521,11 @@ class MLXTernaryMamba3Block(nn.Module):
             dt_f = mx.concatenate([dt_f, mx.zeros((batch_size, pad_len, num_heads), dtype=mx.float32)], axis=1)
             w_f = mx.concatenate([w_f, mx.zeros((batch_size, pad_len, num_heads), dtype=mx.float32)], axis=1)
 
-        # Materialize dA contiguously before last-axis cumsum (MLX 0.32 strided GPU scan bug on odd Q).
-        dA = mx.contiguous((dt_f * a_neg[None, None, :]).transpose(0, 2, 1).reshape(batch_size, num_heads, num_chunks, q))
+        dA = (dt_f * a_neg[None, None, :]).transpose(0, 2, 1).reshape(batch_size, num_heads, num_chunks, q)
         x_scaled = (x_f * w_f[..., None]).transpose(0, 2, 1, 3).reshape(batch_size, num_heads, num_chunks, q, head_dim)
         b_c = b_f.reshape(batch_size, 1, num_chunks, q, d_state)
         c_c = c_f.reshape(batch_size, 1, num_chunks, q, d_state)
-        dA_cs = mx.cumsum(dA, axis=-1)
+        dA_cs = _safe_cumsum(dA, axis=-1)
 
         idx = mx.arange(q)
         strict_causal = idx[:, None] > idx[None, :]
@@ -577,7 +593,7 @@ class MLXTernaryMamba3Block(nn.Module):
 
         # Data-dependent complex RoPE cumulative phase (masked bytes have dt=0 -> phi=0).
         phi = mx.mean(dt, axis=-1, keepdims=True) * theta_raw.astype(mx.float32)
-        phase = mx.cumsum(phi, axis=1)
+        phase = _safe_cumsum(phi, axis=1)
         b_tilde = _rot_neg_phase(b_f, phase)
         c_tilde = _rot_neg_phase(c_f, phase)
 
@@ -887,7 +903,7 @@ class MLXChunkLayer(nn.Module):
         else:
             cap = min(max(1, int(capacity)), seq_len)
 
-        raw_pos = mx.cumsum(b_safe.astype(mx.int32), axis=1) - 1  # [B, L]
+        raw_pos = _safe_cumsum(b_safe.astype(mx.int32), axis=1) - 1  # [B, L]
         effective_b = b_safe & (raw_pos < cap)
         requested_counts = mx.sum(b_safe.astype(mx.int32), axis=1)  # [B]
         effective_counts = mx.sum(effective_b.astype(mx.int32), axis=1)  # [B]
@@ -896,7 +912,7 @@ class MLXChunkLayer(nn.Module):
         overflow_fraction = mx.stop_gradient(dropped_total / requested_total)
         max_boundary_count = mx.stop_gradient(mx.max(requested_counts))
         token_chunk_idx = mx.stop_gradient(
-            mx.clip(mx.cumsum(effective_b.astype(mx.int32), axis=1) - 1, 0, cap - 1)
+            mx.clip(_safe_cumsum(effective_b.astype(mx.int32), axis=1) - 1, 0, cap - 1)
         )
 
         # O(L) zero-sync causal selection via unique prefix-sum scatter slots:

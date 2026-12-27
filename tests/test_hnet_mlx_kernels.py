@@ -58,7 +58,7 @@ def test_trivial_scan_preserves_input(length):
 
 def _block(state_size=8, conv=4):
     cfg = TernaryHNetConfig(
-        stage_dims=(32, 64), mamba_d_state=state_size, mamba_d_conv=conv,
+        stage_dims=(32, 64), mixer="mamba2", mamba_d_state=state_size, mamba_d_conv=conv,
         mamba_head_dim=16, mamba_chunk_size=8,
     )
     return MLXTernaryMamba2Block(32, config=cfg)

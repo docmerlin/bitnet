@@ -56,6 +56,10 @@ class _IsotropicStack(nn.Module):
             self.blocks = nn.ModuleList(
                 TernaryMamba2Block(dim, config=config) for _ in range(num_layers)
             )
+        elif config.mixer == "mamba3":
+            raise NotImplementedError(
+                "PyTorch hnet.model does not implement mixer='mamba3'; use MLX (hnet.mlx_model) or mixer='mamba2'."
+            )
         else:
             self.blocks = nn.ModuleList(
                 TransformerBlock(

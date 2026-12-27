@@ -384,6 +384,7 @@ def main() -> None:
     parser.add_argument("--warmup-steps", type=int, default=500)
     parser.add_argument("--log-every", type=int, default=100)
     parser.add_argument("--eval-every", type=int, default=1000)
+    parser.add_argument("--mixer", choices=("mamba3", "mamba2", "transformer"), default="mamba3")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--replot-only", action="store_true")
@@ -433,6 +434,7 @@ def main() -> None:
             cfg_overrides["mtp_depth"] = int(args.mtp_depth)
         cfg = bitloom_config(
             num_stages=3,
+            mixer=args.mixer,
             n_layers_main=args.n_layers_main,
             n_heads_main=8,
             per_tensor_weight_scale=args.per_tensor_weight_scale,

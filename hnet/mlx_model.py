@@ -36,6 +36,7 @@ from hnet.mlx_layers import (
     MLXRoutingModule,
     MLXTernaryMamba2Block,
     MLXTernaryMamba3Block,
+    _safe_cumsum,
     mlx_ratio_loss,
     mlx_ste_ones,
 )
@@ -1011,9 +1012,9 @@ class MLXTernaryHNetModel(nn.Module):
         if self.core_engram is not None:
             hash_ids = self._hash_ids(input_ids, attention_mask)
             byte_mem = self.core_engram.byte_memory(hash_ids, attention_mask=attention_mask)
-            core_cum_mem = mx.cumsum(byte_mem, axis=1)
+            core_cum_mem = _safe_cumsum(byte_mem, axis=1)
             if attention_mask is not None or self.config.pad_id >= 0:
-                core_cum_cnt = mx.cumsum((hash_ids >= 0).astype(mx.float32), axis=1)
+                core_cum_cnt = _safe_cumsum((hash_ids >= 0).astype(mx.float32), axis=1)
             byte_indices = mx.broadcast_to(
                 mx.arange(input_ids.shape[1], dtype=mx.int32)[None, :], input_ids.shape
             )
@@ -1059,7 +1060,7 @@ class MLXTernaryHNetModel(nn.Module):
         core_engram_out: dict | None = None
         if self.core_engram is not None:
             byte_mem = self.core_engram.byte_memory(self._hash_ids(input_ids))
-            core_cum_mem = mx.cumsum(byte_mem, axis=1)
+            core_cum_mem = _safe_cumsum(byte_mem, axis=1)
             byte_indices = mx.broadcast_to(
                 mx.arange(input_ids.shape[1], dtype=mx.int32)[None, :], input_ids.shape
             )

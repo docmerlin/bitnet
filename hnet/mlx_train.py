@@ -787,8 +787,8 @@ def load_hnet_model(directory: str | Path, *, dtype=mx.bfloat16) -> MLXTernaryHN
     """Load an exported :class:`MLXTernaryHNetModel` from ``directory``."""
     src = Path(directory)
     raw_cfg = json.loads((src / "config.json").read_text(encoding="utf-8"))
-    # Preserve legacy checkpoints saved before Engram options existed even if
-    # presets later enable them by default.
+    # Preserve legacy checkpoints saved before Engram / Mamba-3 defaults existed.
+    raw_cfg.setdefault("mixer", "mamba2")
     raw_cfg.setdefault("byte_ngram_embeddings", False)
     raw_cfg.setdefault("core_engram", False)
     for key in (
@@ -942,7 +942,7 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--capacity-anneal-factor", type=float, default=None)
     parser.add_argument("--capacity-anneal-after", type=float, default=0.25)
     parser.add_argument("--capacity-buckets", type=float, nargs="+", default=None)
-    parser.add_argument("--mixer", choices=("mamba2", "mamba3", "transformer"), default="mamba2")
+    parser.add_argument("--mixer", choices=("mamba3", "mamba2", "transformer"), default="mamba3")
     parser.add_argument("--dtype", choices=("bfloat16", "float16", "float32"), default="bfloat16")
     parser.add_argument("--mud-eight-bit", action="store_true")
     parser.add_argument("--mud-momentum-start", type=float, default=0.85)

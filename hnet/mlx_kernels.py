@@ -858,9 +858,11 @@ def _chunk_log_decay(dt, a_log, chunk_size):
     da = (dt * -mx.exp(a_log.astype(mx.float32))).transpose(0, 2, 1)
     if length % q:
         da = mx.pad(da, [(0, 0), (0, 0), (0, q - length % q)])
-    # Materialize contiguous [B, H, K, Q] before last-axis cumsum: MLX 0.32's
-    # strided GPU scan reads garbage when a transposed view has odd chunk size Q.
-    return mx.cumsum(mx.contiguous(da.reshape(batch, heads, -1, q)), axis=-1)
+    # Materialize contiguous [B, H, K, Q] and bypass q <= 1 before last-axis
+    # cumsum: MLX 0.32's GPU scan can corrupt SmallSizePool on q == 1 and reads
+    # garbage on transposed non-contiguous views with odd chunk size Q.
+    da_c = mx.contiguous(da.reshape(batch, heads, -1, q))
+    return da_c if q <= 1 else mx.cumsum(da_c, axis=-1)
 
 
 _MAMBA3_HEADER = r"""

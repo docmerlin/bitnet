@@ -44,10 +44,12 @@ class TernaryHNetConfig:
     target_ratios: tuple[float, ...] = (4.5,)
 
     # Isotropic encoder/decoder mixer type:
+    # - "mamba3": SISO Mamba-3 (exponential-trapezoidal discretization + complex
+    #   data-dependent RoPE on B/C + BC RMSNorm; fused Metal SSD & decode).
     # - "mamba2": O(L) chunked State Space Duality (SSD) + causal depthwise conv
     #   (faithful to arXiv:2507.07955; O(1) constant-memory streaming decode).
     # - "transformer": local-window ternary RoPE + SwiGLU transformer blocks.
-    mixer: str = "mamba2"
+    mixer: str = "mamba3"
     mamba_d_state: int = 32
     mamba_d_conv: int = 4
     mamba_expand: int = 2

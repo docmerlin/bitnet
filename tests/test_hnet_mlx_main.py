@@ -2903,3 +2903,108 @@ def test_bitloom_mamba3_causality_streaming_extend_and_compiled_train(tmp_path, 
     mx.eval(ya, yb)
     assert float(mx.max(mx.abs(ya - yb)).item()) < 1e-4
 
+
+def test_mamba3_default_legacy_checkpoint_and_bf16_prefill_immutability(
+    tmp_path, monkeypatch
+) -> None:
+    """Verify Mamba-3 is default, legacy checkpoints without `mixer` reload as mamba2,
+    PyTorch rejects mamba3 explicitly, and BF16 short-prompt prefill never mutates params."""
+    import json
+    from hnet import mlx_kernels
+    from hnet.mlx_train import _build_cli_parser
+    from hnet.model import TernaryHNetModel
+
+    assert TernaryHNetConfig().mixer == "mamba3"
+    assert bitloom_config().mixer == "mamba3"
+    assert _build_cli_parser().parse_args(["--corpus", "x.txt"]).mixer == "mamba3"
+
+    with pytest.raises(NotImplementedError, match="mamba3"):
+        TernaryHNetModel(
+            TernaryHNetConfig(
+                stage_dims=(32, 64),
+                encoder_layers=(1,),
+                decoder_layers=(1,),
+                target_ratios=(2.0,),
+                stage_heads=(2,),
+                n_layers_main=1,
+                n_heads_main=4,
+            )
+        )
+
+    # Legacy checkpoint without explicit "mixer" key must reload as mamba2.
+    m2_cfg = bitloom_config(
+        num_stages=1,
+        stage_dims=(32, 64),
+        encoder_layers=(1,),
+        decoder_layers=(1,),
+        target_ratios=(2.0,),
+        mamba_d_state=8,
+        mamba_head_dim=16,
+        mamba_chunk_size=16,
+        n_layers_main=1,
+        n_heads_main=4,
+        ffn_multiplier_main=2.0,
+        mixer="mamba2",
+    )
+    m2_main = main_config_for(m2_cfg, num_loops=1, path_window_size=64)
+    mx.random.seed(123)
+    m2_model = build_bitloom(m2_cfg, m2_main, mod_loop_capacity=None, hidden_loop_gate=False)
+    raw = b"legacy mamba2 checkpoint test bytes\n" * 32
+    cpath = write_byte_corpus(tmp_path / "legacy.txt", raw)
+    corpus = ByteCorpus([cpath], seq_len=64, offset=m2_cfg.offset)
+    tr = MLXHNetTrainer(m2_model, corpus, HNetTrainingConfig(steps=1, batch_size=2, compile_step=False))
+    ckpt = tr.save(tmp_path / "legacy_m2")
+    cfg_path = ckpt / "config.json"
+    cfg_json = json.loads(cfg_path.read_text())
+    cfg_json.pop("mixer", None)
+    cfg_path.write_text(json.dumps(cfg_json, indent=2))
+    reloaded = load_hnet_model(ckpt, dtype=mx.float32)
+    assert reloaded.config.mixer == "mamba2"
+
+    # Regression for MLX 0.32 SmallSizePool cumsum(axis_size=1) heap corruption:
+    # 2-stage BF16 short-prompt prefill must leave every model parameter untouched.
+    cfg = bitloom_config(
+        num_stages=2,
+        stage_dims=(32, 48, 64),
+        encoder_layers=(1, 1),
+        decoder_layers=(1, 1),
+        target_ratios=(2.0, 2.0),
+        capacity_factor=1.5,
+        capacity_align=8,
+        mamba_d_state=8,
+        mamba_head_dim=16,
+        mamba_chunk_size=16,
+        n_layers_main=2,
+        n_heads_main=4,
+        ffn_multiplier_main=2.0,
+        mtp_depth=3,
+        byte_ngram_embeddings=True,
+        byte_ngram_sizes=(3, 4, 5),
+        byte_ngram_vocab_size=128,
+        byte_ngram_dim=16,
+        core_engram=True,
+        core_engram_sizes=(3, 4),
+        core_engram_vocab_size=128,
+        core_engram_head_dim=8,
+        core_engram_kernel_size=3,
+    )
+    assert cfg.mixer == "mamba3"
+    main_cfg = main_config_for(cfg, num_loops=1, path_window_size=64)
+    prompt = mx.array([[247, 68]], dtype=mx.int32)
+    for use_metal in (False, True):
+        monkeypatch.setattr(mlx_kernels, "USE_METAL", use_metal)
+        mx.random.seed(933)
+        model = build_bitloom(cfg, main_cfg, mod_loop_capacity=None, hidden_loop_gate=False)
+        model.set_dtype(mx.bfloat16)
+        mx.eval(model.parameters())
+        model.eval()
+        snap = {k: np.asarray(v.astype(mx.float32)).copy() for k, v in tree_flatten(model.parameters())}
+        logits, hidden, _ = model.prefill_with_hidden(prompt)
+        mx.eval(logits, hidden)
+        mutated = [
+            k
+            for k, v in tree_flatten(model.parameters())
+            if not np.array_equal(np.asarray(v.astype(mx.float32)), snap[k])
+        ]
+        assert not mutated, f"BF16 prefill mutated params (use_metal={use_metal}): {mutated[:5]}"
+

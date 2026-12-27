@@ -80,15 +80,17 @@ _BITLOOM_STAGE_PRESETS: dict[int, dict] = {
 def bitloom_config(*, num_stages: int = 3, **overrides) -> TernaryHNetConfig:
     """Return a :class:`TernaryHNetConfig` configured with BitLoom's default hierarchy.
 
-    Defaults to a **3-stage** Mamba-2 H-Net (``target_ratios=(2.5, 2.5, 2.5)`` →
-    ~15.6× cumulative compression, ``capacity_factor=1.2`` to avoid cubic static
-    padding inflation). Pass ``num_stages=2`` or ``num_stages=1`` (or explicit
-    ``TernaryHNetConfig`` keyword overrides) for shallower hierarchies.
+    Defaults to a **3-stage** SISO Mamba-3 H-Net (``mixer="mamba3"``,
+    ``mamba_d_state=32``, ``target_ratios=(2.5, 2.5, 2.5)`` → ~15.6× cumulative
+    compression, ``capacity_factor=1.2`` to avoid cubic static padding
+    inflation). Pass ``mixer="mamba2"``, ``num_stages=2``/``1``, or explicit
+    ``TernaryHNetConfig`` keyword overrides to customize.
     """
     if num_stages not in _BITLOOM_STAGE_PRESETS:
         raise ValueError(f"num_stages must be one of {sorted(_BITLOOM_STAGE_PRESETS)}, got {num_stages}")
     settings = dict(
         _BITLOOM_STAGE_PRESETS[num_stages],
+        mixer="mamba3",
         router_calibrated=True,
         dechunk_offset_conditioning=True,
         byte_ngram_embeddings=True,
