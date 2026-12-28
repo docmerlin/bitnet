@@ -15,9 +15,9 @@ from hnet.mlx_generate import generate
 from hnet.mlx_layers import (
     MLXChunkLayer,
     MLXDeChunkLayer,
-    MLXMamba2State,
+    MLXMamba3State,
     MLXRoutingModule,
-    MLXTernaryMamba2Block,
+    MLXTernaryMamba3Block,
     mlx_ratio_loss,
     mlx_ste_ones,
 )
@@ -32,9 +32,8 @@ def _tiny_cfg(**overrides) -> TernaryHNetConfig:
         encoder_layers=(2,),
         decoder_layers=(2,),
         target_ratios=(4.0,),
-        mixer="mamba2",
+        mixer="mamba3",
         mamba_d_state=8,
-        mamba_d_conv=4,
         mamba_expand=2,
         mamba_head_dim=16,
         mamba_chunk_size=16,
@@ -52,29 +51,31 @@ def _tiny_cfg(**overrides) -> TernaryHNetConfig:
     return TernaryHNetConfig(**defaults)
 
 
-def test_mamba2_ssd_chunked_matches_streaming_step() -> None:
-    """Chunked SSD (non-multiple of chunk_size) must match exact O(1) recurrent step()."""
+def test_mamba3_ssd_chunked_matches_streaming_step() -> None:
+    """Chunked Mamba-3 SSD (non-multiple of chunk_size) must match exact O(1) recurrent step()."""
     mx.random.seed(0)
     cfg = _tiny_cfg(mamba_chunk_size=16)
-    block = MLXTernaryMamba2Block(32, config=cfg)
+    block = MLXTernaryMamba3Block(32, config=cfg)
     seq_len = 37  # spans 3 chunks with 11 padded tail steps
     x = mx.random.normal((2, seq_len, 32))
     mx.eval(block.parameters(), x)
 
     y_full, full_state = block.prefill(x)
-    mx.eval(y_full, full_state.conv_state, full_state.ssm_state)
+    mx.eval(y_full, full_state.ssm_state, full_state.prev_x, full_state.prev_b, full_state.phase)
 
     # Run step-by-step from zero state
-    state = MLXMamba2State(
-        conv_state=mx.zeros((2, block.d_conv - 1, block.conv_dim)),
+    state = MLXMamba3State(
         ssm_state=mx.zeros((2, block.num_heads, block.head_dim, block.d_state)),
+        prev_x=mx.zeros((2, block.num_heads, block.head_dim)),
+        prev_b=mx.zeros((2, block.d_state)),
+        phase=mx.zeros((2, block.half_state)),
     )
     outs = []
     for t in range(seq_len):
         y_t, state = block.step(x[:, t : t + 1], state)
         outs.append(y_t)
     y_step = mx.concatenate(outs, axis=1)
-    mx.eval(y_step, state.conv_state, state.ssm_state)
+    mx.eval(y_step, state.ssm_state, state.prev_x, state.prev_b, state.phase)
 
     max_diff = float(mx.max(mx.abs(y_full - y_step)).item())
     state_diff = float(mx.max(mx.abs(full_state.ssm_state - state.ssm_state)).item())
@@ -192,7 +193,7 @@ def test_ratio_loss_minimum_and_gradient_direction() -> None:
     assert mx.allclose(gx, mx.array([2.0, 3.0])).item()
 
 
-@pytest.mark.parametrize("mixer", ["mamba2", "transformer"])
+@pytest.mark.parametrize("mixer", ["mamba3", "transformer"])
 @pytest.mark.parametrize("stages", [1, 2])
 def test_hnet_strict_causality(mixer: str, stages: int) -> None:
     """Mutating future bytes tokens[:, split:] must not alter logits[:, :split]."""
@@ -250,7 +251,7 @@ def test_hnet_router_receives_ce_gradients_end_to_end() -> None:
         assert float(mx.max(mx.abs(g)).item()) > 0.0, f"Zero gradient for {key}"
 
 
-@pytest.mark.parametrize("mixer", ["mamba2", "transformer"])
+@pytest.mark.parametrize("mixer", ["mamba3", "transformer"])
 @pytest.mark.parametrize("stages", [1, 2])
 def test_hnet_streaming_generate_matches_naive_autoregressive(mixer: str, stages: int) -> None:
     """Streaming O(1) generate() must be bit-identical to full-prefix greedy decoding."""
@@ -289,7 +290,7 @@ def test_hnet_streaming_generate_matches_naive_autoregressive(mixer: str, stages
     assert stats.bytes_generated == n_new
 
 
-@pytest.mark.parametrize("mixer", ["mamba2", "transformer"])
+@pytest.mark.parametrize("mixer", ["transformer"])
 @pytest.mark.parametrize("stages", [1, 2])
 def test_hnet_mlx_torch_numerical_parity(mixer: str, stages: int) -> None:
     """Exact 1:1 parameter transfer between PyTorch and MLX H-Net matches to < 2e-4."""
@@ -338,13 +339,13 @@ def test_hnet_mlx_trainer_compiled_learns_and_checkpoints(tmp_path) -> None:
     model.set_dtype(mx.bfloat16)
     mx.eval(model.parameters())
 
-    # Verify HNetCMUD parameter routing excludes embeddings, output_head, conv_weight, router Q/K, residual_proj.
+    # Verify HNetCMUD parameter routing excludes embeddings, output_head, router Q/K, residual_proj.
     for path, param in tree_flatten(model.trainable_parameters()):
         if path.endswith(("byte_embeddings.weight", "output_head.weight")):
             assert HNetCMUD._is_embedding_parameter(path, param)
             assert not HNetCMUD._is_mud_parameter(path, param)
         elif path.endswith(
-            (".conv_weight", ".router.q_proj.weight", ".router.k_proj.weight", ".residual_proj.weight")
+            (".router.q_proj.weight", ".router.k_proj.weight", ".residual_proj.weight")
         ):
             assert not HNetCMUD._is_mud_parameter(path, param)
 

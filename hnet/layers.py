@@ -1,4 +1,4 @@
-"""PyTorch primitives for ternary H-Net (Dynamic Chunking + Mamba-2 SSD).
+"""PyTorch primitives for ternary H-Net (Dynamic Chunking).
 
 Structural and numerical mirror of :mod:`hnet.mlx_layers`, implementing
 arXiv:2507.07955 (Hwang, Wang, Gu) with identical parameter names so weights
@@ -8,14 +8,10 @@ transfer 1:1 between PyTorch and MLX.
 from __future__ import annotations
 
 from dataclasses import dataclass
-import math
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-
-from hnet.config import TernaryHNetConfig
-from layers.h_bitlinear import HBitLinear
 
 
 def ste_ones(p: torch.Tensor) -> torch.Tensor:
@@ -71,146 +67,6 @@ def parallel_linear_recurrence(a: torch.Tensor, u: torch.Tensor, *, dim: int = 1
     if dim != 1:
         u_cur = u_cur.transpose(dim, 1)
     return u_cur
-
-
-class TernaryMamba2Block(nn.Module):
-    """PyTorch mirror of :class:`hnet.mlx_layers.MLXTernaryMamba2Block`."""
-
-    def __init__(self, dim: int, *, config: TernaryHNetConfig) -> None:
-        super().__init__()
-        self.dim = dim
-        self.d_state = config.mamba_d_state
-        self.d_conv = config.mamba_d_conv
-        self.expand = config.mamba_expand
-        self.d_inner = dim * self.expand
-        self.head_dim = config.mamba_head_dim
-        self.num_heads = self.d_inner // self.head_dim
-        self.chunk_size = config.mamba_chunk_size
-        self.conv_dim = self.d_inner + 2 * self.d_state
-
-        self.norm = nn.RMSNorm(dim)
-        proj_out = 2 * self.d_inner + 2 * self.d_state + self.num_heads
-        self.in_proj = HBitLinear(dim, proj_out, config=config)
-
-        bound = 1.0 / math.sqrt(self.d_conv)
-        self.conv_weight = nn.Parameter(torch.empty(self.conv_dim, self.d_conv).uniform_(-bound, bound))
-        self.conv_bias = nn.Parameter(torch.zeros(self.conv_dim))
-
-        a_init = torch.linspace(1.0, min(16.0, float(max(self.num_heads, 2))), self.num_heads)
-        self.A_log = nn.Parameter(torch.log(a_init))
-        dt_init = torch.exp(torch.linspace(math.log(0.01), math.log(0.1), self.num_heads))
-        self.dt_bias = nn.Parameter(torch.log(torch.expm1(dt_init)))
-        self.D = nn.Parameter(torch.ones(self.num_heads))
-
-        self.out_norm = nn.RMSNorm(self.d_inner)
-        self.out_proj = HBitLinear(self.d_inner, dim, config=config)
-
-    def _causal_depthwise_conv(self, xbc: torch.Tensor) -> torch.Tensor:
-        batch_size, seq_len, channels = xbc.shape
-        k = self.d_conv
-        if k == 1:
-            return xbc * self.conv_weight[:, 0] + self.conv_bias
-        pad = torch.zeros(batch_size, k - 1, channels, dtype=xbc.dtype, device=xbc.device)
-        padded = torch.cat([pad, xbc], dim=1)
-        w = self.conv_weight.to(dtype=xbc.dtype)
-        acc = padded[:, :seq_len] * w[:, 0]
-        for tap in range(1, k):
-            acc = acc + padded[:, tap : tap + seq_len] * w[:, tap]
-        return acc + self.conv_bias.to(dtype=xbc.dtype)
-
-    def _ssd_chunked(
-        self,
-        x_ssm: torch.Tensor,
-        b_ssm: torch.Tensor,
-        c_ssm: torch.Tensor,
-        dt: torch.Tensor,
-    ) -> torch.Tensor:
-        batch_size, seq_len, num_heads, head_dim = x_ssm.shape
-        d_state = self.d_state
-        q = min(self.chunk_size, max(seq_len, 1))
-        pad_len = (q - (seq_len % q)) % q
-        total_len = seq_len + pad_len
-        num_chunks = total_len // q
-
-        x_f = x_ssm.float()
-        b_f = b_ssm.float()
-        c_f = c_ssm.float()
-        dt_f = dt.float()
-        a_neg = -torch.exp(self.A_log.float())
-
-        if pad_len > 0:
-            x_f = F.pad(x_f, (0, 0, 0, 0, 0, pad_len))
-            b_f = F.pad(b_f, (0, 0, 0, pad_len))
-            c_f = F.pad(c_f, (0, 0, 0, pad_len))
-            dt_f = F.pad(dt_f, (0, 0, 0, pad_len))
-
-        dA = (dt_f * a_neg.view(1, 1, -1)).transpose(1, 2).reshape(batch_size, num_heads, num_chunks, q)
-        x_scaled = (x_f * dt_f.unsqueeze(-1)).transpose(1, 2).reshape(batch_size, num_heads, num_chunks, q, head_dim)
-        b_c = b_f.reshape(batch_size, 1, num_chunks, q, d_state)
-        c_c = c_f.reshape(batch_size, 1, num_chunks, q, d_state)
-
-        dA_cs = torch.cumsum(dA, dim=-1)
-
-        idx = torch.arange(q, device=x_ssm.device)
-        causal = idx[:, None] >= idx[None, :]
-        diff = dA_cs.unsqueeze(-1) - dA_cs.unsqueeze(-2)
-        seg_decay = torch.where(causal, torch.exp(torch.where(causal, diff, torch.zeros_like(diff))), torch.zeros_like(diff))
-        cb = torch.matmul(c_c, b_c.transpose(-1, -2))
-        y_diag = torch.matmul(cb * seg_decay, x_scaled)
-
-        decay_to_end = torch.exp(dA_cs[..., -1:] - dA_cs)
-        chunk_states = torch.matmul((x_scaled * decay_to_end.unsqueeze(-1)).transpose(-1, -2), b_c)
-
-        chunk_decay = torch.exp(dA_cs[..., -1])
-        if num_chunks == 1:
-            s_prev = torch.zeros_like(chunk_states)
-        else:
-            s_end = parallel_linear_recurrence(
-                chunk_decay.unsqueeze(-1).unsqueeze(-1),
-                chunk_states,
-                dim=2,
-            )
-            zeros_first = torch.zeros(
-                batch_size, num_heads, 1, head_dim, d_state, dtype=torch.float32, device=x_ssm.device
-            )
-            s_prev = torch.cat([zeros_first, s_end[:, :, :-1]], dim=2)
-
-        decay_from_start = torch.exp(dA_cs)
-        c_decayed = c_c * decay_from_start.unsqueeze(-1)
-        y_off = torch.matmul(c_decayed, s_prev.transpose(-1, -2))
-
-        y = (y_diag + y_off).reshape(batch_size, num_heads, total_len, head_dim)
-        y = y[:, :, :seq_len, :].transpose(1, 2)
-        y = y + x_ssm.float() * self.D.float().view(1, 1, -1, 1)
-        return y.to(dtype=x_ssm.dtype)
-
-    def forward(self, x: torch.Tensor, *, attention_mask: torch.Tensor | None = None) -> torch.Tensor:
-        batch_size, seq_len, _ = x.shape
-        proj = self.in_proj(self.norm(x))
-        z = proj[..., : self.d_inner]
-        xbc = proj[..., self.d_inner : self.d_inner + self.conv_dim]
-        dt_raw = proj[..., self.d_inner + self.conv_dim :]
-
-        if attention_mask is not None:
-            xbc = xbc * attention_mask.to(dtype=xbc.dtype).unsqueeze(-1)
-
-        xbc_act = F.silu(self._causal_depthwise_conv(xbc))
-        x_ssm = xbc_act[..., : self.d_inner].reshape(batch_size, seq_len, self.num_heads, self.head_dim)
-        b_ssm = xbc_act[..., self.d_inner : self.d_inner + self.d_state]
-        c_ssm = xbc_act[..., self.d_inner + self.d_state :]
-
-        dt = F.softplus(dt_raw.float() + self.dt_bias.float())
-        if attention_mask is not None:
-            mask_bool = attention_mask.bool()
-            dt = dt.masked_fill(~mask_bool.unsqueeze(-1), 0.0)
-            x_ssm = x_ssm.masked_fill(~mask_bool.unsqueeze(-1).unsqueeze(-1), 0.0)
-
-        y = self._ssd_chunked(x_ssm, b_ssm, c_ssm, dt).reshape(batch_size, seq_len, self.d_inner)
-        y = self.out_norm(y * F.silu(z))
-        out = x + self.out_proj(y)
-        if attention_mask is not None:
-            out = out.masked_fill(~attention_mask.bool().unsqueeze(-1), 0.0)
-        return out
 
 
 @dataclass(slots=True)

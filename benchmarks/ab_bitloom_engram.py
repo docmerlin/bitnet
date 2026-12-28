@@ -99,7 +99,6 @@ def run_arm(
         decoder_layers=(2, 1, 1),
         target_ratios=(2.5, 2.5, 2.5),
         mamba_d_state=16,
-        mamba_d_conv=4,
         mamba_expand=2,
         mamba_head_dim=32,
         mamba_chunk_size=32,

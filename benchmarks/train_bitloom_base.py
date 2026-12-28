@@ -2,8 +2,8 @@
 
 Trains the canonical 3-Stage BitLoom default (stage_dims=(256, 320, 384, 512),
 enc/dec=(2, 1, 1), target_ratios=(2.5, 2.5, 2.5), router_calibrated=True,
-dechunk_offset_conditioning=True, MoD-Loop R=4 cap=0.5 h0-gate) at B=16 x L=1024
-(16,384 B/step; 16,000 steps = 262.14 MB = 1 full epoch) on ``runs/corpora/bitloom_mix_v1/``.
+dechunk_offset_conditioning=True, MoD-Loop R=4 cap=0.5 h0-gate) at B=16 x 4 x L=1024
+(65,536 B/step with 4x gradient accumulation; 4,000 steps = 262.14 MB = 1 full epoch) on ``runs/corpora/bitloom_mix_v1/``.
 
 Features:
 - Full resumable checkpointing (model weights, 8-bit CMUD optimizer state, RNG state,
@@ -221,11 +221,15 @@ def render_dashboard(payload: dict, out_dir: Path) -> tuple[Path, Path]:
     mb_now = step_logs[-1]["mb_seen"]
     wall_hr = step_logs[-1]["wall_s"] / 3600.0
 
+    accum = int(payload.get("grad_accumulation_steps", 1))
+    b_str = f"{payload['batch_size']}x{accum}x{payload['seq_len']}" if accum > 1 else f"{payload['batch_size']}x{payload['seq_len']}"
+    n_layers_lbl = payload.get("n_layers_main", 6)
+    loops_lbl = payload.get("num_loops", 4)
     c = DualCanvas(1560, 960)
     c.text(
         28,
         36,
-        f"BitLoom-3S-6L Base Training ({payload['params']/1e6:.1f}M, 3-Stage + CalRouter + OffsetFiLM + MoD R=4, B={payload['batch_size']}x{payload['seq_len']})",
+        f"BitLoom-3S-{n_layers_lbl}L Base Training ({payload['params']/1e6:.1f}M, 3-Stage + CalRouter + OffsetFiLM + MoD R={loops_lbl}, B={b_str})",
         size=19,
         color="#f8fafc",
         bold=True,
@@ -351,8 +355,16 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Train BitLoom-3S-6L (56.6M) base model on 262 MB corpus.")
     parser.add_argument("--corpus-dir", type=str, default="runs/corpora/bitloom_mix_v1")
     parser.add_argument("--out-dir", type=str, default="runs/bitloom_56m_base")
-    parser.add_argument("--steps", type=int, default=16000)
+    parser.add_argument("--steps", type=int, default=4000)
     parser.add_argument("--batch-size", type=int, default=16)
+    parser.add_argument(
+        "--grad-accumulation-steps",
+        "--grad-accum",
+        dest="grad_accumulation_steps",
+        type=int,
+        default=4,
+        help="Microbatches accumulated per optimizer step (default: 4; amortizes CMUD Newton-Schulz)",
+    )
     parser.add_argument("--seq-len", type=int, default=1024)
     parser.add_argument("--n-layers-main", type=int, default=6)
     parser.add_argument("--num-loops", type=int, default=4)
@@ -381,14 +393,16 @@ def main() -> None:
     parser.add_argument("--lr", type=float, default=8e-4)
     parser.add_argument("--fallback-lr", type=float, default=3e-4)
     parser.add_argument("--weight-decay", type=float, default=0.05)
-    parser.add_argument("--warmup-steps", type=int, default=500)
-    parser.add_argument("--log-every", type=int, default=100)
-    parser.add_argument("--eval-every", type=int, default=1000)
-    parser.add_argument("--mixer", choices=("mamba3", "mamba2", "transformer"), default="mamba3")
+    parser.add_argument("--warmup-steps", type=int, default=125)
+    parser.add_argument("--log-every", type=int, default=25)
+    parser.add_argument("--eval-every", type=int, default=250)
+    parser.add_argument("--mixer", choices=("mamba3", "transformer"), default="mamba3")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--replot-only", action="store_true")
     args = parser.parse_args()
+    if args.grad_accumulation_steps < 1:
+        raise ValueError(f"--grad-accumulation-steps must be >= 1, got {args.grad_accumulation_steps}")
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -476,6 +490,7 @@ def main() -> None:
     train_cfg = HNetTrainingConfig(
         steps=args.steps,
         batch_size=args.batch_size,
+        grad_accumulation_steps=args.grad_accumulation_steps,
         learning_rate=args.lr,
         fallback_learning_rate=args.fallback_lr,
         weight_decay=args.weight_decay,
@@ -501,6 +516,9 @@ def main() -> None:
     )
     trainer = MLXHNetTrainer(model, corpus, train_cfg)
 
+    bytes_per_step = args.batch_size * args.seq_len * args.grad_accumulation_steps
+    mb_target = args.steps * bytes_per_step / 1e6
+
     if args.resume and (latest_dir / "trainer_state.json").exists():
         _load_optimizer_state(trainer, latest_dir / "optimizer_state.safetensors")
         st = json.loads((latest_dir / "trainer_state.json").read_text(encoding="utf-8"))
@@ -515,17 +533,15 @@ def main() -> None:
             val_logs = prev.get("val_logs", [])
         print(
             f"[resume] Resumed at step {start_step}/{args.steps} "
-            f"({start_step * args.batch_size * args.seq_len / 1e6:.2f} MB, wall={train_wall/3600:.2f}h, best_val={best_val_bpb:.3f})",
+            f"({start_step * bytes_per_step / 1e6:.2f} MB, wall={train_wall/3600:.2f}h, best_val={best_val_bpb:.3f})",
             flush=True,
         )
-
-    bytes_per_step = args.batch_size * args.seq_len
-    mb_target = args.steps * bytes_per_step / 1e6
 
     print(
         f"=== BitLoom-3S-{args.n_layers_main}L Base Training ===\n"
         f"params={n_params/1e6:.2f}M | stages={cfg.stage_dims} | ratios={cfg.target_ratios} | "
-        f"B={args.batch_size}x{args.seq_len} ({bytes_per_step} B/step) | steps={args.steps} ({mb_target:.2f} MB) | "
+        f"B={args.batch_size}x{args.grad_accumulation_steps}x{args.seq_len} ({bytes_per_step} B/step) | "
+        f"steps={args.steps} ({mb_target:.2f} MB) | "
         f"lr={args.lr} fallback_lr={args.fallback_lr} warmup={args.warmup_steps}",
         flush=True,
     )
@@ -549,6 +565,7 @@ def main() -> None:
             "steps_target": args.steps,
             "step_done": step_done,
             "batch_size": args.batch_size,
+            "grad_accumulation_steps": args.grad_accumulation_steps,
             "seq_len": args.seq_len,
             "mb_target": mb_target,
             "steady_bps": steady_bps,

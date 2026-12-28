@@ -83,7 +83,7 @@ def bitloom_config(*, num_stages: int = 3, **overrides) -> TernaryHNetConfig:
     Defaults to a **3-stage** SISO Mamba-3 H-Net (``mixer="mamba3"``,
     ``mamba_d_state=32``, ``target_ratios=(2.5, 2.5, 2.5)`` → ~15.6× cumulative
     compression, ``capacity_factor=1.2`` to avoid cubic static padding
-    inflation). Pass ``mixer="mamba2"``, ``num_stages=2``/``1``, or explicit
+    inflation). Pass ``mixer="transformer"``, ``num_stages=2``/``1``, or explicit
     ``TernaryHNetConfig`` keyword overrides to customize.
     """
     if num_stages not in _BITLOOM_STAGE_PRESETS:

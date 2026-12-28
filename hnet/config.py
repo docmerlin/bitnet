@@ -46,12 +46,9 @@ class TernaryHNetConfig:
     # Isotropic encoder/decoder mixer type:
     # - "mamba3": SISO Mamba-3 (exponential-trapezoidal discretization + complex
     #   data-dependent RoPE on B/C + BC RMSNorm; fused Metal SSD & decode).
-    # - "mamba2": O(L) chunked State Space Duality (SSD) + causal depthwise conv
-    #   (faithful to arXiv:2507.07955; O(1) constant-memory streaming decode).
     # - "transformer": local-window ternary RoPE + SwiGLU transformer blocks.
     mixer: str = "mamba3"
     mamba_d_state: int = 32
-    mamba_d_conv: int = 4
     mamba_expand: int = 2
     mamba_head_dim: int = 64
     mamba_chunk_size: int = 64
@@ -171,23 +168,25 @@ class TernaryHNetConfig:
             if enc < 0 or dec < 0:
                 raise ValueError(f"stage {idx} encoder/decoder layer counts must be non-negative")
 
-        if self.mixer not in ("mamba2", "mamba3", "transformer"):
+        if self.mixer not in ("mamba3", "transformer"):
             raise ValueError(
-                f"unsupported mixer: {self.mixer!r} (expected 'mamba2', 'mamba3', or 'transformer')"
+                f"unsupported mixer: {self.mixer!r} (expected 'mamba3' or 'transformer')"
             )
-        if self.mamba_d_state <= 0 or self.mamba_d_conv < 1 or self.mamba_expand < 1:
-            raise ValueError("mamba_d_state, mamba_d_conv, and mamba_expand must be positive")
+        if self.mamba_d_state <= 0 or self.mamba_expand < 1:
+            raise ValueError("mamba_d_state and mamba_expand must be positive")
         if self.mamba_head_dim <= 0 or self.mamba_chunk_size <= 0:
             raise ValueError("mamba_head_dim and mamba_chunk_size must be positive")
-        if self.mixer in ("mamba2", "mamba3"):
+        if self.mixer == "mamba3":
+            if self.mamba_d_state % 2 != 0:
+                raise ValueError(
+                    f"mamba3 requires even mamba_d_state for complex RoPE pairs, got {self.mamba_d_state}"
+                )
             for idx, dim in enumerate(stage_dims[:-1]):
                 d_inner = dim * self.mamba_expand
                 if d_inner % self.mamba_head_dim != 0:
                     raise ValueError(
                         f"stage {idx} d_inner ({d_inner}) must be divisible by mamba_head_dim ({self.mamba_head_dim})"
                     )
-        if self.mixer == "mamba3" and self.mamba_d_state % 2 != 0:
-            raise ValueError(f"mamba3 requires even mamba_d_state for complex RoPE pairs, got {self.mamba_d_state}")
         if self.stage_heads is None:
             resolved_heads = tuple(max(d // 64, 1) for d in stage_dims[:-1])
             object.__setattr__(self, "stage_heads", resolved_heads)

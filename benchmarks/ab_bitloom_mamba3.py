@@ -331,7 +331,6 @@ def main() -> None:
     val_slices = _load_val_slices(manifest, seq_len=args.seq_len, seqs_per_domain=16)
 
     arms = [
-        ("mamba2_n64", "mamba2", 64),
         ("mamba3_n32", "mamba3", 32),
         ("mamba3_n64", "mamba3", 64),
     ]

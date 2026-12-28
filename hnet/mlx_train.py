@@ -44,7 +44,7 @@ class HNetCMUD(CMUD):
 
     Routes:
     - ``byte_embeddings.weight`` and ``output_head.weight`` -> embedding C-Lion
-    - ``conv_weight`` (2D depthwise ``[C, d_conv]``), ``q_proj``/``k_proj``
+    - ``short_conv_weight`` (Engram depthwise conv), ``q_proj``/``k_proj``
       (identity-init cosine router), ``residual_proj`` (zero-init residual),
       BitLoom's tiny ``loop_hc``/``span_cond``/``loop_gate`` projections, and
       all 1D SSM/norm params -> fallback C-Lion (never MUD-whitened)
@@ -70,8 +70,7 @@ class HNetCMUD(CMUD):
         if cls._is_embedding_parameter(path, parameter):
             return False
         if (
-            path.endswith(".conv_weight")
-            or path.endswith(".short_conv_weight")
+            path.endswith(".short_conv_weight")
             or path.endswith(".router.q_proj.weight")
             or path.endswith(".router.k_proj.weight")
             or path.endswith(".residual_proj.weight")
@@ -563,8 +562,34 @@ class MLXHNetTrainer:
                         rf_usage_acc = [a + b for a, b in zip(rf_usage_acc, cur_usage)]
                         rf_score_acc = [a + b for a, b in zip(rf_score_acc, cur_score)]
                 # Async launch across microbatches keeps peak memory bounded with zero CPU sync.
+                # Include accumulated scalars and deferred RFMoE stats so the prior microbatch's
+                # forward graph can be freed immediately instead of staying live until step end.
                 if accum > 1 and micro + 1 < accum:
-                    mx.async_eval(total_grad)
+                    async_items = [
+                        total_grad,
+                        loss_acc,
+                        ce_acc,
+                        ratio_acc,
+                        comp_acc,
+                        b_frac_acc,
+                        gate_acc,
+                        overflow_acc,
+                        max_b_acc,
+                        mod_ratio_acc,
+                        mod_ovf_acc,
+                        rf_density_acc,
+                        rf_locality_acc,
+                        rf_diversity_acc,
+                    ]
+                    if (
+                        rf_fire_acc is not None
+                        and rf_usage_acc is not None
+                        and rf_score_acc is not None
+                    ):
+                        async_items.extend(rf_fire_acc)
+                        async_items.extend(rf_usage_acc)
+                        async_items.extend(rf_score_acc)
+                    mx.async_eval(*async_items)
         finally:
             if defer_tok is not None:
                 from mlx_model import _rfmoe_defer_ema
@@ -787,8 +812,9 @@ def load_hnet_model(directory: str | Path, *, dtype=mx.bfloat16) -> MLXTernaryHN
     """Load an exported :class:`MLXTernaryHNetModel` from ``directory``."""
     src = Path(directory)
     raw_cfg = json.loads((src / "config.json").read_text(encoding="utf-8"))
-    # Preserve legacy checkpoints saved before Engram / Mamba-3 defaults existed.
-    raw_cfg.setdefault("mixer", "mamba2")
+    # Preserve checkpoints saved before Engram defaults or with retired mamba_d_conv.
+    raw_cfg.pop("mamba_d_conv", None)
+    raw_cfg.setdefault("mixer", "mamba3")
     raw_cfg.setdefault("byte_ngram_embeddings", False)
     raw_cfg.setdefault("core_engram", False)
     for key in (
@@ -876,6 +902,14 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seq-len", type=int, default=None, help="Sequence length (default: 1024 for bitnet, 512 for transformer)")
     parser.add_argument("--steps", type=int, default=200)
     parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument(
+        "--grad-accumulation-steps",
+        "--grad-accum",
+        dest="grad_accumulation_steps",
+        type=int,
+        default=None,
+        help="Microbatches accumulated per optimizer step (default: 4 for bitnet, 1 for transformer)",
+    )
     parser.add_argument("--bitloom-stages", type=int, choices=(1, 2, 3), default=3, help="Default H-Net stage count for --main-backend bitnet (default: 3)")
     parser.add_argument("--stage-dims", type=int, nargs="+", default=None)
     parser.add_argument("--encoder-layers", type=int, nargs="+", default=None)
@@ -942,7 +976,7 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--capacity-anneal-factor", type=float, default=None)
     parser.add_argument("--capacity-anneal-after", type=float, default=0.25)
     parser.add_argument("--capacity-buckets", type=float, nargs="+", default=None)
-    parser.add_argument("--mixer", choices=("mamba3", "mamba2", "transformer"), default="mamba3")
+    parser.add_argument("--mixer", choices=("mamba3", "transformer"), default="mamba3")
     parser.add_argument("--dtype", choices=("bfloat16", "float16", "float32"), default="bfloat16")
     parser.add_argument("--mud-eight-bit", action="store_true")
     parser.add_argument("--mud-momentum-start", type=float, default=0.85)
@@ -982,6 +1016,7 @@ def _resolve_cli_configs(args: argparse.Namespace) -> tuple[TernaryHNetConfig, i
             hidden_gate = mod_cap is not None
         ffn_subln = False if args.no_bitnet_ffn_subln else True
         mud_max_row_rms = 0.5 if args.mud_max_row_rms is None else (None if args.mud_max_row_rms <= 0 else float(args.mud_max_row_rms))
+        grad_accum = 4 if args.grad_accumulation_steps is None else int(args.grad_accumulation_steps)
     else:
         if args.bitnet_rfmoe:
             raise ValueError("--bitnet-rfmoe requires --main-backend bitnet")
@@ -992,6 +1027,9 @@ def _resolve_cli_configs(args: argparse.Namespace) -> tuple[TernaryHNetConfig, i
         hidden_gate = False if args.no_hidden_loop_gate else bool(args.hidden_loop_gate)
         ffn_subln = bool(args.bitnet_ffn_subln) and not args.no_bitnet_ffn_subln
         mud_max_row_rms = None if args.mud_max_row_rms is None or args.mud_max_row_rms <= 0 else float(args.mud_max_row_rms)
+        grad_accum = 1 if args.grad_accumulation_steps is None else int(args.grad_accumulation_steps)
+    if grad_accum < 1:
+        raise ValueError(f"--grad-accumulation-steps must be >= 1, got {grad_accum}")
 
     cfg = TernaryHNetConfig(
         stage_dims=tuple(args.stage_dims) if args.stage_dims is not None else base_cfg.stage_dims,
@@ -1058,6 +1096,7 @@ def _resolve_cli_configs(args: argparse.Namespace) -> tuple[TernaryHNetConfig, i
         "ffn_subln": ffn_subln,
         "mud_max_row_rms": mud_max_row_rms,
         "rfmoe_backend": rfmoe_backend,
+        "grad_accumulation_steps": grad_accum,
     }
     return cfg, seq_len, bitloom_opts
 
@@ -1107,6 +1146,7 @@ def main() -> None:
     train_cfg = HNetTrainingConfig(
         steps=args.steps,
         batch_size=args.batch_size,
+        grad_accumulation_steps=bitloom_opts["grad_accumulation_steps"],
         learning_rate=args.lr,
         mud_eight_bit=args.mud_eight_bit,
         mud_momentum_start=args.mud_momentum_start,

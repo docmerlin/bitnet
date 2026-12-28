@@ -17,7 +17,6 @@ from hnet.layers import (
     ChunkLayer,
     DeChunkLayer,
     RoutingModule,
-    TernaryMamba2Block,
     ratio_loss,
     ste_ones,
 )
@@ -52,26 +51,21 @@ class _IsotropicStack(nn.Module):
         config: TernaryHNetConfig,
     ) -> None:
         super().__init__()
-        if config.mixer == "mamba2":
-            self.blocks = nn.ModuleList(
-                TernaryMamba2Block(dim, config=config) for _ in range(num_layers)
-            )
-        elif config.mixer == "mamba3":
+        if config.mixer == "mamba3":
             raise NotImplementedError(
-                "PyTorch hnet.model does not implement mixer='mamba3'; use MLX (hnet.mlx_model) or mixer='mamba2'."
+                "PyTorch hnet.model only implements mixer='transformer'; use MLX (hnet.mlx_model) for mixer='mamba3'."
             )
-        else:
-            self.blocks = nn.ModuleList(
-                TransformerBlock(
-                    dim,
-                    num_heads,
-                    config=config,
-                    ffn_multiplier=config.ffn_multiplier_stage,
-                    local_window=config.local_window,
-                    causal=True,
-                )
-                for _ in range(num_layers)
+        self.blocks = nn.ModuleList(
+            TransformerBlock(
+                dim,
+                num_heads,
+                config=config,
+                ffn_multiplier=config.ffn_multiplier_stage,
+                local_window=config.local_window,
+                causal=True,
             )
+            for _ in range(num_layers)
+        )
 
     def forward(self, x: torch.Tensor, *, attention_mask: torch.Tensor | None = None) -> torch.Tensor:
         hidden = x
