@@ -8,10 +8,14 @@ import pytest
 
 from hnet.distill import (
     DistillByteCorpus,
+    merge_distill_shards,
     project_bpe_topk_to_bytes,
     save_distill_shard,
     soft_byte_kl_loss,
 )
+from hnet.config import TernaryHNetConfig
+from hnet.mlx_model import MLXTernaryHNetModel
+from hnet.mlx_train import HNetTrainingConfig, MLXHNetTrainer, _build_cli_parser
 
 
 def test_project_bpe_topk_to_bytes_exact_prefix_marginalization() -> None:
@@ -108,3 +112,106 @@ def test_soft_byte_kl_loss_minimum_fallback_and_shard_roundtrip(tmp_path) -> Non
     batch = corpus.sample_batch(3, np.random.default_rng(0))
     # Since s_ids[:, 0] == raw_bytes, teacher_ids[:, :, 0] must exactly equal tokens[:, 1:]!
     assert mx.array_equal(batch["teacher_ids"][:, :, 0], batch["tokens"][:, 1:]).item()
+
+
+def test_uint8_compressed_shard_and_merge_distill_shards(tmp_path) -> None:
+    """Verify uint8+deflate roundtrip and multi-teacher byte-space ensembling with fallback."""
+    raw = np.array([ord("a"), ord("b"), ord("c"), ord("d")], dtype=np.uint8)
+
+    # Teacher 1: covers pos 0 (0.8 'a', 0.2 'x'), pos 1 (1.0 'b'), uncovered at pos 2, covers pos 3
+    ids1 = np.array([[ord("a"), ord("x")], [ord("b"), 0], [0, 0], [ord("d"), 0]], dtype=np.uint8)
+    probs1 = np.array([[0.8, 0.2], [1.0, 0.0], [0.0, 0.0], [1.0, 0.0]], dtype=np.float32)
+
+    # Teacher 2: covers pos 0 (0.4 'a', 0.6 'y'), uncovered at pos 1, covers pos 2 (0.7 'c', 0.3 'z'), uncovered at pos 3
+    ids2 = np.array([[ord("a"), ord("y")], [0, 0], [ord("c"), ord("z")], [0, 0]], dtype=np.uint8)
+    probs2 = np.array([[0.4, 0.6], [0.0, 0.0], [0.7, 0.3], [0.0, 0.0]], dtype=np.float32)
+
+    p1 = save_distill_shard(tmp_path / "t1.npz", raw, ids1, probs1, quantize_uint8=True, compressed=True)
+    p2 = save_distill_shard(tmp_path / "t2.npz", raw, ids2, probs2, quantize_uint8=True, compressed=True)
+    merged_p = merge_distill_shards([p1, p2], tmp_path / "merged.npz", weights=[0.5, 0.5], max_byte_targets=4)
+
+    data = np.load(str(merged_p))
+    assert "target_probs_u8" in data
+    m_ids = data["target_ids"]
+    m_probs = data["target_probs_u8"].astype(np.float32) / 255.0
+
+    # Pos 0: 0.5*(0.8 'a' + 0.2 'x') + 0.5*(0.4 'a' + 0.6 'y') = 0.6 'a', 0.3 'y', 0.1 'x'
+    d0 = {int(m_ids[0, k]): float(m_probs[0, k]) for k in range(4) if m_probs[0, k] > 0}
+    assert d0[ord("a")] == pytest.approx(0.6, abs=1e-2)
+    assert d0[ord("y")] == pytest.approx(0.3, abs=1e-2)
+    assert d0[ord("x")] == pytest.approx(0.1, abs=1e-2)
+
+    # Pos 1: only teacher 1 covered -> renormalizes to 1.0 'b'
+    d1 = {int(m_ids[1, k]): float(m_probs[1, k]) for k in range(4) if m_probs[1, k] > 0}
+    assert d1 == {ord("b"): pytest.approx(1.0, abs=1e-2)}
+
+    # Pos 2: only teacher 2 covered -> renormalizes to 0.7 'c', 0.3 'z'
+    d2 = {int(m_ids[2, k]): float(m_probs[2, k]) for k in range(4) if m_probs[2, k] > 0}
+    assert d2[ord("c")] == pytest.approx(0.7, abs=1e-2)
+    assert d2[ord("z")] == pytest.approx(0.3, abs=1e-2)
+
+    # Verify ByteCorpus-compatible .batch(indices) alignment
+    raw_long = np.arange(32, 32 + 48, dtype=np.uint8)
+    ids_long = np.zeros((48, 2), dtype=np.uint8)
+    ids_long[:, 0] = raw_long
+    probs_long = np.zeros((48, 2), dtype=np.float32)
+    probs_long[:, 0] = 1.0
+    p_long = save_distill_shard(tmp_path / "long_u8.npz", raw_long, ids_long, probs_long, quantize_uint8=True)
+    corpus = DistillByteCorpus(p_long, seq_len=16, offset=4)
+    b = corpus.batch(np.array([0, 5], dtype=np.int64))
+    assert b["tokens"].shape == (2, 16)
+    assert b["teacher_ids"].shape == (2, 16, 2)
+    assert b["teacher_probs"].shape == (2, 16, 2)
+    # Position t predicts tokens[:, t + 1]
+    assert np.array_equal(b["teacher_ids"][:, :-1, 0], b["tokens"][:, 1:])
+    assert float(np.sum(b["teacher_probs"][:, -1])) == 0.0
+
+
+def test_mlx_hnet_trainer_compiled_distill_step_and_cli(tmp_path) -> None:
+    """Verify MLXHNetTrainer compiles and trains cleanly with DistillByteCorpus and grad accum."""
+    rng = np.random.default_rng(7)
+    n_bytes = 256
+    raw = rng.integers(32, 126, size=n_bytes, dtype=np.uint8)
+    s_ids = np.zeros((n_bytes, 4), dtype=np.uint8)
+    s_ids[:, 0] = raw
+    s_ids[:, 1] = np.roll(raw, 1)
+    s_probs = np.zeros((n_bytes, 4), dtype=np.float32)
+    s_probs[:, 0] = 0.8
+    s_probs[:, 1] = 0.2
+    shard = save_distill_shard(tmp_path / "train_shard.npz", raw, s_ids, s_probs, quantize_uint8=True)
+
+    corpus = DistillByteCorpus(shard, seq_len=32, offset=4)
+    cfg = TernaryHNetConfig(
+        stage_dims=(32, 64),
+        encoder_layers=(1,),
+        decoder_layers=(1,),
+        n_layers_main=1,
+        mixer="mamba3",
+    )
+    model = MLXTernaryHNetModel(cfg)
+    tcfg = HNetTrainingConfig(
+        steps=2,
+        batch_size=2,
+        learning_rate=1e-3,
+        warmup_steps=1,
+        grad_accumulation_steps=2,
+        compile_step=True,
+        distill_alpha=0.8,
+        distill_temperature=1.0,
+    )
+    trainer = MLXHNetTrainer(model, corpus, tcfg)
+    metrics = trainer.step(0)
+    metrics2 = trainer.step(1)
+    assert np.isfinite(metrics["loss"])
+    assert np.isfinite(metrics["ce_loss"])
+    assert np.isfinite(metrics2["loss"])
+    assert metrics["loss"] > 0.0
+
+    # Verify CLI argument parsing (without requiring --corpus when --distill-shard is set)
+    parser = _build_cli_parser()
+    args = parser.parse_args(
+        ["--distill-shard", str(shard), "--distill-alpha", "0.75", "--distill-temperature", "1.2"]
+    )
+    assert args.distill_shard == str(shard)
+    assert args.distill_alpha == pytest.approx(0.75)
+    assert args.distill_temperature == pytest.approx(1.2)

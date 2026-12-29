@@ -20,7 +20,11 @@ from mlx_decode_kernels import (
     pack_path_head_weights,
     path_decode_step_m1,
 )
-from mlx_path_kernel import path_triangular_solve, reference_triangular_solve
+from mlx_path_kernel import (
+    path_triangular_solve,
+    path_triangular_solve_unit_diag,
+    reference_triangular_solve,
+)
 from mlx_rfmoe_kernel import compact_routes, compacted_grouped_linear, rfmoe_m1_forward, routed_grouped_linear
 from mlx_ternary_kernel import (
     M1_PREP_MAX_DIM,
@@ -53,6 +57,24 @@ def _key_gate_logit_bias(key_gate: mx.array) -> mx.array:
     """Off-diagonal log-visibility bias for PaTH keys: 0 at g=1, -1e4 at g=0."""
     g = key_gate.astype(mx.float32)
     return mx.where(g > 0.0, mx.log(mx.maximum(g, 1e-6)), mx.array(-1e4, dtype=mx.float32))
+
+
+@mx.custom_function
+def _grad_fusion_barrier(x: mx.array) -> mx.array:
+    """Bit-exact identity that prevents mx.compile from fusing >31 backward fan-in buffers.
+
+    When a deep recurrent stack (>=8 layers) shares ``token_gate`` across
+    checkpointed PaTH layers, MLX's elementwise fusion pass can fold all layer
+    gradient contributions into a single Metal kernel exceeding the 31-buffer
+    hardware argument-table limit. A unit-axis ``mx.sum`` in the VJP inserts a
+    non-fusible reduction boundary with negligible cost (~1K floats).
+    """
+    return x
+
+
+@_grad_fusion_barrier.vjp
+def _grad_fusion_barrier_vjp(primals, cotangents, outputs):
+    return mx.sum(cotangents[..., None], axis=-1)
 
 
 _MEMORY_EPS = 1e-6
@@ -855,6 +877,82 @@ class MLXRFMoEExpert(nn.Module):
         return gate, contribution
 
 
+class MLXRFMoEBank(nn.Module):
+    """Stacked 3D ``[E, out, in]`` RFMoE expert bank for batched Metal routing and 3D MUD.
+
+    Replaces ``E`` separate :class:`MLXRFMoEExpert` modules with 5 contiguous 3D weight
+    tensors and one 1D FP32 ``bias`` vector, eliminating ``mx.stack`` copies on every
+    forward/backward pass and reducing MLX leaf tensor count by ``E``x (3.1x faster
+    8-bit CMUD at 56M, 1.73x at 500M, 2.73x faster compile).
+    """
+
+    def __init__(self, config: MLXBitNetConfig, num_experts: int, expert_dim: int, rank: int):
+        super().__init__()
+        self._config = config
+        self.num_experts = int(num_experts)
+        self.hidden_size = int(config.hidden_size)
+        self.expert_dim = int(expert_dim)
+        self.rank = int(rank)
+
+        def _u(out_d: int, in_d: int, scale: float = 1.0) -> mx.array:
+            bound = in_d**-0.5
+            w = mx.random.uniform(
+                low=-bound,
+                high=bound,
+                shape=(self.num_experts, out_d, in_d),
+            )
+            return w * scale if scale != 1.0 else w
+
+        self.a_gate = _u(self.rank, self.hidden_size)
+        self.b_gate = _u(self.expert_dim, self.rank)
+        self.w_up = _u(self.expert_dim, self.hidden_size)
+        mid_uses_hadamard = self.uses_hadamard(self.expert_dim)
+        if mid_uses_hadamard:
+            mid_eye = mx.hadamard_transform(mx.eye(self.expert_dim, dtype=mx.float32))
+        else:
+            mid_eye = mx.eye(self.expert_dim, dtype=mx.float32) * self.expert_dim
+        self.w_mid = mx.broadcast_to(
+            mid_eye[None, :, :], (self.num_experts, self.expert_dim, self.expert_dim)
+        ).astype(mx.float32)
+        self.w_mid = mx.array(self.w_mid)  # materialize distinct owned buffer
+        self.w_down = _u(self.hidden_size, self.expert_dim, scale=0.01)
+        self.bias = mx.full((self.num_experts,), 1e-6, dtype=mx.float32)
+
+    def uses_hadamard(self, in_dim: int) -> bool:
+        return bool(self._config.use_hadamard and (in_dim & (in_dim - 1) == 0))
+
+    def prepare_input(self, x: mx.array, in_dim: int) -> mx.array:
+        if self.uses_hadamard(in_dim):
+            x = mx.hadamard_transform(x)
+        quantized = mx.from_fp8(mx.to_fp8(x), x.dtype)
+        return x + mx.stop_gradient(quantized - x)
+
+    def effective_weight(
+        self,
+        weight: mx.array,
+        dtype,
+        cache_key: object | None = None,
+    ) -> mx.array:
+        cache = _effective_weight_cache.get()
+        key = None
+        if cache is not None and cache_key is not None:
+            key = (cache_key, str(dtype))
+            if key in cache:
+                return cache[key]
+        if self._config.per_tensor_weight_scale:
+            axis = (-2, -1) if weight.ndim >= 3 else None
+            weight_scale = mx.maximum(mx.mean(mx.abs(weight), axis=axis, keepdims=True), 1e-5)
+        else:
+            weight_scale = mx.maximum(mx.mean(mx.abs(weight), axis=-1, keepdims=True), 1e-5)
+        normalized = weight / weight_scale
+        ternary = mx.where(normalized > 0.5, 1.0, mx.where(normalized < -0.5, -1.0, 0.0))
+        quantized_weight = ternary * weight_scale
+        effective = (mx.stop_gradient(quantized_weight) + (weight - mx.stop_gradient(weight))).astype(dtype)
+        if cache is not None and key is not None:
+            cache[key] = effective
+        return effective
+
+
 class MLXRFMoE(nn.Module):
     def __init__(self, config: MLXBitNetConfig):
         super().__init__()
@@ -872,7 +970,8 @@ class MLXRFMoE(nn.Module):
             if config.rfmoe_backend == "auto"
             else config.rfmoe_backend
         )
-        self.experts = [MLXRFMoEExpert(config, expert_dim, rank) for _ in range(config.rfmoe_num_experts)]
+        self.bank = MLXRFMoEBank(config, config.rfmoe_num_experts, expert_dim, rank)
+        self.cold_experts: list[MLXRFMoEExpert] = []
         self.usage_ema = mx.full((config.rfmoe_num_experts,), 1.0 / config.rfmoe_num_experts)
         self.last_usage = mx.zeros((config.rfmoe_num_experts,))
         self.last_fire_rate = mx.zeros((config.rfmoe_num_experts,))
@@ -897,16 +996,69 @@ class MLXRFMoE(nn.Module):
             recurse=False,
         )
 
+    @property
+    def num_experts(self) -> int:
+        return self.bank.num_experts + len(self.cold_experts)
+
+    def all_biases_f32(self) -> mx.array:
+        """Return contiguous 1D float32 threshold biases ``[E_total]``."""
+        base = self.bank.bias.astype(mx.float32).reshape(-1)
+        if not self.cold_experts:
+            return base
+        cold = mx.concatenate([exp.bias.astype(mx.float32).reshape(-1) for exp in self.cold_experts], axis=0)
+        return mx.concatenate([base, cold], axis=0)
+
+    def get_expert_bias(self, index: int) -> float:
+        idx = index if index >= 0 else self.num_experts + index
+        if idx < self.bank.num_experts:
+            return float(self.bank.bias[idx].astype(mx.float32).item())
+        return float(self.cold_experts[idx - self.bank.num_experts].bias.astype(mx.float32).item())
+
+    def set_expert_bias(self, index: int, value: float) -> None:
+        idx = index if index >= 0 else self.num_experts + index
+        if idx < self.bank.num_experts:
+            arr = np.asarray(self.bank.bias.astype(mx.float32)).copy()
+            arr[idx] = float(value)
+            self.bank.bias = mx.array(arr, dtype=mx.float32)
+        else:
+            self.cold_experts[idx - self.bank.num_experts].bias = mx.array([float(value)], dtype=mx.float32)
+
+    def set_all_biases(self, values) -> None:
+        vals = np.asarray(values, dtype=np.float32).reshape(-1)
+        if vals.shape[0] != self.num_experts:
+            raise ValueError(f"Expected {self.num_experts} biases, got {vals.shape[0]}")
+        n_base = self.bank.num_experts
+        self.bank.bias = mx.array(vals[:n_base], dtype=mx.float32)
+        for i, exp in enumerate(self.cold_experts):
+            exp.bias = mx.array([float(vals[n_base + i])], dtype=mx.float32)
+
+    def _stacked_weights(self) -> tuple[mx.array, mx.array, mx.array, mx.array, mx.array]:
+        if not self.cold_experts:
+            return (
+                self.bank.a_gate,
+                self.bank.b_gate,
+                self.bank.w_up,
+                self.bank.w_mid,
+                self.bank.w_down,
+            )
+        w_dtype = self.bank.w_up.dtype
+        return (
+            mx.concatenate([self.bank.a_gate, mx.stack([e.a_gate.weight.astype(w_dtype) for e in self.cold_experts])], axis=0),
+            mx.concatenate([self.bank.b_gate, mx.stack([e.b_gate.weight.astype(w_dtype) for e in self.cold_experts])], axis=0),
+            mx.concatenate([self.bank.w_up, mx.stack([e.w_up.weight.astype(w_dtype) for e in self.cold_experts])], axis=0),
+            mx.concatenate([self.bank.w_mid, mx.stack([e.w_mid.weight.astype(w_dtype) for e in self.cold_experts])], axis=0),
+            mx.concatenate([self.bank.w_down, mx.stack([e.w_down.weight.astype(w_dtype) for e in self.cold_experts])], axis=0),
+        )
+
     def add_expert(self, bias: float = 10.0) -> MLXRFMoEExpert:
-        """Append a cold expert without changing existing expert parameters or keys."""
-        ref = self.experts[0]
-        ref_dtype = ref.w_up.weight.dtype
+        """Append a cold expert while keeping the stacked base bank natively freezable."""
+        ref_dtype = self.bank.w_up.dtype
         expert = MLXRFMoEExpert(self._config, self._expert_dim, self._rank)
         if ref_dtype != expert.w_up.weight.dtype:
             expert.set_dtype(ref_dtype)
         expert.bias = mx.array([float(bias)], dtype=mx.float32)
         expert.train(self.training)
-        self.experts.append(expert)
+        self.cold_experts.append(expert)
         self.usage_ema = mx.concatenate([self.usage_ema.astype(mx.float32), mx.zeros((1,), dtype=mx.float32)], axis=0)
         self.last_usage = mx.concatenate([self.last_usage.astype(mx.float32), mx.zeros((1,), dtype=mx.float32)], axis=0)
         self.last_fire_rate = mx.concatenate([self.last_fire_rate.astype(mx.float32), mx.zeros((1,), dtype=mx.float32)], axis=0)
@@ -928,81 +1080,81 @@ class MLXRFMoE(nn.Module):
         )
         return expert
 
-    @staticmethod
-    def _grouped_linear(x: mx.array, layers: list[MLXHBitLinear], expert_indices: mx.array) -> mx.array:
-        prepared = layers[0].prepare_input(x)
-        weights = mx.stack([layer.weight for layer in layers])
-        weights = layers[0].effective_weight(
+    def _grouped_linear(self, x: mx.array, weight: mx.array, in_dim: int, expert_indices: mx.array, cache_tag: str) -> mx.array:
+        prepared = self.bank.prepare_input(x, in_dim)
+        eff = self.bank.effective_weight(
+            weight,
             prepared.dtype,
-            weights,
-            tuple(id(layer) for layer in layers),
+            (id(self), cache_tag, id(weight), self._pin_generation),
         ).swapaxes(-1, -2)
         return mx.squeeze(
             mx.gather_mm(
                 prepared[:, None, :],
-                weights,
+                eff,
                 rhs_indices=expert_indices,
             ),
             axis=1,
         )
 
-    @staticmethod
     def _metal_grouped_linear(
-        x: mx.array, layers: list[MLXHBitLinear], active: mx.array, routes
+        self, x: mx.array, weight: mx.array, in_dim: int, active: mx.array, routes, cache_tag: str
     ) -> mx.array:
         shape = x.shape
-        prepared = layers[0].prepare_input(x.reshape(-1, shape[-1])).reshape(shape)
-        weights = layers[0].effective_weight(
+        prepared = self.bank.prepare_input(x.reshape(-1, shape[-1]), in_dim).reshape(shape)
+        eff = self.bank.effective_weight(
+            weight,
             prepared.dtype,
-            mx.stack([layer.weight for layer in layers]),
-            tuple(id(layer) for layer in layers),
+            (id(self), cache_tag, id(weight), self._pin_generation),
         )
-        return routed_grouped_linear(prepared, weights, active, routes)
+        return routed_grouped_linear(prepared, eff, active, routes)
 
-    @staticmethod
     def _hybrid_grouped_linear(
+        self,
         x: mx.array,
-        layers: list[MLXHBitLinear],
+        weight: mx.array,
+        in_dim: int,
         active: mx.array,
         expert_indices: mx.array,
         token_indices: mx.array,
         expert_offsets: mx.array,
+        cache_tag: str,
     ) -> mx.array:
         shape = x.shape
-        prepared = layers[0].prepare_input(x.reshape(-1, shape[-1])).reshape(shape)
-        weights = layers[0].effective_weight(
+        prepared = self.bank.prepare_input(x.reshape(-1, shape[-1]), in_dim).reshape(shape)
+        eff = self.bank.effective_weight(
+            weight,
             prepared.dtype,
-            mx.stack([layer.weight for layer in layers]),
-            tuple(id(layer) for layer in layers),
+            (id(self), cache_tag, id(weight), self._pin_generation),
         )
         return compacted_grouped_linear(
             prepared,
-            weights,
+            eff,
             active,
             expert_indices,
             token_indices,
             expert_offsets,
         )
 
-    def _scores_with_raw(self, flat: mx.array):
-        a_gates = [expert.a_gate for expert in self.experts]
+    def _scores_with_raw(self, flat: mx.array, a_gate_w: mx.array | None = None):
+        if a_gate_w is None:
+            a_gate_w = self._stacked_weights()[0]
         score_src = flat
         if self.norm_scores:
             xf = flat.astype(mx.float32)
             rms = mx.sqrt(mx.mean(xf * xf, axis=-1, keepdims=True) + 1e-6)
             score_src = (xf / rms).astype(flat.dtype)
-        score_input = a_gates[0].prepare_input(score_src)
-        a_gate = a_gates[0].effective_weight(
+        score_input = self.bank.prepare_input(score_src, self.bank.hidden_size)
+        a_gate = self.bank.effective_weight(
+            a_gate_w,
             score_input.dtype,
-            mx.stack([layer.weight for layer in a_gates]),
-            tuple(id(layer) for layer in a_gates),
+            (id(self), "a_gate", id(a_gate_w), self._pin_generation),
         )
         z = mx.einsum("td,erd->etr", score_input, a_gate)
         # Keep score norm and threshold subtraction in float32 so BF16 ULP
         # rounding cannot stall small bias-controller adjustments.
         z_f32 = z.astype(mx.float32)
         raw_score_f32 = mx.sqrt(mx.sum(z_f32 * z_f32, axis=-1) + 1e-12)
-        biases_f32 = mx.stack([expert.bias.astype(mx.float32) for expert in self.experts])
+        biases_f32 = self.all_biases_f32()[:, None]
         gate_stack = mx.maximum(raw_score_f32 - biases_f32, 0.0).astype(z.dtype)
         return z, gate_stack, raw_score_f32.astype(z.dtype)
 
@@ -1010,22 +1162,23 @@ class MLXRFMoE(nn.Module):
         z, gate_stack, _ = self._scores_with_raw(flat)
         return z, gate_stack
 
+    def _bias_sig(self):
+        return (id(self.bank.bias), *(id(exp.bias) for exp in self.cold_experts))
+
     def _metal_forward_arrays(self, x: mx.array):
         # Adaptive looping can bypass whole-step compilation. Trace the expert
         # block once per pinned inference cache even in that case, keying on
         # pin generation, theta, and bias array identities to avoid stale traces.
         cache = _effective_weight_cache.get()
-        first_up = self.experts[0].w_up
-        pinned = first_up._pinned_dense if first_up._pinned_dense is not None else first_up._pinned_packed
+        pinned = self._pinned_rfmoe_dense is not None or self._pinned_rfmoe_packed is not None
         if (
             not self.training
             and not _in_compiled_decode.get()
             and x.size == x.shape[-1]
             and cache is not None
-            and pinned is not None
+            and pinned
         ):
-            bias_sig = tuple(id(exp.bias) for exp in self.experts)
-            key = (("rfmoe_decode", id(self), self._pin_generation, float(self.theta), bias_sig), str(x.dtype))
+            key = (("rfmoe_decode", id(self), self._pin_generation, float(self.theta), self._bias_sig()), str(x.dtype))
             if key not in cache:
                 cache[key] = mx.compile(self._metal_forward)
             return cache[key](x)
@@ -1033,23 +1186,21 @@ class MLXRFMoE(nn.Module):
 
     def _metal_forward(self, x: mx.array):
         flat = x.reshape(-1, x.shape[-1])
-        z, gate_stack, raw_score = self._scores_with_raw(flat)
+        a_gate_w, b_gate_w, w_up_w, w_mid_w, w_down_w = self._stacked_weights()
+        z, gate_stack, raw_score = self._scores_with_raw(flat, a_gate_w)
         active = gate_stack >= self.theta
         routes = compact_routes(active)
-        b_gates = [expert.b_gate for expert in self.experts]
-        w_ups = [expert.w_up for expert in self.experts]
-        w_mids = [expert.w_mid for expert in self.experts]
-        w_downs = [expert.w_down for expert in self.experts]
-        gate = mx.sigmoid(self._metal_grouped_linear(z, b_gates, active, routes))
-        hidden = gate * self._metal_grouped_linear(flat[None, :, :], w_ups, active, routes)
-        hidden = nn.silu(self._metal_grouped_linear(hidden, w_mids, active, routes))
-        contribution = self._metal_grouped_linear(hidden, w_downs, active, routes)
+        gate = mx.sigmoid(self._metal_grouped_linear(z, b_gate_w, self._rank, active, routes, "b_gate"))
+        hidden = gate * self._metal_grouped_linear(flat[None, :, :], w_up_w, self.bank.hidden_size, active, routes, "w_up")
+        hidden = nn.silu(self._metal_grouped_linear(hidden, w_mid_w, self._expert_dim, active, routes, "w_mid"))
+        contribution = self._metal_grouped_linear(hidden, w_down_w, self._expert_dim, active, routes, "w_down")
         output = mx.sum(gate_stack[..., None] * contribution, axis=0)
         return output.reshape(x.shape), gate_stack, mx.mean(active), raw_score
 
     def _host_forward_arrays(self, x: mx.array):
         flat = x.reshape(-1, x.shape[-1])
-        z, gate_stack, raw_score = self._scores_with_raw(flat)
+        a_gate_w, b_gate_w, w_up_w, w_mid_w, w_down_w = self._stacked_weights()
+        z, gate_stack, raw_score = self._scores_with_raw(flat, a_gate_w)
 
         active = np.argwhere(np.array(gate_stack >= self.theta))
         output = mx.zeros_like(flat)
@@ -1058,113 +1209,82 @@ class MLXRFMoE(nn.Module):
             token_indices = mx.array(active[:, 1], dtype=mx.uint32)
             selected_z = z[expert_indices, token_indices]
             selected_gates = gate_stack[expert_indices, token_indices]
-            b_gates = [expert.b_gate for expert in self.experts]
-            w_ups = [expert.w_up for expert in self.experts]
-            w_mids = [expert.w_mid for expert in self.experts]
-            w_downs = [expert.w_down for expert in self.experts]
-            gate = mx.sigmoid(self._grouped_linear(selected_z, b_gates, expert_indices))
-            hidden = gate * self._grouped_linear(flat[token_indices], w_ups, expert_indices)
-            hidden = nn.silu(self._grouped_linear(hidden, w_mids, expert_indices))
-            contribution = self._grouped_linear(hidden, w_downs, expert_indices)
+            gate = mx.sigmoid(self._grouped_linear(selected_z, b_gate_w, self._rank, expert_indices, "b_gate"))
+            hidden = gate * self._grouped_linear(flat[token_indices], w_up_w, self.bank.hidden_size, expert_indices, "w_up")
+            hidden = nn.silu(self._grouped_linear(hidden, w_mid_w, self._expert_dim, expert_indices, "w_mid"))
+            contribution = self._grouped_linear(hidden, w_down_w, self._expert_dim, expert_indices, "w_down")
             output = output.at[token_indices].add(selected_gates[:, None] * contribution)
         hard_density = mx.array(active.shape[0] / max(gate_stack.size, 1))
         return output.reshape(x.shape), gate_stack, hard_density, raw_score
 
     def _hybrid_forward_arrays(self, x: mx.array):
         flat = x.reshape(-1, x.shape[-1])
-        z, gate_stack, raw_score = self._scores_with_raw(flat)
+        a_gate_w, b_gate_w, w_up_w, w_mid_w, w_down_w = self._stacked_weights()
+        z, gate_stack, raw_score = self._scores_with_raw(flat, a_gate_w)
         active = gate_stack >= self.theta
         active_pairs = np.argwhere(np.array(active))
         expert_indices = mx.array(active_pairs[:, 0], dtype=mx.uint32)
         token_indices = mx.array(active_pairs[:, 1], dtype=mx.uint32)
         expert_offsets = mx.array(
-            np.searchsorted(active_pairs[:, 0], np.arange(len(self.experts) + 1)),
+            np.searchsorted(active_pairs[:, 0], np.arange(self.num_experts + 1)),
             dtype=mx.uint32,
         )
-        b_gates = [expert.b_gate for expert in self.experts]
-        w_ups = [expert.w_up for expert in self.experts]
-        w_mids = [expert.w_mid for expert in self.experts]
-        w_downs = [expert.w_down for expert in self.experts]
         gate = mx.sigmoid(
             self._hybrid_grouped_linear(
-                z,
-                b_gates,
-                active,
-                expert_indices,
-                token_indices,
-                expert_offsets,
+                z, b_gate_w, self._rank, active, expert_indices, token_indices, expert_offsets, "b_gate"
             )
         )
         hidden = gate * self._hybrid_grouped_linear(
-            flat[None, :, :],
-            w_ups,
-            active,
-            expert_indices,
-            token_indices,
-            expert_offsets,
+            flat[None, :, :], w_up_w, self.bank.hidden_size, active, expert_indices, token_indices, expert_offsets, "w_up"
         )
-        hidden = nn.silu(self._hybrid_grouped_linear(
-            hidden,
-            w_mids,
-            active,
-            expert_indices,
-            token_indices,
-            expert_offsets,
-        ))
+        hidden = nn.silu(
+            self._hybrid_grouped_linear(
+                hidden, w_mid_w, self._expert_dim, active, expert_indices, token_indices, expert_offsets, "w_mid"
+            )
+        )
         contribution = self._hybrid_grouped_linear(
-            hidden,
-            w_downs,
-            active,
-            expert_indices,
-            token_indices,
-            expert_offsets,
+            hidden, w_down_w, self._expert_dim, active, expert_indices, token_indices, expert_offsets, "w_down"
         )
         output = mx.sum(gate_stack[..., None] * contribution, axis=0)
         return output.reshape(x.shape), gate_stack, mx.mean(active), raw_score
 
     def pin_stacked_weights(self, dtype, *, prefer_packed: bool = True) -> list[mx.array]:
-        """Pre-stack per-expert pinned weights for M=1 sparse early-exit decode."""
+        """Pre-stack / pack per-expert weights for M=1 sparse early-exit decode."""
         self.clear_pinned_stacked_weights()
         if not mx.metal.is_available():
             return []
         hidden = self._config.hidden_size
         if max(hidden, self._expert_dim, self._rank) > M1_PREP_MAX_DIM:
             return []
-        groups = [
-            [exp.a_gate for exp in self.experts],
-            [exp.b_gate for exp in self.experts],
-            [exp.w_up for exp in self.experts],
-            [exp.w_mid for exp in self.experts],
-            [exp.w_down for exp in self.experts],
-        ]
-        all_packed = (
+        weights = self._stacked_weights()
+        can_pack = (
             prefer_packed
-            and all(layer._pinned_packed is not None for grp in groups for layer in grp)
+            and not self._config.per_tensor_weight_scale
+            and _recurrent_quantized_matmul.get()
+            and all(w.shape[-1] % 32 == 0 and min(w.shape[-2], w.shape[-1]) >= 32 for w in weights)
         )
-        if all_packed:
-            packed_list = []
-            scales_list = []
-            group_sizes = []
-            for grp in groups:
-                packed_list.append(mx.stack([layer._pinned_packed[0] for layer in grp]))
-                scales_list.append(mx.stack([layer._pinned_packed[1].astype(dtype) for layer in grp]))
-                group_sizes.append(int(grp[0]._pinned_packed[2]))
-            self._pinned_rfmoe_packed = (
-                tuple(packed_list),
-                tuple(scales_list),
-                (group_sizes[0], group_sizes[1], group_sizes[3]),
-            )
-            self._pinned_rfmoe_dtype = dtype
-            self._pin_generation += 1
-            return [*packed_list, *scales_list]
+        if can_pack:
+            try:
+                packed_list = []
+                scales_list = []
+                group_sizes = []
+                for w in weights:
+                    slices = [pack_ternary_weight(w[e]) for e in range(self.num_experts)]
+                    packed_list.append(mx.stack([s[0] for s in slices]))
+                    scales_list.append(mx.stack([s[1].astype(dtype) for s in slices]))
+                    group_sizes.append(int(slices[0][2]))
+                self._pinned_rfmoe_packed = (
+                    tuple(packed_list),
+                    tuple(scales_list),
+                    (group_sizes[0], group_sizes[1], group_sizes[3]),
+                )
+                self._pinned_rfmoe_dtype = dtype
+                self._pin_generation += 1
+                return [*packed_list, *scales_list]
+            except ValueError:
+                pass
 
-        dense_list = []
-        for grp in groups:
-            if all(layer._pinned_dense is not None and layer._pinned_dense.dtype == dtype for layer in grp):
-                w = mx.stack([layer._pinned_dense for layer in grp])
-            else:
-                w = grp[0].effective_weight(dtype, mx.stack([layer.weight for layer in grp]))
-            dense_list.append(w)
+        dense_list = [self.bank.effective_weight(w, dtype) for w in weights]
         dummy_scale = mx.zeros((1,), dtype=dtype)
         self._pinned_rfmoe_dense = (tuple(dense_list), dummy_scale)
         self._pinned_rfmoe_dtype = dtype
@@ -1189,8 +1309,7 @@ class MLXRFMoE(nn.Module):
 
     def _fused_m1_forward(self, x: mx.array):
         flat = x.reshape(1, x.shape[-1])
-        biases = mx.concatenate([exp.bias.astype(mx.float32) for exp in self.experts], axis=0)
-        exp0 = self.experts[0]
+        biases = self.all_biases_f32()
         if self._pinned_rfmoe_packed is not None:
             ws, ss, (gd, gr, gh) = self._pinned_rfmoe_packed
             packed = True
@@ -1208,7 +1327,7 @@ class MLXRFMoE(nn.Module):
             ws[4], ss[4],
             biases,
             float(self.theta),
-            num_experts=len(self.experts),
+            num_experts=self.num_experts,
             hidden_dim=self._config.hidden_size,
             expert_dim=self._expert_dim,
             rank=self._rank,
@@ -1217,10 +1336,10 @@ class MLXRFMoE(nn.Module):
             group_r=gr,
             group_h=gh,
             norm_scores=self.norm_scores,
-            hadamard_x=exp0.a_gate.uses_hadamard,
-            hadamard_z=exp0.b_gate.uses_hadamard,
-            hadamard_h=exp0.w_mid.uses_hadamard,
-            hadamard_m=exp0.w_down.uses_hadamard,
+            hadamard_x=self.bank.uses_hadamard(self.bank.hidden_size),
+            hadamard_z=self.bank.uses_hadamard(self._rank),
+            hadamard_h=self.bank.uses_hadamard(self._expert_dim),
+            hadamard_m=self.bank.uses_hadamard(self._expert_dim),
         )
         return out.reshape(x.shape), gate_stack, hard_density, raw_score
 
@@ -1228,8 +1347,7 @@ class MLXRFMoE(nn.Module):
         if self._can_fused_m1(x):
             cache = _effective_weight_cache.get()
             if not _in_compiled_decode.get() and cache is not None:
-                bias_sig = tuple(id(exp.bias) for exp in self.experts)
-                key = (("rfmoe_m1_fused", id(self), self._pin_generation, float(self.theta), bias_sig), str(x.dtype))
+                key = (("rfmoe_m1_fused", id(self), self._pin_generation, float(self.theta), self._bias_sig()), str(x.dtype))
                 if key not in cache:
                     cache[key] = mx.compile(self._fused_m1_forward)
                 return cache[key](x)
@@ -1244,7 +1362,7 @@ class MLXRFMoE(nn.Module):
         total_toks = mx.maximum(sum(e[3] for e in entries), mx.array(1.0, dtype=mx.float32))
         fire_rate = sum(e[0] for e in entries) / total_toks
         usage = sum(e[1] for e in entries) / total_toks
-        score_mean = sum(e[2] for e in entries) / (total_toks * float(len(self.experts)))
+        score_mean = sum(e[2] for e in entries) / (total_toks * float(self.num_experts))
         first_gate, first_mask = entries[0][4], entries[0][5]
         self.last_gate = first_gate
         self.last_gate_mask = (
@@ -1267,7 +1385,7 @@ class MLXRFMoE(nn.Module):
         hard_density: mx.array,
         raw_score: mx.array | None = None,
     ) -> None:
-        if not self.training:
+        if not self.training or _in_compiled_decode.get():
             return
         v_mask = _rfmoe_valid_mask.get()
         active_f = (gate_stack >= self.theta).astype(mx.float32)
@@ -1303,9 +1421,10 @@ class MLXRFMoE(nn.Module):
         usage = last_usage / mx.maximum(mx.sum(last_usage), 1e-8)
         order = mx.argsort(self.usage_ema.astype(mx.float32))[::-1]
         ranked = usage[order]
-        ranks = mx.arange(1, len(self.experts) + 1, dtype=mx.float32)
+        n_exp = self.num_experts
+        ranks = mx.arange(1, n_exp + 1, dtype=mx.float32)
         target = ranks ** (-s)
-        target = (1.0 - alpha) * target / mx.sum(target) + alpha / len(self.experts)
+        target = (1.0 - alpha) * target / mx.sum(target) + alpha / n_exp
         locality = mx.sum(target * (mx.log(mx.maximum(target, 1e-8)) - mx.log(mx.maximum(ranked, 1e-8))))
         if self.last_gate_mask is not None and self.last_gate_mask.shape[0] == last_gate.shape[1]:
             m = self.last_gate_mask.astype(mx.float32)[None, :]
@@ -1318,7 +1437,7 @@ class MLXRFMoE(nn.Module):
         correlation = normalized @ normalized.T
         off_diagonal = correlation - mx.diag(mx.diag(correlation))
         diversity = mx.sum(mx.square(mx.maximum(off_diagonal, 0.0))) / max(
-            len(self.experts) * (len(self.experts) - 1), 1
+            n_exp * (n_exp - 1), 1
         )
         return density, locality, diversity
 
@@ -1410,6 +1529,11 @@ class MLXPaTHAttention(nn.Module):
         self.memory_m = mx.zeros((0, h, self.memory_dim, d), dtype=mx.float32)
         self.memory_z = mx.zeros((0, h, self.memory_dim), dtype=mx.float32)
         self.memory_initialized = mx.zeros((0,), dtype=mx.bool_)
+        self._empty_memory_ids: tuple[int, int, int] | None = (
+            id(self.memory_m),
+            id(self.memory_z),
+            id(self.memory_initialized),
+        )
         self.freeze(keys=["memory_m", "memory_z", "memory_initialized"], recurse=False)
 
     def reset_memory(self, batch_size: int | None = None) -> None:
@@ -1419,6 +1543,11 @@ class MLXPaTHAttention(nn.Module):
         self.memory_m = mx.zeros((batch_size, h, self.memory_dim, d), dtype=mx.float32)
         self.memory_z = mx.zeros((batch_size, h, self.memory_dim), dtype=mx.float32)
         self.memory_initialized = mx.zeros((batch_size,), dtype=mx.bool_)
+        self._empty_memory_ids = (
+            id(self.memory_m),
+            id(self.memory_z),
+            id(self.memory_initialized),
+        )
 
     def new_inference_cache(self, batch_size: int) -> "MLXPaTHInferenceCache":
         if self.config.use_topk_blocks:
@@ -2118,9 +2247,12 @@ class MLXPaTHAttention(nn.Module):
         wf = w.transpose(0, 2, 1, 3)
         beta_h = beta.transpose(0, 2, 1)
         gram = wf @ wf.transpose(0, 1, 3, 2)
-        eye = mx.eye(length, dtype=mx.float32)
-        system = eye + mx.tril(beta_h[..., None] * gram, k=-1)
-        t_inverse = self._path_solve(system, eye * beta_h[..., :, None], compile_friendly=False)
+        if self.config.use_path_kernel:
+            t_inverse = path_triangular_solve_unit_diag(beta_h[..., None] * gram, beta_h)
+        else:
+            eye = mx.eye(length, dtype=mx.float32)
+            system = eye + mx.tril(beta_h[..., None] * gram, k=-1)
+            t_inverse = self._path_solve(system, eye * beta_h[..., :, None], compile_friendly=False)
         wk = mx.tril(wf @ kf.transpose(0, 1, 3, 2), k=-1)
         q_used = qf if query_start <= 0 else qf[:, :, query_start:]
         qk = q_used @ kf.transpose(0, 1, 3, 2)
@@ -2162,6 +2294,8 @@ class MLXPaTHAttention(nn.Module):
         wf = w.transpose(0, 2, 1, 3).astype(mx.float32)
         beta_h = beta.transpose(0, 2, 1).astype(mx.float32)
         gram = wf @ wf.transpose(0, 1, 3, 2)
+        if self.config.use_path_kernel:
+            return path_triangular_solve_unit_diag(beta_h[..., None] * gram, beta_h)
         eye = mx.eye(length, dtype=mx.float32)
         system = eye + mx.tril(beta_h[..., None] * gram, k=-1)
         return self._path_solve(system, eye * beta_h[..., :, None], compile_friendly=True)
@@ -2321,20 +2455,33 @@ class MLXPaTHAttention(nn.Module):
         token_gate: mx.array | None = None,
         pointwise_path: bool = False,
         allow_topk: bool = True,
+        skip_empty_first: bool = False,
+        skip_final_update: bool = False,
     ):
         batch, length, hidden = x.shape
         q, k, v, w, beta, log_forget, _ = self._project(x, segment_ids, pointwise_path=pointwise_path)
         if token_gate is not None:
+            token_gate = _grad_fusion_barrier(token_gate)
             g_f = token_gate.astype(mx.float32)
             beta = beta * g_f[:, :, None]
             log_forget = log_forget * g_f[:, :, None]
         chunks = []
         bounds = self._chunk_bounds(length)
-        all_rows = mx.ones((batch,), dtype=mx.bool_)
+        last_index = len(bounds) - 1
+        need_memory_update = update_memory and (not skip_final_update or len(bounds) > 1)
+        all_rows = (
+            mx.ones((batch,), dtype=mx.bool_)
+            if (need_memory_update or (self.config.use_topk_blocks and allow_topk))
+            else None
+        )
         row_single_doc = (
-            all_rows
-            if segment_ids is None
-            else mx.all(segment_ids == segment_ids[:, :1], axis=1)
+            (
+                all_rows
+                if segment_ids is None
+                else mx.all(segment_ids == segment_ids[:, :1], axis=1)
+            )
+            if (self.config.use_topk_blocks and allow_topk)
+            else None
         )
         memory_seg = None if segment_ids is None else segment_ids[:, 0]
         # Local attention is chunk-independent, so run every chunk in one batched
@@ -2361,16 +2508,17 @@ class MLXPaTHAttention(nn.Module):
                 )
             else:
                 local = stacked[:, index]
-            memory_context = self._retrieve_memory(
-                q[:, :, start:end], memory_m, memory_z
-            ).astype(v.dtype)
-            gate = mx.sigmoid(self.memory_gate)[None, :, None, None]
-            mixed = (1.0 - gate) * local + gate * memory_context
-            if chunk_segments is not None and memory_seg is not None:
-                read_mask = memory_initialized[:, None] & (chunk_segments == memory_seg[:, None])
-                local = mx.where(read_mask[:, None, :, None], mixed, local)
-            else:
-                local = mx.where(memory_initialized[:, None, None, None], mixed, local)
+            if not (skip_empty_first and index == 0):
+                memory_context = self._retrieve_memory(
+                    q[:, :, start:end], memory_m, memory_z
+                ).astype(v.dtype)
+                gate = mx.sigmoid(self.memory_gate)[None, :, None, None]
+                mixed = (1.0 - gate) * local + gate * memory_context
+                if chunk_segments is not None and memory_seg is not None:
+                    read_mask = memory_initialized[:, None] & (chunk_segments == memory_seg[:, None])
+                    local = mx.where(read_mask[:, None, :, None], mixed, local)
+                else:
+                    local = mx.where(memory_initialized[:, None, None, None], mixed, local)
             if self.config.use_topk_blocks and allow_topk:
                 retrieved = self._topk_context(q[:, :, start:end], k, v, start)
                 if retrieved is not None:
@@ -2378,7 +2526,7 @@ class MLXPaTHAttention(nn.Module):
                     blended = (1.0 - topk_gate) * local + topk_gate * retrieved
                     # Cross-block retrieval would leak across packed documents.
                     local = mx.where(row_single_doc[:, None, None, None], blended, local)
-            if update_memory:
+            if update_memory and not (skip_final_update and index == last_index):
                 if chunk_segments is not None and memory_seg is not None:
                     end_seg = chunk_segments[:, -1]
                     reset_rows = (~memory_initialized) | (end_seg != memory_seg)
@@ -2406,7 +2554,8 @@ class MLXPaTHAttention(nn.Module):
                         key_weights=chunk_gate,
                     )
             chunks.append(local)
-        context = mx.concatenate(chunks, axis=2).transpose(0, 2, 1, 3).reshape(batch, length, hidden)
+        merged = chunks[0] if len(chunks) == 1 else mx.concatenate(chunks, axis=2)
+        context = merged.transpose(0, 2, 1, 3).reshape(batch, length, hidden)
         return self.out(context), memory_m, memory_z, memory_initialized
 
     def __call__(
@@ -2442,27 +2591,27 @@ class MLXPaTHAttention(nn.Module):
         token_gate = _path_token_gate.get()
         pointwise_path = _path_pointwise_mode.get()
         allow_topk = not _path_disable_topk.get()
+        skip_empty_first = self._empty_memory_ids == (
+            id(self.memory_m),
+            id(self.memory_z),
+            id(self.memory_initialized),
+        )
+        skip_final_update = not persist_memory
         if checkpoint_activations:
             run = activation_checkpoint(self, self.forward_arrays)
         else:
             run = self.forward_arrays
-        if token_gate is None and not pointwise_path and allow_topk:
-            output, memory_m, memory_z, memory_initialized = run(
-                x,
-                segment_ids,
-                *memory,
-                update_memory,
-            )
-        else:
-            output, memory_m, memory_z, memory_initialized = run(
-                x,
-                segment_ids,
-                *memory,
-                update_memory,
-                token_gate,
-                pointwise_path,
-                allow_topk,
-            )
+        output, memory_m, memory_z, memory_initialized = run(
+            x,
+            segment_ids,
+            *memory,
+            update_memory,
+            token_gate,
+            pointwise_path,
+            allow_topk,
+            skip_empty_first,
+            skip_final_update,
+        )
         # Default: do not write new memory tensors into Module state. Callers that
         # need inspectable buffers (unit tests, eager single-layer use) pass
         # persist_memory=True. Inference decode uses MLXPaTHInferenceCache.
@@ -2470,6 +2619,7 @@ class MLXPaTHAttention(nn.Module):
             self.memory_m = mx.stop_gradient(memory_m)
             self.memory_z = mx.stop_gradient(memory_z)
             self.memory_initialized = memory_initialized
+            self._empty_memory_ids = None
         return output
 
 
@@ -3980,7 +4130,10 @@ class MLXBitNet(nn.Module):
             if moe.usage_ema.dtype != mx.float32:
                 moe.usage_ema = moe.usage_ema.astype(mx.float32)
                 updated.append(moe.usage_ema)
-            for expert in moe.experts:
+            if moe.bank.bias.dtype != mx.float32:
+                moe.bank.bias = moe.bank.bias.astype(mx.float32)
+                updated.append(moe.bank.bias)
+            for expert in moe.cold_experts:
                 if expert.bias.dtype != mx.float32:
                     expert.bias = expert.bias.astype(mx.float32)
                     updated.append(expert.bias)
@@ -4068,7 +4221,7 @@ class MLXBitNet(nn.Module):
         updated: list[mx.array] = []
         moes = [block.moe for block in self.blocks if block.moe is not None]
         for moe_idx, moe in enumerate(moes):
-            n_exp = len(moe.experts)
+            n_exp = moe.num_experts
             rates_by_rank = self._rfmoe_staircase_target_rates(
                 n_exp, density_target, use_zipf=use_zipf, s=s, alpha=alpha
             )
@@ -4083,10 +4236,11 @@ class MLXBitNet(nn.Module):
             target_per_expert = np.empty(n_exp, dtype=np.float32)
             target_per_expert[order] = rates_by_rank
             step_deltas = float(bias_lr) * score_scale * (fire - target_per_expert)
-            for idx, expert in enumerate(moe.experts):
-                b_val = float(expert.bias.astype(mx.float32).item())
-                b_new = float(np.clip(b_val + float(step_deltas[idx]), -2.0, 20.0))
-                expert.bias = mx.array([b_new], dtype=mx.float32)
+            b_cur = np.asarray(moe.all_biases_f32())
+            b_new = np.clip(b_cur + step_deltas, -2.0, 20.0).astype(np.float32)
+            moe.set_all_biases(b_new)
+            updated.append(moe.bank.bias)
+            for expert in moe.cold_experts:
                 updated.append(expert.bias)
         if updated:
             mx.eval(*updated)
@@ -4113,7 +4267,7 @@ class MLXBitNet(nn.Module):
                 if freeze_existing:
                     exp.unfreeze(recurse=True)
                 added.append(exp)
-        object.__setattr__(self.config, "rfmoe_num_experts", len(moes[0].experts))
+        object.__setattr__(self.config, "rfmoe_num_experts", moes[0].num_experts)
         from mlx.utils import tree_flatten
 
         mx.eval(*[p for exp in added for _, p in tree_flatten(exp.parameters())])

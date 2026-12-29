@@ -34,7 +34,12 @@ from blt.mlx_data import ByteCorpus
 from benchmarks.long_horizon_2v3 import _decode_bytes, _visualize_hierarchy, evaluate_domains_detailed
 from benchmarks.train_multidomain_curve import DualCanvas, _draw_panel, _ema, _load_val_slices
 from hnet.mlx_main import bitloom_config, build_bitloom, main_config_for
-from hnet.mlx_train import HNetTrainingConfig, MLXHNetTrainer, load_hnet_model
+from hnet.mlx_train import (
+    HNetTrainingConfig,
+    MLXHNetTrainer,
+    load_hnet_model,
+    load_hnet_weights_into,
+)
 
 
 def _count_params(model) -> int:
@@ -120,6 +125,8 @@ def _sample_completion(
     prompt = mx.array([ids], dtype=mx.int32)
     rng = np.random.default_rng(seed)
 
+    was_training = model.training
+    model.eval()
     model.pin_inference_weights(prefer_packed=False)
     model.enable_compiled_decode()
     try:
@@ -161,11 +168,14 @@ def _sample_completion(
     finally:
         model.disable_compiled_decode()
         model.clear_pinned_inference_weights()
+        model.train(was_training)
 
     return _decode_bytes(gen, offset)
 
 
 def _bench_real_streaming(model, val_slices: dict[str, list[mx.array]], *, steps: int = 256) -> dict:
+    was_training = model.training
+    model.eval()
     model.pin_inference_weights(prefer_packed=False)
     model.enable_compiled_decode()
     try:
@@ -200,6 +210,7 @@ def _bench_real_streaming(model, val_slices: dict[str, list[mx.array]], *, steps
     finally:
         model.disable_compiled_decode()
         model.clear_pinned_inference_weights()
+        model.train(was_training)
 
     return {
         "mean_bytes_per_sec": float(np.mean([r["bytes_per_sec"] for r in by_dom.values()])),
@@ -366,8 +377,18 @@ def main() -> None:
         help="Microbatches accumulated per optimizer step (default: 4; amortizes CMUD Newton-Schulz)",
     )
     parser.add_argument("--seq-len", type=int, default=1024)
+    parser.add_argument("--seq-len-start", type=int, default=None, help="Optional shorter seq_len during early warmup (e.g. 512 -> 1024)")
+    parser.add_argument("--seq-len-warmup-ratio", type=float, default=0.0)
+    parser.add_argument("--stage-capacity-factors", type=float, nargs="+", default=None, help="Optional per-stage capacity multipliers (default: (1.20, 1.02, 1.02))")
     parser.add_argument("--n-layers-main", type=int, default=6)
     parser.add_argument("--num-loops", type=int, default=4)
+    parser.add_argument("--mod-loop-capacity", type=float, default=None, help="MoD-Loop capacity per extra loop (default: 0.5; 1.0 for --reasoning-sft)")
+    parser.add_argument("--no-mod-loop", action="store_true", help="Use learned un-capped dense gating instead of MoD-Loop capacity packing")
+    parser.add_argument("--mod-loop-threshold", type=float, default=0.5)
+    parser.add_argument("--loop-skip-threshold", type=float, default=0.0)
+    parser.add_argument("--mod-ratio-loss-weight", type=float, default=None)
+    parser.add_argument("--loop-gate-coef", type=float, default=None)
+    parser.add_argument("--reasoning-sft", action="store_true", help="Reasoning SFT preset: un-capped MoD-Loop (cap=1.0, mod_ratio_loss=0.0, loop_gate_coef=1e-3)")
     parser.add_argument("--ffn-subln", action="store_true", default=True)
     parser.add_argument("--no-ffn-subln", action="store_false", dest="ffn_subln")
     parser.add_argument("--per-tensor-weight-scale", action="store_true")
@@ -376,6 +397,9 @@ def main() -> None:
     parser.add_argument("--mtp-depth", type=int, default=0)
     parser.add_argument("--mtp-loss-coef", type=float, default=0.3)
     parser.add_argument("--init-from", type=str, default=None, help="Optional checkpoint dir to warm-start weights into a fresh schedule")
+    parser.add_argument("--distill-shard", type=str, default=None, help="Optional Byte-Trie KL teacher .npz shard")
+    parser.add_argument("--distill-alpha", type=float, default=0.8, help="Soft Byte-Trie KL blend weight when --distill-shard is set")
+    parser.add_argument("--distill-temperature", type=float, default=1.0)
     parser.add_argument("--mud-max-row-rms", type=float, default=0.5)
     parser.add_argument("--use-rfmoe", action="store_true")
     parser.add_argument("--rfmoe-num-experts", type=int, default=8)
@@ -430,13 +454,29 @@ def main() -> None:
     step_logs: list[dict] = []
     val_logs: list[dict] = []
 
+    if args.no_mod_loop:
+        mod_loop_cap = None
+    elif args.mod_loop_capacity is not None:
+        mod_loop_cap = float(args.mod_loop_capacity)
+    else:
+        mod_loop_cap = 1.0 if args.reasoning_sft else 0.5
+    loop_skip_threshold = float(args.loop_skip_threshold)
+    if args.reasoning_sft and mod_loop_cap is None and loop_skip_threshold <= 0.0:
+        loop_skip_threshold = 1e-4
+    mod_ratio_loss_weight = (
+        float(args.mod_ratio_loss_weight)
+        if args.mod_ratio_loss_weight is not None
+        else (0.0 if args.reasoning_sft else 0.03)
+    )
+    loop_gate_coef = (
+        float(args.loop_gate_coef)
+        if args.loop_gate_coef is not None
+        else (1e-3 if args.reasoning_sft else 0.0)
+    )
+
     if args.resume and (latest_dir / "model.safetensors").exists():
         print(f"[resume] Loading checkpoint from {latest_dir} ...", flush=True)
         model = load_hnet_model(latest_dir, dtype=mx.bfloat16)
-        cfg = model.config
-    elif args.init_from is not None:
-        print(f"[init-from] Warm-starting weights from {args.init_from} ...", flush=True)
-        model = load_hnet_model(args.init_from, dtype=mx.bfloat16)
         cfg = model.config
     else:
         cfg_overrides = {}
@@ -444,8 +484,9 @@ def main() -> None:
             cfg_overrides["byte_ngram_embeddings"] = bool(args.byte_ngram_embeddings)
         if args.core_engram is not None:
             cfg_overrides["core_engram"] = bool(args.core_engram)
-        if args.mtp_depth > 0:
-            cfg_overrides["mtp_depth"] = int(args.mtp_depth)
+        cfg_overrides["mtp_depth"] = int(args.mtp_depth)
+        if args.stage_capacity_factors is not None:
+            cfg_overrides["stage_capacity_factors"] = tuple(args.stage_capacity_factors)
         cfg = bitloom_config(
             num_stages=3,
             mixer=args.mixer,
@@ -477,20 +518,41 @@ def main() -> None:
             main_cfg,
             span_conditioning=True,
             adaptive_looping=True,
+            loop_skip_threshold=loop_skip_threshold,
             identity_path_gate=True,
             hard_concrete_gate=True,
-            mod_loop_capacity=0.5,
+            mod_loop_capacity=mod_loop_cap,
+            mod_loop_threshold=float(args.mod_loop_threshold),
             hidden_loop_gate=True,
         )
-        model.set_dtype(mx.bfloat16)
-        mx.eval(model.parameters())
+        if args.init_from is not None:
+            loaded_keys, newly_init = load_hnet_weights_into(model, args.init_from, dtype=mx.bfloat16)
+            print(
+                f"[init-from] Warm-started {len(loaded_keys)} tensors from {args.init_from} "
+                f"({len(newly_init)} newly initialized: {newly_init[:6]})",
+                flush=True,
+            )
+        else:
+            model.set_dtype(mx.bfloat16)
+            mx.eval(model.parameters())
 
     n_params = _count_params(model)
-    corpus = ByteCorpus(train_files, seq_len=args.seq_len, offset=cfg.offset)
+    if args.distill_shard:
+        from hnet.distill import DistillByteCorpus
+
+        corpus = DistillByteCorpus(args.distill_shard, seq_len=args.seq_len, offset=cfg.offset)
+        distill_alpha = float(args.distill_alpha)
+    else:
+        corpus = ByteCorpus(train_files, seq_len=args.seq_len, offset=cfg.offset)
+        distill_alpha = 0.0
     train_cfg = HNetTrainingConfig(
         steps=args.steps,
         batch_size=args.batch_size,
         grad_accumulation_steps=args.grad_accumulation_steps,
+        distill_alpha=distill_alpha,
+        distill_temperature=float(args.distill_temperature),
+        seq_len_start=args.seq_len_start,
+        seq_len_warmup_steps=int(round(args.steps * float(args.seq_len_warmup_ratio))),
         learning_rate=args.lr,
         fallback_learning_rate=args.fallback_lr,
         weight_decay=args.weight_decay,
@@ -503,7 +565,8 @@ def main() -> None:
         compile_step=True,
         log_every=args.log_every,
         seed=args.seed,
-        mod_ratio_loss_weight=0.03,
+        mod_ratio_loss_weight=mod_ratio_loss_weight,
+        loop_gate_coef=loop_gate_coef,
         mtp_loss_coef=args.mtp_loss_coef,
         rfmoe_density_target=args.rfmoe_density_target,
         rfmoe_bias_controller=True,
@@ -607,14 +670,21 @@ def main() -> None:
             eval_points.add(early_s)
     eval_points.add(end_step)
 
+    bytes_seen_total = (
+        int(round(step_logs[-1]["mb_seen"] * 1e6))
+        if step_logs
+        else start_step * bytes_per_step
+    )
     for s in range(start_step, end_step):
+        step_bytes = args.batch_size * trainer.active_seq_len_at(s) * args.grad_accumulation_steps
         t0 = time.perf_counter()
         row = trainer.step(s)
         dt = time.perf_counter() - t0
         train_wall += dt
         step_num = s + 1
-        mb_seen = step_num * bytes_per_step / 1e6
-        bps = bytes_per_step / max(dt, 1e-9)
+        bytes_seen_total += step_bytes
+        mb_seen = bytes_seen_total / 1e6
+        bps = step_bytes / max(dt, 1e-9)
 
         entry = {
             "step": step_num,

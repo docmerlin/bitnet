@@ -255,37 +255,123 @@ def save_distill_shard(
     byte_target_probs: np.ndarray,
     *,
     doc_starts: np.ndarray | None = None,
+    quantize_uint8: bool = False,
+    compressed: bool = True,
 ) -> Path:
-    """Save projected byte-level soft teacher targets into a compressed ``.npz`` shard."""
+    """Save projected byte-level soft teacher targets into an ``.npz`` shard.
+
+    When ``quantize_uint8=True``, stores probabilities as ``uint8`` in ``0..255``
+    (paired with ``compressed=True`` / deflate) for ~4x smaller disk footprint.
+    """
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
+    probs = np.asarray(byte_target_probs, dtype=np.float32)
+    payload: dict[str, np.ndarray] = {
         "raw_bytes": np.asarray(raw_bytes, dtype=np.uint8),
         "target_ids": np.asarray(byte_target_ids, dtype=np.uint8),
-        "target_probs": np.asarray(byte_target_probs, dtype=np.float16),
     }
+    if quantize_uint8:
+        payload["target_probs_u8"] = np.clip(np.rint(probs * 255.0), 0.0, 255.0).astype(np.uint8)
+    else:
+        payload["target_probs"] = probs.astype(np.float16)
     if doc_starts is not None:
         payload["doc_starts"] = np.asarray(doc_starts, dtype=np.int64)
-    np.savez(str(out), **payload)
+    saver = np.savez_compressed if compressed else np.savez
+    saver(str(out), **payload)
     return out
+
+
+def merge_distill_shards(
+    shard_paths: Sequence[str | Path],
+    out_path: str | Path,
+    *,
+    weights: Sequence[float] | None = None,
+    max_byte_targets: int = 8,
+    quantize_uint8: bool = True,
+    compressed: bool = True,
+) -> Path:
+    """Ensemble multiple Byte-Trie teacher shards over identical ``raw_bytes``.
+
+    Teachers may use completely different BPE tokenizers (e.g. Qwen3.5 + OLMo-3):
+    because each shard lives in the universal 256-byte space, weighted probability
+    averaging fills each teacher's mid-token entropy blind spots with the others'
+    fresh token-boundary distributions. If a teacher has zero coverage on byte ``i``,
+    remaining covered teachers automatically renormalize to 1.0.
+    """
+    if not shard_paths:
+        raise ValueError("merge_distill_shards requires at least one shard")
+    shards = [np.load(str(p)) for p in shard_paths]
+    raw_ref = np.asarray(shards[0]["raw_bytes"], dtype=np.uint8)
+    for idx, sh in enumerate(shards[1:], start=1):
+        rb = np.asarray(sh["raw_bytes"], dtype=np.uint8)
+        if rb.shape != raw_ref.shape or not np.array_equal(rb, raw_ref):
+            raise ValueError(f"Shard {idx} raw_bytes do not match shard 0")
+    w = [1.0 / len(shards)] * len(shards) if weights is None else [float(x) for x in weights]
+    if len(w) != len(shards) or any(x < 0.0 for x in w) or sum(w) <= 0.0:
+        raise ValueError("weights must match shard_paths with positive sum")
+
+    id_arrs = [np.asarray(sh["target_ids"], dtype=np.uint8) for sh in shards]
+    prob_arrs = [
+        (np.asarray(sh["target_probs_u8"], dtype=np.float32) / 255.0)
+        if "target_probs_u8" in sh
+        else np.asarray(sh["target_probs"], dtype=np.float32)
+        for sh in shards
+    ]
+    n_bytes = int(raw_ref.shape[0])
+    out_ids = np.zeros((n_bytes, max_byte_targets), dtype=np.uint8)
+    out_probs = np.zeros((n_bytes, max_byte_targets), dtype=np.float32)
+
+    for pos in range(n_bytes):
+        buckets: dict[int, float] = {}
+        w_sum = 0.0
+        for s_idx in range(len(shards)):
+            row_p = prob_arrs[s_idx][pos]
+            row_sum = float(np.sum(row_p))
+            if row_sum <= 1e-6:
+                continue
+            scale = w[s_idx] / row_sum
+            w_sum += w[s_idx]
+            row_id = id_arrs[s_idx][pos]
+            for k in range(row_p.shape[0]):
+                p = float(row_p[k])
+                if p > 0.0:
+                    b_val = int(row_id[k])
+                    buckets[b_val] = buckets.get(b_val, 0.0) + p * scale
+        if w_sum > 0.0 and buckets:
+            items = sorted(buckets.items(), key=lambda kv: kv[1], reverse=True)[:max_byte_targets]
+            kept = sum(p for _, p in items)
+            if kept > 0.0:
+                inv = 1.0 / kept
+                for slot, (b_val, p) in enumerate(items):
+                    out_ids[pos, slot] = b_val
+                    out_probs[pos, slot] = p * inv
+
+    return save_distill_shard(
+        out_path,
+        raw_ref,
+        out_ids,
+        out_probs,
+        quantize_uint8=quantize_uint8,
+        compressed=compressed,
+    )
 
 
 class DistillByteCorpus:
     """Windowed byte corpus paired with pre-projected sparse teacher byte distributions.
 
-    Each sampled sequence of ``seq_len + 1`` tokens aligns:
-    - ``tokens[:, :-1]`` (input bytes shifted by ``offset``)
-    - ``tokens[:, 1:]``  (hard next-byte targets)
-    - ``teacher_ids``    ``[B, seq_len, K_b]`` int32 (shifted by ``offset``)
-    - ``teacher_probs``  ``[B, seq_len, K_b]`` float32 (normalized per covered byte,
-      0.0 where teacher coverage fell back to hard CE)
+    Supports both standalone ``sample_batch(batch_size, rng)`` (seq_len + 1 layout)
+    and ``ByteCorpus``-compatible ``batch(indices)`` (seq_len layout aligned with
+    ``shifted_labels`` in :class:`hnet.mlx_train.MLXHNetTrainer`).
     """
 
     def __init__(self, shard_path: str | Path, *, seq_len: int, offset: int = 4) -> None:
         data = np.load(str(shard_path))
         self.raw_bytes = np.asarray(data["raw_bytes"], dtype=np.uint8)
         self.target_ids = np.asarray(data["target_ids"], dtype=np.uint8)
-        self.target_probs = np.asarray(data["target_probs"], dtype=np.float16)
+        if "target_probs_u8" in data:
+            self.target_probs = (np.asarray(data["target_probs_u8"], dtype=np.float32) / 255.0).astype(np.float16)
+        else:
+            self.target_probs = np.asarray(data["target_probs"], dtype=np.float16)
         self.seq_len = int(seq_len)
         self.offset = int(offset)
         self.k_bytes = int(self.target_ids.shape[1])
@@ -298,6 +384,28 @@ class DistillByteCorpus:
 
     def __len__(self) -> int:
         return self._max_start + 1
+
+    def batch(self, indices: np.ndarray | Sequence[int]) -> dict[str, np.ndarray]:
+        """ByteCorpus-compatible batch aligned with ``shifted_labels(tokens, mask)``."""
+        starts = np.asarray(indices, dtype=np.int64)
+        bsz = int(starts.shape[0])
+        L = self.seq_len
+        toks = np.empty((bsz, L), dtype=np.int32)
+        t_ids = np.full((bsz, L, self.k_bytes), self.offset, dtype=np.int32)
+        t_probs = np.zeros((bsz, L, self.k_bytes), dtype=np.float32)
+        for b, s in enumerate(starts):
+            s_i = int(s)
+            toks[b] = self.raw_bytes[s_i : s_i + L].astype(np.int32) + self.offset
+            # Logit at position t predicts tokens[:, t + 1] == raw_bytes[s_i + t + 1].
+            t_ids[b, :-1] = self.target_ids[s_i + 1 : s_i + L].astype(np.int32) + self.offset
+            t_probs[b, :-1] = self.target_probs[s_i + 1 : s_i + L].astype(np.float32)
+        mask = np.ones((bsz, L), dtype=np.bool_)
+        return {
+            "tokens": toks,
+            "mask": mask,
+            "teacher_ids": t_ids,
+            "teacher_probs": t_probs,
+        }
 
     def sample_batch(self, batch_size: int, rng: np.random.Generator) -> dict[str, mx.array]:
         starts = rng.integers(0, self._max_start + 1, size=batch_size)

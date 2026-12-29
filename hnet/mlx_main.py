@@ -64,6 +64,7 @@ _BITLOOM_STAGE_PRESETS: dict[int, dict] = {
         decoder_layers=(2, 1),
         target_ratios=(3.0, 3.0),
         capacity_factor=1.25,
+        stage_capacity_factors=(1.25, 1.05),
         capacity_align=8,
     ),
     3: dict(
@@ -72,6 +73,7 @@ _BITLOOM_STAGE_PRESETS: dict[int, dict] = {
         decoder_layers=(2, 1, 1),
         target_ratios=(2.5, 2.5, 2.5),
         capacity_factor=1.2,
+        stage_capacity_factors=(1.20, 1.02, 1.02),
         capacity_align=8,
     ),
 }
@@ -259,7 +261,7 @@ class MLXBitNetMainNetwork(nn.Module):
             # positive bias starts extra loops open (~0.82-0.96, unclipped); for MoD-Loop
             # sparse packing, center bias so ~50% of chunks route into extra loops from step 0.
             init_slope = 0.8 if self.hard_concrete_gate else 1.0
-            if self.mod_loop_capacity is not None and self.mod_loop_capacity < 1.0:
+            if self.mod_loop_capacity is not None and self.mod_loop_capacity < 0.85:
                 init_bias = -0.5 * init_slope
             else:
                 init_bias = 1.2 if self.hard_concrete_gate else 1.5
@@ -288,6 +290,7 @@ class MLXBitNetMainNetwork(nn.Module):
         return {
             "span_conditioning": self.span_conditioning,
             "adaptive_looping": self.adaptive_looping,
+            "loop_skip_threshold": self.loop_skip_threshold,
             "identity_path_gate": self.identity_path_gate,
             "hard_concrete_gate": self.hard_concrete_gate,
             "gate_temperature": self.gate_temperature,
@@ -744,6 +747,18 @@ def append_bitloom_rfmoe_experts(
     well by the frozen base experts supply contrastive CE gradients that actively
     suppress ``||a_gate(x_old)||`` while new-domain CE boosts ``||a_gate(x_new)||``,
     yielding 15× less raw forgetting and 4.36×–14.9× niche selectivity at zero drift.
+
+    Gate-type guidance (verified in ``benchmarks/ab_rfmoe_engram.py``):
+    - **General pretrained RFMoE experts:** unsigned L2-norm ``ReLU(||A·norm(h)|| - b)``
+      captures multi-directional subspaces and pairs cleanly with Zipf bias control.
+    - **Cold-appended domain experts & private Engram adapters:** prefer a **contextual
+      signed hyperplane threshold gate ``ReLU(w·norm(h) - b)``** (with ``b > 0`` during
+      15%-replay training, reading multi-byte contextual hidden states such as
+      post-Stage-0 decoder or inner core — never uncontextualized ``embed_bytes`` and
+      never ``sigmoid``, which never zeroes out and leaks permanent old-domain drift).
+      A signed hyperplane pushes old-domain replay strictly negative (exact ``0.0``
+      via ReLU during training) rather than forcing ``A`` orthogonal to all old
+      domains, achieving ~10× selectivity and exact ``0.0000`` shutoff at higher ``Δb``.
     """
     inner = getattr(model, "inner_main_network", None)
     if inner is None or not hasattr(inner, "backbone"):
@@ -764,6 +779,82 @@ def append_bitloom_rfmoe_experts(
             inner.main_config, "rfmoe_num_experts", int(inner.backbone.config.rfmoe_num_experts)
         )
     return added
+
+
+def append_bitloom_cold_engram(
+    model,
+    *,
+    sizes: tuple[int, ...] = (3, 4, 5, 6),
+    vocab_size: int = 4096,
+    head_dim: int = 16,
+    init_bias: float = 0.25,
+    name: str = "",
+    freeze_existing: bool = True,
+    freeze_bias: bool = True,
+):
+    """Append a post-Stage-0 decoder cold Engram adapter with a signed hyperplane gate.
+
+    See ``adding_experts.md`` for the verified Phase-4 recipe:
+    - Zero-initialized ``val_proj`` guarantees exact ``0.0`` output change at step 0.
+    - When ``freeze_existing=True``, freezes the entire base model (including any
+      previously attached cold Engrams) and unfreezes only the newly appended
+      adapter (keeping ``bias`` frozen when ``freeze_bias=True``).
+    - Train on ~85% target domain + ~15% base-domain negative replay, then call
+      :func:`shift_bitloom_cold_engram_bias` at deployment to trade target gain
+      vs. exact zero-drift shutoff.
+    """
+    from hnet.mlx_layers import MLXColdByteEngramAdapter
+
+    if not hasattr(model, "attach_cold_engram"):
+        raise ValueError("append_bitloom_cold_engram expects an MLXTernaryHNetModel")
+    if hasattr(model, "disable_compiled_decode") and getattr(model, "_compiled_decode", False):
+        model.disable_compiled_decode()
+    if hasattr(model, "clear_pinned_inference_weights"):
+        model.clear_pinned_inference_weights()
+
+    target_dtype = model.output_head.weight.dtype
+    adapter = MLXColdByteEngramAdapter(
+        model.config.byte_dim,
+        sizes=sizes,
+        vocab_size=vocab_size,
+        head_dim=head_dim,
+        init_bias=init_bias,
+        name=name,
+        freeze_bias=freeze_bias,
+    )
+    adapter.set_dtype(target_dtype)
+    adapter.ensure_fp32_state()
+
+    if freeze_existing:
+        model.freeze(recurse=True)
+    model.attach_cold_engram(adapter)
+    if freeze_existing:
+        adapter.unfreeze(recurse=True)
+    if freeze_bias:
+        adapter.freeze(keys=["bias"], recurse=False)
+    mx.eval(adapter.parameters())
+    return adapter
+
+
+def shift_bitloom_cold_engram_bias(
+    model,
+    delta: float,
+    *,
+    index: int | None = -1,
+) -> list[float]:
+    """Shift the signed-hyperplane gate threshold ``b <- b + delta`` on cold Engram(s).
+
+    ``index=-1`` (default) shifts the most recently appended adapter; ``index=None``
+    shifts all attached cold Engrams. Returns the updated FP32 bias values.
+    """
+    adapters = getattr(model, "cold_engrams", None)
+    if not adapters:
+        raise ValueError("Model has no attached cold_engrams")
+    targets = list(adapters) if index is None else [adapters[index]]
+    updated = [a.shift_bias(delta) for a in targets]
+    if hasattr(model, "_invalidate_compiled_decode"):
+        model._invalidate_compiled_decode()
+    return updated
 
 
 # Alias kept for backwards compatibility with existing callers/tests.

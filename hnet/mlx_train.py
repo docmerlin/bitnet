@@ -61,6 +61,7 @@ class HNetCMUD(CMUD):
             or path.endswith("output_head.weight")
             or path.endswith("byte_ngrams.embedding.weight")
             or path.endswith("core_engram.embedding.weight")
+            or (path.startswith("cold_engrams.") and path.endswith(".embedding.weight"))
         ):
             return True
         return CMUD._is_embedding_parameter(path, parameter)
@@ -83,6 +84,7 @@ class HNetCMUD(CMUD):
             or path.endswith(".loop_hidden_gate.weight")
             or path.endswith(".dechunker.offset_scale")
             or path.endswith(".dechunker.offset_shift")
+            or path.startswith("cold_engrams.")
         ):
             return False
         return CMUD._is_mud_parameter(path, parameter)
@@ -130,6 +132,10 @@ class HNetTrainingConfig:
     rfmoe_zipf_s: float = 1.0
     rfmoe_uniform_alpha: float = 0.1
     rfmoe_curriculum_ratio: float = 0.0
+    distill_alpha: float = 0.0
+    distill_temperature: float = 1.0
+    seq_len_start: int | None = None
+    seq_len_warmup_steps: int = 0
 
 
 def learning_rate_at(step: int, config: HNetTrainingConfig) -> float:
@@ -187,11 +193,16 @@ class MLXHNetTrainer:
             # bias-controller and legacy gradient modes never leaves stale freezes.
             for blk in inner_main.backbone.blocks:
                 if blk.moe is not None:
-                    for exp in blk.moe.experts:
-                        if self.config.rfmoe_bias_controller:
+                    if self.config.rfmoe_bias_controller:
+                        blk.moe.bank.freeze(keys=["bias"], recurse=False)
+                        for exp in blk.moe.cold_experts:
                             exp.freeze(keys=["bias"], recurse=False)
-                        elif tree_flatten(exp.trainable_parameters()):
-                            exp.unfreeze(keys=["bias"], recurse=False)
+                    else:
+                        if tree_flatten(blk.moe.bank.trainable_parameters()):
+                            blk.moe.bank.unfreeze(keys=["bias"], recurse=False)
+                        for exp in blk.moe.cold_experts:
+                            if tree_flatten(exp.trainable_parameters()):
+                                exp.unfreeze(keys=["bias"], recurse=False)
         self.optimizer = HNetCMUD(
             mud_learning_rate=self.config.learning_rate,
             fallback_learning_rate=self.config.fallback_learning_rate,
@@ -218,6 +229,14 @@ class MLXHNetTrainer:
             else None
         )
 
+        self._use_distill = bool(
+            self.config.distill_alpha > 0.0 and hasattr(self.corpus, "k_bytes")
+        )
+        if self._use_distill:
+            from hnet.distill import soft_byte_kl_loss as _soft_byte_kl_loss
+        else:
+            _soft_byte_kl_loss = None
+
         def loss_fn(
             tokens: mx.array,
             mask: mx.array,
@@ -228,6 +247,8 @@ class MLXHNetTrainer:
             mtp_index: int | None = None,
             active_loops: int | None = None,
             cap_factor: float | None = None,
+            teacher_ids: mx.array | None = None,
+            teacher_probs: mx.array | None = None,
         ):
             output = self.model(
                 tokens,
@@ -237,12 +258,24 @@ class MLXHNetTrainer:
                 capacity_factor_override=cap_factor,
             )
             labels, loss_mask = shifted_labels(tokens, mask, pad_id=0)
-            ce_per_token = nn.losses.cross_entropy(
-                output.logits.astype(mx.float32), labels, reduction="none"
-            )
-            ce_loss = masked_mean(ce_per_token, loss_mask)
+            if self._use_distill and teacher_ids is not None and teacher_probs is not None:
+                lm_loss, ce_loss, _ = _soft_byte_kl_loss(
+                    output.logits,
+                    labels,
+                    teacher_ids,
+                    teacher_probs,
+                    loss_mask=loss_mask,
+                    alpha=self.config.distill_alpha,
+                    temperature=self.config.distill_temperature,
+                )
+            else:
+                ce_per_token = nn.losses.cross_entropy(
+                    output.logits.astype(mx.float32), labels, reduction="none"
+                )
+                ce_loss = masked_mean(ce_per_token, loss_mask)
+                lm_loss = ce_loss
             ratio_loss = output.total_ratio_loss
-            total = ce_loss + self.ratio_weight * ratio_loss
+            total = lm_loss + self.ratio_weight * ratio_loss
 
             loop_gate_mean = (
                 output.loop_gate_mean
@@ -424,12 +457,64 @@ class MLXHNetTrainer:
                 return None
         return float(self.config.capacity_anneal_factor)
 
+    def active_seq_len_at(self, step_index: int) -> int:
+        """Optional shorter sequence length during early warmup steps (e.g. 512 -> 1024)."""
+        full_len = int(self.corpus.seq_len)
+        if (
+            self.config.seq_len_start is not None
+            and self.config.seq_len_warmup_steps > 0
+            and step_index < self.config.seq_len_warmup_steps
+        ):
+            return min(max(int(self.config.seq_len_start), 16), full_len)
+        return full_len
+
     def _get_grad_step(
         self,
         mtp_index: int | None,
         active_loops: int | None,
         cap_factor: float | None,
+        seq_len: int | None = None,
     ):
+        if self._use_distill:
+            if not self.config.compile_step:
+                return (
+                    lambda tokens, mask, t_ids, t_probs, gate_coef, rfmoe_lam, rfmoe_s, rfmoe_alpha: (
+                        self._raw_loss_and_grad(
+                            tokens,
+                            mask,
+                            gate_coef,
+                            rfmoe_lam,
+                            rfmoe_s,
+                            rfmoe_alpha,
+                            mtp_index,
+                            active_loops,
+                            cap_factor,
+                            t_ids,
+                            t_probs,
+                        )
+                    )
+                )
+            key = ("distill", mtp_index, active_loops, cap_factor, seq_len)
+            fn = self._compiled_steps.get(key)
+            if fn is None:
+                def _distill_step(tokens, mask, t_ids, t_probs, gate_coef, rfmoe_lam, rfmoe_s, rfmoe_alpha):
+                    return self._raw_loss_and_grad(
+                        tokens,
+                        mask,
+                        gate_coef,
+                        rfmoe_lam,
+                        rfmoe_s,
+                        rfmoe_alpha,
+                        mtp_index,
+                        active_loops,
+                        cap_factor,
+                        t_ids,
+                        t_probs,
+                    )
+
+                fn = mx.compile(_distill_step, inputs=[self.model.state], outputs=[self.model.state])
+                self._compiled_steps[key] = fn
+            return fn
         if not self.config.compile_step:
             return lambda tokens, mask, gate_coef, rfmoe_lam, rfmoe_s, rfmoe_alpha: self._raw_loss_and_grad(
                 tokens,
@@ -442,7 +527,7 @@ class MLXHNetTrainer:
                 active_loops,
                 cap_factor,
             )
-        key = (mtp_index, active_loops, cap_factor)
+        key = (mtp_index, active_loops, cap_factor, seq_len)
         fn = self._compiled_steps.get(key)
         if fn is None:
             def _step(tokens, mask, gate_coef, rfmoe_lam, rfmoe_s, rfmoe_alpha):
@@ -462,16 +547,28 @@ class MLXHNetTrainer:
             self._compiled_steps[key] = fn
         return fn
 
-    def sample_batch(self) -> tuple[mx.array, mx.array]:
+    def sample_batch(self, *, seq_len: int | None = None) -> tuple[mx.array, ...]:
         indices = self._rng.integers(0, len(self.corpus), size=self.config.batch_size)
         raw = self.corpus.batch(indices)
-        return mx.array(raw["tokens"], dtype=mx.int32), mx.array(raw["mask"], dtype=mx.bool_)
+        cur_len = int(self.corpus.seq_len) if seq_len is None else min(int(seq_len), int(self.corpus.seq_len))
+        if self._use_distill:
+            return (
+                mx.array(raw["tokens"][:, :cur_len], dtype=mx.int32),
+                mx.array(raw["mask"][:, :cur_len], dtype=mx.bool_),
+                mx.array(raw["teacher_ids"][:, :cur_len], dtype=mx.int32),
+                mx.array(raw["teacher_probs"][:, :cur_len], dtype=mx.float32),
+            )
+        return (
+            mx.array(raw["tokens"][:, :cur_len], dtype=mx.int32),
+            mx.array(raw["mask"][:, :cur_len], dtype=mx.bool_),
+        )
 
     def step(self, step_index: int) -> dict[str, float]:
         accum = self.config.grad_accumulation_steps
         mtp_depth = self.model.config.mtp_depth
         active_loops = self.active_loops_at(step_index)
         cap_factor = self.active_capacity_factor_at(step_index)
+        cur_seq_len = self.active_seq_len_at(step_index)
         gate_coef_val = self.loop_gate_coef_at(step_index)
         gate_coef_arr = mx.array(gate_coef_val, dtype=mx.float32)
         rf_s_val, rf_alpha_val = self.rfmoe_schedule_at(step_index)
@@ -510,15 +607,22 @@ class MLXHNetTrainer:
             defer_tok = _rfmoe_defer_ema.set(True)
         try:
             for micro in range(accum):
-                tokens, mask = self.sample_batch()
+                batch_tup = self.sample_batch(seq_len=cur_seq_len)
                 mtp_idx = (
                     mtp_head_index(step_index, micro, accum, mtp_depth)
                     if mtp_depth > 0 and self.config.mtp_loss_coef > 0.0
                     else None
                 )
-                (loss, aux), grads = self._get_grad_step(mtp_idx, active_loops, cap_factor)(
-                    tokens, mask, gate_coef_arr, rf_lam_arr, rf_s_arr, rf_alpha_arr
-                )
+                if self._use_distill:
+                    tokens, mask, t_ids, t_probs = batch_tup
+                    (loss, aux), grads = self._get_grad_step(mtp_idx, active_loops, cap_factor, cur_seq_len)(
+                        tokens, mask, t_ids, t_probs, gate_coef_arr, rf_lam_arr, rf_s_arr, rf_alpha_arr
+                    )
+                else:
+                    tokens, mask = batch_tup
+                    (loss, aux), grads = self._get_grad_step(mtp_idx, active_loops, cap_factor, cur_seq_len)(
+                        tokens, mask, gate_coef_arr, rf_lam_arr, rf_s_arr, rf_alpha_arr
+                    )
                 (
                     ce_loss,
                     ratio_loss,
@@ -716,10 +820,10 @@ class MLXHNetTrainer:
 
     def train(self, *, log_fn=print) -> list[dict[str, float]]:
         history: list[dict[str, float]] = []
-        bytes_per_step = (
-            self.config.batch_size * self.corpus.seq_len * self.config.grad_accumulation_steps
-        )
         for step_index in range(self.config.steps):
+            bytes_per_step = (
+                self.config.batch_size * self.active_seq_len_at(step_index) * self.config.grad_accumulation_steps
+            )
             t0 = time.perf_counter()
             metrics = self.step(step_index)
             elapsed = time.perf_counter() - t0
@@ -789,6 +893,11 @@ class MLXHNetTrainer:
                     json.dumps(inner_main.adapter_config(), indent=2) + "\n",
                     encoding="utf-8",
                 )
+        if getattr(self.model, "cold_engrams", None):
+            (out_dir / "cold_engrams.json").write_text(
+                json.dumps([a.adapter_config() for a in self.model.cold_engrams], indent=2) + "\n",
+                encoding="utf-8",
+            )
         return out_dir
 
 
@@ -808,6 +917,89 @@ def _is_transient_memory_state(name: str) -> bool:
     return name.endswith(_TRANSIENT_STATE_NAMES)
 
 
+def _migrate_legacy_rfmoe_weights(
+    loaded: dict[str, mx.array],
+    model: MLXTernaryHNetModel,
+) -> dict[str, mx.array]:
+    """Auto-convert legacy per-expert ``.moe.experts.{i}.*`` checkpoint keys to stacked 3D ``.moe.bank.*``."""
+    has_legacy = any(".moe.experts." in k for k in loaded)
+    if not has_legacy:
+        return loaded
+    out: dict[str, mx.array] = {}
+    grouped: dict[tuple[str, str], dict[int, mx.array]] = {}
+    for k, v in loaded.items():
+        if ".moe.experts." not in k:
+            out[k] = v
+            continue
+        prefix, rest = k.split(".moe.experts.", 1)
+        idx_str, field = rest.split(".", 1)
+        grouped.setdefault((prefix, field), {})[int(idx_str)] = v
+    field_map = {
+        "a_gate.weight": "a_gate",
+        "b_gate.weight": "b_gate",
+        "w_up.weight": "w_up",
+        "w_mid.weight": "w_mid",
+        "w_down.weight": "w_down",
+        "bias": "bias",
+    }
+    for (prefix, field), by_idx in grouped.items():
+        if field not in field_map:
+            continue
+        ordered = [by_idx[i] for i in sorted(by_idx)]
+        target_name = field_map[field]
+        if target_name == "bias":
+            out[f"{prefix}.moe.bank.bias"] = mx.concatenate([x.reshape(-1) for x in ordered], axis=0)
+        else:
+            out[f"{prefix}.moe.bank.{target_name}"] = mx.stack(ordered, axis=0)
+    return out
+
+
+def _sync_cold_rfmoe_experts_for_load(
+    loaded: dict[str, mx.array],
+    model: MLXTernaryHNetModel,
+) -> None:
+    """Attach matching cold_experts slots when a saved checkpoint has ``.moe.cold_experts.{i}.*`` keys."""
+    inner = model.inner_main_network
+    if not hasattr(inner, "backbone"):
+        return
+    # Count cold_experts present per block in loaded weights.
+    cold_counts: dict[int, int] = {}
+    for k in loaded:
+        if ".moe.cold_experts." not in k:
+            continue
+        # e.g. "...blocks.0.moe.cold_experts.0.w_up.weight"
+        before, after = k.split(".moe.cold_experts.", 1)
+        blk_idx = int(before.rsplit(".blocks.", 1)[-1])
+        ce_idx = int(after.split(".", 1)[0])
+        cold_counts[blk_idx] = max(cold_counts.get(blk_idx, 0), ce_idx + 1)
+    if not cold_counts:
+        return
+    # Note: config.rfmoe_num_experts in main_config.json may already include cold_experts!
+    # Reconcile bank size vs cold_experts size by inspecting loaded bank.w_up.shape[0].
+    for blk_idx, n_cold in cold_counts.items():
+        blk = inner.backbone.blocks[blk_idx]
+        if blk.moe is None:
+            continue
+        bank_key = next(
+            (k for k in loaded if k.endswith(f".blocks.{blk_idx}.moe.bank.w_up")),
+            None,
+        )
+        if bank_key is not None:
+            n_bank = int(loaded[bank_key].shape[0])
+            if blk.moe.bank.num_experts != n_bank:
+                from mlx_model import MLXRFMoEBank
+
+                blk.moe.bank = MLXRFMoEBank(
+                    blk.moe._config, n_bank, blk.moe._expert_dim, blk.moe._rank
+                )
+                blk.moe.usage_ema = mx.full((n_bank,), 1.0 / max(n_bank, 1))
+                blk.moe.last_usage = mx.zeros((n_bank,))
+                blk.moe.last_fire_rate = mx.zeros((n_bank,))
+                blk.moe.last_gate = mx.zeros((n_bank, 1))
+        while len(blk.moe.cold_experts) < n_cold:
+            blk.moe.add_expert(bias=1e-6)
+
+
 def load_hnet_model(directory: str | Path, *, dtype=mx.bfloat16) -> MLXTernaryHNetModel:
     """Load an exported :class:`MLXTernaryHNetModel` from ``directory``."""
     src = Path(directory)
@@ -817,12 +1009,14 @@ def load_hnet_model(directory: str | Path, *, dtype=mx.bfloat16) -> MLXTernaryHN
     raw_cfg.setdefault("mixer", "mamba3")
     raw_cfg.setdefault("byte_ngram_embeddings", False)
     raw_cfg.setdefault("core_engram", False)
+    raw_cfg.setdefault("stage_capacity_factors", None)
     for key in (
         "stage_dims",
         "encoder_layers",
         "decoder_layers",
         "target_ratios",
         "stage_heads",
+        "stage_capacity_factors",
         "byte_ngram_sizes",
         "core_engram_sizes",
     ):
@@ -840,6 +1034,7 @@ def load_hnet_model(directory: str | Path, *, dtype=mx.bfloat16) -> MLXTernaryHN
         adapter_path = src / "bitloom_adapter.json"
         if adapter_path.exists():
             adapter_kwargs = json.loads(adapter_path.read_text(encoding="utf-8"))
+            adapter_kwargs.setdefault("loop_skip_threshold", 0.0)
             adapter_kwargs.setdefault("identity_path_gate", False)
             adapter_kwargs.setdefault("hard_concrete_gate", False)
             adapter_kwargs.setdefault("mod_loop_capacity", None)
@@ -848,6 +1043,7 @@ def load_hnet_model(directory: str | Path, *, dtype=mx.bfloat16) -> MLXTernaryHN
             adapter_kwargs = {
                 "span_conditioning": False,
                 "adaptive_looping": False,
+                "loop_skip_threshold": 0.0,
                 "identity_path_gate": False,
                 "hard_concrete_gate": False,
                 "mod_loop_capacity": None,
@@ -855,10 +1051,26 @@ def load_hnet_model(directory: str | Path, *, dtype=mx.bfloat16) -> MLXTernaryHN
             }
         main_network = MLXBitNetMainNetwork(cfg, main_cfg, **adapter_kwargs)
     model = MLXTernaryHNetModel(cfg, main_network=main_network)
+    cold_engrams_path = src / "cold_engrams.json"
+    if cold_engrams_path.exists():
+        from hnet.mlx_layers import MLXColdByteEngramAdapter
+
+        for raw_ce in json.loads(cold_engrams_path.read_text(encoding="utf-8")):
+            adapter = MLXColdByteEngramAdapter(
+                int(raw_ce.get("dim", cfg.byte_dim)),
+                sizes=tuple(int(s) for s in raw_ce["sizes"]),
+                vocab_size=int(raw_ce["vocab_size"]),
+                head_dim=int(raw_ce["head_dim"]),
+                init_bias=float(raw_ce.get("init_bias", 0.25)),
+                name=str(raw_ce.get("name", "")),
+            )
+            model.attach_cold_engram(adapter)
     loaded = {
         k: v for k, v in mx.load(str(src / "model.safetensors")).items()
         if not _is_transient_memory_state(k)
     }
+    loaded = _migrate_legacy_rfmoe_weights(loaded, model)
+    _sync_cold_rfmoe_experts_for_load(loaded, model)
     expected_shapes = {
         k: tuple(v.shape)
         for k, v in tree_flatten(model.parameters())
@@ -880,12 +1092,18 @@ def load_hnet_model(directory: str | Path, *, dtype=mx.bfloat16) -> MLXTernaryHN
         (
             k,
             v.astype(mx.float32)
-            if (k.endswith(".moe.usage_ema") or (".moe.experts." in k and k.endswith(".bias")))
+            if (
+                k.endswith(".moe.usage_ema")
+                or (".moe." in k and k.endswith(".bias"))
+                or (k.startswith("cold_engrams.") and k.endswith(".bias"))
+            )
             else (v.astype(dtype) if mx.issubdtype(v.dtype, mx.floating) else v),
         )
         for k, v in loaded.items()
     ]
     model.load_weights(cast_loaded, strict=False)
+    for adapter in getattr(model, "cold_engrams", ()):
+        adapter.ensure_fp32_state()
     inner_main = model.inner_main_network
     if (
         hasattr(inner_main, "main_config")
@@ -896,9 +1114,74 @@ def load_hnet_model(directory: str | Path, *, dtype=mx.bfloat16) -> MLXTernaryHN
     return model
 
 
+def load_hnet_weights_into(
+    model: MLXTernaryHNetModel,
+    directory: str | Path,
+    *,
+    dtype=mx.bfloat16,
+) -> tuple[list[str], list[str]]:
+    """Warm-start ``model`` from a saved checkpoint, allowing new heads/gates (e.g. R=1->4, MTP-0->3).
+
+    Loads every weight key shared with ``directory/model.safetensors`` (validating
+    exact tensor shapes and preserving FP32 RFMoE/cold-Engram state) and leaves
+    newly added parameters (such as ``loop_gate_proj``, ``loop_hidden_gate``, or
+    ``mtp_transforms``) at their fresh initializations. Returns
+    ``(loaded_keys, newly_initialized_keys)``.
+    """
+    src = Path(directory)
+    loaded = {
+        k: v
+        for k, v in mx.load(str(src / "model.safetensors")).items()
+        if not _is_transient_memory_state(k)
+    }
+    loaded = _migrate_legacy_rfmoe_weights(loaded, model)
+    _sync_cold_rfmoe_experts_for_load(loaded, model)
+    expected = {
+        k: tuple(v.shape)
+        for k, v in tree_flatten(model.parameters())
+        if not _is_transient_memory_state(k)
+    }
+    shared = sorted(expected.keys() & loaded.keys())
+    newly_init = sorted(expected.keys() - loaded.keys())
+    bad_shapes = [
+        (k, tuple(loaded[k].shape), expected[k])
+        for k in shared
+        if tuple(loaded[k].shape) != expected[k]
+    ]
+    if bad_shapes:
+        raise ValueError(f"warm-start shape mismatch on shared keys: {bad_shapes[:5]}")
+
+    model.set_dtype(dtype)
+    cast_loaded = [
+        (
+            k,
+            loaded[k].astype(mx.float32)
+            if (
+                k.endswith(".moe.usage_ema")
+                or (".moe.experts." in k and k.endswith(".bias"))
+                or (".moe." in k and k.endswith(".bias"))
+                or (k.startswith("cold_engrams.") and k.endswith(".bias"))
+            )
+            else (loaded[k].astype(dtype) if mx.issubdtype(loaded[k].dtype, mx.floating) else loaded[k]),
+        )
+        for k in shared
+    ]
+    model.load_weights(cast_loaded, strict=False)
+    inner_main = model.inner_main_network
+    if (
+        hasattr(inner_main, "main_config")
+        and getattr(inner_main.main_config, "use_rfmoe", False)
+    ):
+        inner_main.backbone.ensure_rfmoe_fp32_state()
+    for adapter in getattr(model, "cold_engrams", ()):
+        adapter.ensure_fp32_state()
+    mx.eval(model.parameters())
+    return shared, newly_init
+
+
 def _build_cli_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Train a ternary H-Net / BitLoom byte-level model on MLX.")
-    parser.add_argument("--corpus", type=str, nargs="+", required=True, help="Raw byte file(s)")
+    parser.add_argument("--corpus", type=str, nargs="+", default=None, help="Raw byte file(s) (optional if --distill-shard is provided)")
     parser.add_argument("--seq-len", type=int, default=None, help="Sequence length (default: 1024 for bitnet, 512 for transformer)")
     parser.add_argument("--steps", type=int, default=200)
     parser.add_argument("--batch-size", type=int, default=4)
@@ -952,15 +1235,21 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-identity-path-gate", action="store_true")
     parser.add_argument("--no-hard-concrete-gate", action="store_true")
     parser.add_argument("--gate-temperature", type=float, default=1.0)
-    parser.add_argument("--mod-loop-capacity", type=float, default=None, help="MoD-Loop capacity per extra loop (default: 0.5 for bitnet)")
-    parser.add_argument("--no-mod-loop", action="store_true", help="Disable MoD-Loop sparse packing for --main-backend bitnet")
+    parser.add_argument("--mod-loop-capacity", type=float, default=None, help="MoD-Loop capacity per extra loop (default: 0.5 for bitnet; 1.0 for --reasoning-sft)")
+    parser.add_argument("--no-mod-loop", action="store_true", help="Disable MoD-Loop sparse packing (use dense learned gating with --hidden-loop-gate)")
     parser.add_argument("--mod-loop-threshold", type=float, default=0.5)
+    parser.add_argument("--loop-skip-threshold", type=float, default=0.0, help="Inference early-exit gate threshold when --no-mod-loop is used")
     parser.add_argument("--hidden-loop-gate", action="store_true", default=None)
     parser.add_argument("--no-hidden-loop-gate", action="store_true", help="Disable loop-0 hidden-state routing gate")
-    parser.add_argument("--mod-ratio-loss-weight", type=float, default=0.03)
-    parser.add_argument("--loop-gate-coef", type=float, default=0.0)
+    parser.add_argument("--mod-ratio-loss-weight", type=float, default=None, help="MoD capacity ratio loss weight (default: 0.03; 0.0 for --reasoning-sft)")
+    parser.add_argument("--loop-gate-coef", type=float, default=None, help="L1 compute penalty on loop gate (default: 0.0; 1e-3 for --reasoning-sft)")
+    parser.add_argument("--reasoning-sft", action="store_true", help="Preset for reasoning SFT: un-capped MoD-Loop (cap=1.0, mod_ratio_loss=0.0, loop_gate_coef=1e-3, h0-gate)")
+    parser.add_argument("--init-from", type=str, default=None, help="Optional checkpoint dir to warm-start matching weights (supports R=1->4, cap changes, MTP changes)")
     parser.add_argument("--loop-gate-warmup-steps", type=int, default=0)
     parser.add_argument("--capacity-factor", type=float, default=None)
+    parser.add_argument("--stage-capacity-factors", type=float, nargs="+", default=None, help="Optional per-stage capacity multipliers (avoids cubic factor^S padding)")
+    parser.add_argument("--seq-len-start", type=int, default=None, help="Optional shorter seq_len for early warmup (e.g. 512 -> 1024)")
+    parser.add_argument("--seq-len-warmup-ratio", type=float, default=0.0, help="Fraction of steps to train at --seq-len-start before switching to --seq-len")
     parser.add_argument("--router-calibrated", action="store_true", default=None)
     parser.add_argument("--no-router-calibrated", action="store_true")
     parser.add_argument("--dechunk-offset-conditioning", action="store_true", default=None)
@@ -984,6 +1273,9 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--clion-interval", type=int, default=1)
     parser.add_argument("--mud-master-dtype", choices=("float32", "float16", "bfloat16"), default="float16")
     parser.add_argument("--lr", type=float, default=2e-3)
+    parser.add_argument("--distill-shard", type=str, default=None, help="Optional Byte-Trie KL .npz shard for soft teacher distillation")
+    parser.add_argument("--distill-alpha", type=float, default=0.8, help="Soft Byte-Trie KL blend weight when --distill-shard is set (default: 0.8)")
+    parser.add_argument("--distill-temperature", type=float, default=1.0, help="Distillation temperature (default: 1.0)")
     parser.add_argument("--save-dir", type=str, default=None)
     parser.add_argument("--no-compile", action="store_true")
     return parser
@@ -1006,14 +1298,30 @@ def _resolve_cli_configs(args: argparse.Namespace) -> tuple[TernaryHNetConfig, i
         bitnet_loops = 4 if args.bitnet_loops is None else int(args.bitnet_loops)
         if args.no_mod_loop:
             mod_cap = None
+        elif args.mod_loop_capacity is not None:
+            mod_cap = float(args.mod_loop_capacity)
         else:
-            mod_cap = 0.5 if args.mod_loop_capacity is None else float(args.mod_loop_capacity)
+            mod_cap = 1.0 if args.reasoning_sft else 0.5
         if args.no_hidden_loop_gate:
             hidden_gate = False
-        elif args.hidden_loop_gate is True:
+        elif args.hidden_loop_gate is True or args.reasoning_sft:
             hidden_gate = True
         else:
             hidden_gate = mod_cap is not None
+        loop_skip_threshold = float(args.loop_skip_threshold)
+        if args.reasoning_sft and mod_cap is None and loop_skip_threshold <= 0.0:
+            # Hard-concrete gate hits exact 0.0 when closed; skip closed loops with exact parity.
+            loop_skip_threshold = 1e-4
+        mod_ratio_loss_weight = (
+            float(args.mod_ratio_loss_weight)
+            if args.mod_ratio_loss_weight is not None
+            else (0.0 if args.reasoning_sft else 0.03)
+        )
+        loop_gate_coef = (
+            float(args.loop_gate_coef)
+            if args.loop_gate_coef is not None
+            else (1e-3 if args.reasoning_sft else 0.0)
+        )
         ffn_subln = False if args.no_bitnet_ffn_subln else True
         mud_max_row_rms = 0.5 if args.mud_max_row_rms is None else (None if args.mud_max_row_rms <= 0 else float(args.mud_max_row_rms))
         grad_accum = 4 if args.grad_accumulation_steps is None else int(args.grad_accumulation_steps)
@@ -1025,6 +1333,9 @@ def _resolve_cli_configs(args: argparse.Namespace) -> tuple[TernaryHNetConfig, i
         bitnet_loops = 1 if args.bitnet_loops is None else int(args.bitnet_loops)
         mod_cap = None if args.no_mod_loop else args.mod_loop_capacity
         hidden_gate = False if args.no_hidden_loop_gate else bool(args.hidden_loop_gate)
+        loop_skip_threshold = float(args.loop_skip_threshold)
+        mod_ratio_loss_weight = 0.03 if args.mod_ratio_loss_weight is None else float(args.mod_ratio_loss_weight)
+        loop_gate_coef = 0.0 if args.loop_gate_coef is None else float(args.loop_gate_coef)
         ffn_subln = bool(args.bitnet_ffn_subln) and not args.no_bitnet_ffn_subln
         mud_max_row_rms = None if args.mud_max_row_rms is None or args.mud_max_row_rms <= 0 else float(args.mud_max_row_rms)
         grad_accum = 1 if args.grad_accumulation_steps is None else int(args.grad_accumulation_steps)
@@ -1039,6 +1350,11 @@ def _resolve_cli_configs(args: argparse.Namespace) -> tuple[TernaryHNetConfig, i
         n_layers_main=args.n_layers_main,
         n_heads_main=args.n_heads_main,
         capacity_factor=args.capacity_factor if args.capacity_factor is not None else base_cfg.capacity_factor,
+        stage_capacity_factors=(
+            tuple(args.stage_capacity_factors)
+            if args.stage_capacity_factors is not None
+            else (None if args.capacity_factor is not None else base_cfg.stage_capacity_factors)
+        ),
         capacity_align=base_cfg.capacity_align,
         mixer=args.mixer,
         router_calibrated=(
@@ -1092,7 +1408,10 @@ def _resolve_cli_configs(args: argparse.Namespace) -> tuple[TernaryHNetConfig, i
     bitloom_opts = {
         "bitnet_loops": bitnet_loops,
         "mod_loop_capacity": mod_cap,
+        "loop_skip_threshold": loop_skip_threshold,
         "hidden_loop_gate": hidden_gate,
+        "mod_ratio_loss_weight": mod_ratio_loss_weight,
+        "loop_gate_coef": loop_gate_coef,
         "ffn_subln": ffn_subln,
         "mud_max_row_rms": mud_max_row_rms,
         "rfmoe_backend": rfmoe_backend,
@@ -1131,6 +1450,7 @@ def main() -> None:
             recurrent_quantized_matmul=args.bitnet_recurrent_quantized_matmul,
             span_conditioning=not args.no_span_conditioning,
             adaptive_looping=not args.no_adaptive_looping,
+            loop_skip_threshold=bitloom_opts["loop_skip_threshold"],
             identity_path_gate=not args.no_identity_path_gate,
             hard_concrete_gate=not args.no_hard_concrete_gate,
             gate_temperature=args.gate_temperature,
@@ -1139,14 +1459,30 @@ def main() -> None:
             hidden_loop_gate=bitloom_opts["hidden_loop_gate"],
         )
     model = MLXTernaryHNetModel(cfg, main_network=main_network)
-    model.set_dtype(dtype)
-    mx.eval(model.parameters())
+    if args.init_from:
+        load_hnet_weights_into(model, args.init_from, dtype=dtype)
+    else:
+        model.set_dtype(dtype)
+        mx.eval(model.parameters())
 
-    corpus = ByteCorpus(args.corpus, seq_len=seq_len, offset=cfg.offset)
+    if args.distill_shard:
+        from hnet.distill import DistillByteCorpus
+
+        corpus = DistillByteCorpus(args.distill_shard, seq_len=seq_len, offset=cfg.offset)
+        distill_alpha = float(args.distill_alpha)
+    elif args.corpus:
+        corpus = ByteCorpus(args.corpus, seq_len=seq_len, offset=cfg.offset)
+        distill_alpha = 0.0
+    else:
+        raise ValueError("Either --corpus or --distill-shard must be specified")
     train_cfg = HNetTrainingConfig(
         steps=args.steps,
         batch_size=args.batch_size,
         grad_accumulation_steps=bitloom_opts["grad_accumulation_steps"],
+        distill_alpha=distill_alpha,
+        distill_temperature=float(args.distill_temperature),
+        seq_len_start=args.seq_len_start,
+        seq_len_warmup_steps=int(round(args.steps * float(args.seq_len_warmup_ratio))),
         learning_rate=args.lr,
         mud_eight_bit=args.mud_eight_bit,
         mud_momentum_start=args.mud_momentum_start,
@@ -1155,8 +1491,8 @@ def main() -> None:
         clion_interval=args.clion_interval,
         mud_master_dtype=args.mud_master_dtype,
         mtp_loss_coef=args.mtp_loss_coef,
-        mod_ratio_loss_weight=args.mod_ratio_loss_weight,
-        loop_gate_coef=args.loop_gate_coef,
+        mod_ratio_loss_weight=bitloom_opts["mod_ratio_loss_weight"],
+        loop_gate_coef=bitloom_opts["loop_gate_coef"],
         loop_gate_warmup_steps=args.loop_gate_warmup_steps,
         min_loops=args.bitnet_min_loops,
         loop_curriculum_ratio=args.bitnet_loop_curriculum_ratio,

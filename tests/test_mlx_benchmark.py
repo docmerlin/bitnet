@@ -150,7 +150,7 @@ def test_compiled_rfmoe_shares_routes_across_projections_and_backward(monkeypatc
         use_rfmoe=True, rfmoe_backend="metal", rfmoe_num_experts=4,
         rfmoe_expert_dim=64, rfmoe_rank=32, rfmoe_theta=0.1,
     ))
-    moe.experts[0].bias = mx.array([100.0])
+    moe.set_expert_bias(0, 100.0)
     calls = []
 
     def record_routes(active):
@@ -882,9 +882,7 @@ def test_mlx_rfmoe_dispatches_only_fired_rows(monkeypatch) -> None:
         rfmoe_backend="host",
     )
     moe = MLXRFMoE(config)
-    moe.experts[0].bias = mx.array([100.0])
-    for expert in moe.experts[1:]:
-        expert.bias = mx.array([-1.0])
+    moe.set_all_biases([100.0, -1.0, -1.0, -1.0])
     dispatched = []
     gather_mm = mx.gather_mm
 
@@ -941,8 +939,7 @@ def test_mlx_rfmoe_hybrid_handles_empty_dispatch() -> None:
         rfmoe_backend="hybrid",
     )
     moe = MLXRFMoE(config)
-    for expert in moe.experts:
-        expert.bias = mx.array([100.0])
+    moe.set_all_biases([100.0, 100.0])
     inputs = mx.random.normal((2, 3, 8))
 
     loss, gradients = nn.value_and_grad(moe, lambda values: mx.square(moe(values)).sum())(inputs)
@@ -972,10 +969,9 @@ def test_mlx_rfmoe_accelerated_backends_match_host_compaction(backend) -> None:
     accelerated = MLXRFMoE(replace(config, rfmoe_backend=backend))
     host = MLXRFMoE(replace(config, rfmoe_backend="host"))
     host.load_weights(list(tree_flatten(accelerated.parameters())))
-    for index, (accelerated_expert, host_expert) in enumerate(zip(accelerated.experts, host.experts)):
-        bias = mx.array([100.0 if index == 0 else -1.0])
-        accelerated_expert.bias = bias
-        host_expert.bias = bias
+    biases = [100.0 if index == 0 else -1.0 for index in range(4)]
+    accelerated.set_all_biases(biases)
+    host.set_all_biases(biases)
     inputs = mx.random.normal((2, 3, 8))
 
     accelerated_loss, accelerated_gradients = nn.value_and_grad(
@@ -1442,15 +1438,18 @@ def test_rfmoe_fused_m1_early_exit_parity(
 
     _, _, raw = moe._scores_with_raw(x.reshape(1, hidden))
     mx.eval(raw)
-    vals = sorted([float(raw[e, 0].item()) for e in range(experts)], reverse=True)
+    order = sorted(range(experts), key=lambda e: float(raw[e, 0].item()), reverse=True)
+    active_set = set(order[:active_target])
     for e in range(experts):
         r = float(raw[e, 0].item())
         if active_target == 0:
-            moe.experts[e].bias = mx.array([r + 10.0], dtype=mx.float32)
+            moe.set_expert_bias(e, r + 10.0)
         elif active_target == experts:
-            moe.experts[e].bias = mx.array([0.0], dtype=mx.float32)
+            moe.set_expert_bias(e, 0.0)
+        elif e in active_set:
+            moe.set_expert_bias(e, max(r - 0.3, 0.0))
         else:
-            moe.experts[e].bias = mx.array([0.5 * (vals[active_target - 1] + vals[active_target])], dtype=mx.float32)
+            moe.set_expert_bias(e, r + 0.3)
 
     if prefer_packed:
         # Match pack_ternary_weight's FP32 abs-mean threshold against dense ref.
@@ -1461,26 +1460,26 @@ def test_rfmoe_fused_m1_early_exit_parity(
         if norm_scores:
             xf = flat.astype(mx.float32)
             score_src = (xf / mx.sqrt(mx.mean(xf * xf, axis=-1, keepdims=True) + 1e-6)).astype(dtype)
-        a_in = moe.experts[0].a_gate.prepare_input(score_src)
-        a_w = mx.stack([ternary_effective_weight(e.a_gate.weight.astype(mx.float32)).astype(dtype) for e in moe.experts])
+        a_in = moe.bank.prepare_input(score_src, hidden)
+        a_w = mx.stack([ternary_effective_weight(moe.bank.a_gate[e].astype(mx.float32)).astype(dtype) for e in range(experts)])
         z = mx.einsum("td,erd->etr", a_in, a_w)
         raw_f32 = mx.sqrt(mx.sum(z.astype(mx.float32) ** 2, axis=-1) + 1e-12)
-        biases_f32 = mx.stack([e.bias.astype(mx.float32) for e in moe.experts])
+        biases_f32 = moe.all_biases_f32()[:, None]
         g_ref = mx.maximum(raw_f32 - biases_f32, 0.0).astype(dtype)
         r_ref = raw_f32.astype(dtype)
         act = g_ref >= moe.theta
         d_ref = mx.mean(act)
-        b_in = moe.experts[0].b_gate.prepare_input(z.reshape(-1, rank)).reshape(z.shape)
-        b_w = mx.stack([ternary_effective_weight(e.b_gate.weight.astype(mx.float32)).astype(dtype) for e in moe.experts])
-        u_in = moe.experts[0].w_up.prepare_input(flat)[None, :, :]
-        u_w = mx.stack([ternary_effective_weight(e.w_up.weight.astype(mx.float32)).astype(dtype) for e in moe.experts])
+        b_in = moe.bank.prepare_input(z.reshape(-1, rank), rank).reshape(z.shape)
+        b_w = mx.stack([ternary_effective_weight(moe.bank.b_gate[e].astype(mx.float32)).astype(dtype) for e in range(experts)])
+        u_in = moe.bank.prepare_input(flat, hidden)[None, :, :]
+        u_w = mx.stack([ternary_effective_weight(moe.bank.w_up[e].astype(mx.float32)).astype(dtype) for e in range(experts)])
         g_b = mx.sigmoid(mx.where(act[..., None], b_in @ b_w.swapaxes(-1, -2), 0))
         h = g_b * mx.where(act[..., None], u_in @ u_w.swapaxes(-1, -2), 0)
-        m_in = moe.experts[0].w_mid.prepare_input(h.reshape(-1, expert_dim)).reshape(h.shape)
-        m_w = mx.stack([ternary_effective_weight(e.w_mid.weight.astype(mx.float32)).astype(dtype) for e in moe.experts])
+        m_in = moe.bank.prepare_input(h.reshape(-1, expert_dim), expert_dim).reshape(h.shape)
+        m_w = mx.stack([ternary_effective_weight(moe.bank.w_mid[e].astype(mx.float32)).astype(dtype) for e in range(experts)])
         h = nn.silu(mx.where(act[..., None], m_in @ m_w.swapaxes(-1, -2), 0))
-        d_in = moe.experts[0].w_down.prepare_input(h.reshape(-1, expert_dim)).reshape(h.shape)
-        d_w = mx.stack([ternary_effective_weight(e.w_down.weight.astype(mx.float32)).astype(dtype) for e in moe.experts])
+        d_in = moe.bank.prepare_input(h.reshape(-1, expert_dim), expert_dim).reshape(h.shape)
+        d_w = mx.stack([ternary_effective_weight(moe.bank.w_down[e].astype(mx.float32)).astype(dtype) for e in range(experts)])
         c = mx.where(act[..., None], d_in @ d_w.swapaxes(-1, -2), 0)
         y_ref = mx.sum(g_ref[..., None] * c, axis=0).reshape(x.shape)
     else:
@@ -1492,9 +1491,6 @@ def test_rfmoe_fused_m1_early_exit_parity(
     tok_q = mlx_model._recurrent_quantized_matmul.set(True)
     tok_c = mlx_model._effective_weight_cache.set({})
     try:
-        for exp in moe.experts:
-            for layer in (exp.a_gate, exp.b_gate, exp.w_up, exp.w_mid, exp.w_down):
-                layer.pin_inference_weight(dtype, prefer_packed=prefer_packed)
         pinned = moe.pin_stacked_weights(dtype, prefer_packed=prefer_packed)
         mx.eval(*pinned)
         assert (moe._pinned_rfmoe_packed is not None) == prefer_packed
@@ -1564,17 +1560,15 @@ def test_rfmoe_fused_m1_runtime_theta_bias_and_add_expert() -> None:
         assert float(d_hi.item()) == 0.0
         assert mx.all(y_hi == 0).item()
 
-        # 3. Lowering theta back and mutating expert.bias updates immediately.
+        # 3. Lowering theta back and mutating expert biases updates immediately.
         moe.theta = 0.01
-        for exp in moe.experts:
-            exp.bias = mx.array([1e6], dtype=mx.float32)
+        moe.set_all_biases([1e6] * moe.num_experts)
         y_b, _, d_b, _ = moe.forward_arrays(x)
         mx.eval(y_b, d_b)
         assert float(d_b.item()) == 0.0
 
         # 4. add_expert() invalidates pinned stacked weights cleanly; re-pinning restores packed M=1.
-        for exp in moe.experts:
-            exp.bias = mx.array([0.0], dtype=mx.float32)
+        moe.set_all_biases([0.0] * moe.num_experts)
         y_before, _, _, _ = moe.forward_arrays(x)
         moe.add_expert(bias=1e6)
         assert moe._pinned_rfmoe_packed is None and moe._pinned_rfmoe_dense is None

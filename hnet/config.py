@@ -71,7 +71,10 @@ class TernaryHNetConfig:
     # Static chunk capacity multiplier for mx.compile-friendly fixed-shape
     # chunking: M_max = min(L, align(ceil(L * capacity_factor / N), align_to)).
     # Set to None to use exact dynamic chunk counts (eager mode).
+    # Optional ``stage_capacity_factors`` overrides per-stage multipliers so
+    # multi-stage hierarchies avoid cubic ``factor^S`` padding blowup.
     capacity_factor: float | None = 1.5
+    stage_capacity_factors: tuple[float, ...] | None = None
     capacity_align: int = 16
     router_eps: float = 1e-6
     # Optional learned router calibration (scale + bias on cosine similarity)
@@ -209,6 +212,15 @@ class TernaryHNetConfig:
             raise ValueError("ratio_loss_weight must be non-negative")
         if self.capacity_factor is not None and self.capacity_factor < 1.0:
             raise ValueError("capacity_factor must be >= 1.0 or None")
+        if self.stage_capacity_factors is not None:
+            scf = tuple(float(f) for f in self.stage_capacity_factors)
+            if len(scf) != num_stages:
+                raise ValueError(
+                    f"stage_capacity_factors length ({len(scf)}) must match num_stages ({num_stages})"
+                )
+            if any(f <= 0.0 for f in scf):
+                raise ValueError(f"stage_capacity_factors must be positive, got {scf}")
+            object.__setattr__(self, "stage_capacity_factors", scf)
         if self.capacity_align <= 0:
             raise ValueError("capacity_align must be positive")
         if self.dechunk_max_offset <= 0:
@@ -244,12 +256,30 @@ class TernaryHNetConfig:
             return max(base_vocab_size, self.pad_id + 1)
         return base_vocab_size
 
-    def chunk_capacity(self, seq_len: int, stage_idx: int) -> int | None:
+    def chunk_capacity(
+        self,
+        seq_len: int,
+        stage_idx: int,
+        *,
+        capacity_factor_override: float | None = None,
+    ) -> int | None:
         """Static chunk capacity for ``mx.compile`` at ``stage_idx``, or None for dynamic."""
-        if self.capacity_factor is None:
+        if capacity_factor_override is not None:
+            if self.stage_capacity_factors is not None:
+                base0 = max(self.stage_capacity_factors[0], 1e-6)
+                factor = self.stage_capacity_factors[stage_idx] * (
+                    float(capacity_factor_override) / base0
+                )
+            else:
+                factor = float(capacity_factor_override)
+        elif self.stage_capacity_factors is not None:
+            factor = self.stage_capacity_factors[stage_idx]
+        elif self.capacity_factor is not None:
+            factor = self.capacity_factor
+        else:
             return None
         ratio = self.target_ratios[stage_idx]
-        raw = max(1, int((seq_len * self.capacity_factor + ratio - 1e-6) // ratio) + 1)
+        raw = max(1, int((seq_len * factor + ratio - 1e-6) // ratio) + 1)
         align = self.capacity_align
         aligned = ((raw + align - 1) // align) * align
         return min(seq_len, max(1, aligned))

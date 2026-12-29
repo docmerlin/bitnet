@@ -29,6 +29,7 @@ from hnet.config import TernaryHNetConfig
 from hnet.mlx_layers import (
     MLXByteNgramEmbedding,
     MLXChunkLayer,
+    MLXColdByteEngramAdapter,
     MLXCoreByteEngram,
     MLXDeChunkLayer,
     MLXMamba3State,
@@ -414,13 +415,11 @@ class MLXHNetStage(nn.Module):
         routing = self.router(enc, attention_mask=attention_mask)
 
         if use_static_capacity:
-            if capacity_factor_override is not None:
-                ratio = self.config.target_ratios[self.stage_idx]
-                raw = max(1, int((enc.shape[1] * capacity_factor_override + ratio - 1e-6) // ratio) + 1)
-                align = self.config.capacity_align
-                cap = min(enc.shape[1], max(1, ((raw + align - 1) // align) * align))
-            else:
-                cap = self.config.chunk_capacity(enc.shape[1], self.stage_idx)
+            cap = self.config.chunk_capacity(
+                enc.shape[1],
+                self.stage_idx,
+                capacity_factor_override=capacity_factor_override,
+            )
         else:
             cap = None
         chunked = self.chunker(
@@ -752,12 +751,9 @@ class MLXTernaryHNetModel(nn.Module):
             if config.core_engram
             else None
         )
-        max_n = 0
-        if self.byte_ngrams is not None:
-            max_n = max(max_n, self.byte_ngrams.max_size)
-        if self.core_engram is not None:
-            max_n = max(max_n, self.core_engram.max_size)
-        self._history_len = max(max_n - 1, 0)
+        self.cold_engrams: list[MLXColdByteEngramAdapter] = []
+        self._history_len = 0
+        self._update_history_len()
         self.backbone = MLXHNetStage(config, stage_idx=0, main_network=main_network)
         self.output_norm = nn.RMSNorm(config.byte_dim, eps=_TORCH_FLOAT32_EPS)
         self.output_head = nn.Linear(config.byte_dim, config.vocab_size, bias=False)
@@ -793,8 +789,54 @@ class MLXTernaryHNetModel(nn.Module):
         self._compiled_ext_dec_head = {}
         self.backbone._invalidate_compiled_decode()
 
+    def _update_history_len(self) -> None:
+        max_n = 0
+        if self.byte_ngrams is not None:
+            max_n = max(max_n, self.byte_ngrams.max_size)
+        if self.core_engram is not None:
+            max_n = max(max_n, self.core_engram.max_size)
+        for adapter in self.cold_engrams:
+            max_n = max(max_n, adapter.max_size)
+        self._history_len = max(max_n - 1, 0)
+
+    def attach_cold_engram(self, adapter: MLXColdByteEngramAdapter) -> MLXColdByteEngramAdapter:
+        """Attach a post-Stage-0 decoder cold Engram adapter and refresh history/decode caches."""
+        if adapter.dim != self.config.byte_dim:
+            raise ValueError(
+                f"Cold Engram adapter dim ({adapter.dim}) must match model byte_dim ({self.config.byte_dim})"
+            )
+        self.cold_engrams.append(adapter)
+        self._update_history_len()
+        self._invalidate_compiled_decode()
+        return adapter
+
+    def apply_cold_engrams(
+        self,
+        hidden: mx.array,
+        input_ids: mx.array,
+        *,
+        history: mx.array | None = None,
+        attention_mask: mx.array | None = None,
+        record_stats: bool = True,
+    ) -> mx.array:
+        if not self.cold_engrams:
+            return hidden
+        hash_ids = self._hash_ids(input_ids, attention_mask)
+        out = hidden
+        for adapter in self.cold_engrams:
+            out = adapter(
+                out,
+                hash_ids,
+                history=history,
+                attention_mask=attention_mask,
+                record_stats=record_stats,
+            )
+        return out
+
     def set_dtype(self, dtype, predicate=None):
         res = super().set_dtype(dtype, predicate=predicate)
+        for adapter in self.cold_engrams:
+            adapter.ensure_fp32_state()
         self._invalidate_compiled_decode()
         return res
 
@@ -844,13 +886,26 @@ class MLXTernaryHNetModel(nn.Module):
         fn = self._compiled_ext_dec_head.get(steps)
         if fn is None:
             stage0 = self.backbone
+            has_cold = bool(self.cold_engrams)
+            has_hist = self._history_len > 0
 
-            def _ext_dec(enc: mx.array, ema_all: mx.array, rel_offsets: mx.array, *flat_dec: mx.array):
+            def _ext_dec(
+                enc: mx.array,
+                ema_all: mx.array,
+                rel_offsets: mx.array,
+                tokens: mx.array | None,
+                byte_hist: mx.array | None,
+                *flat_dec: mx.array,
+            ):
                 dec_states = stage0._unflatten_mamba_states(list(flat_dec))
                 residual = stage0.residual_proj(enc.astype(stage0.residual_proj.weight.dtype)).astype(enc.dtype)
                 dechunk_in = stage0.dechunker.apply_offset(ema_all.astype(enc.dtype), rel_offsets)
                 dec_in = residual + dechunk_in
                 dec_out, dec_snaps = stage0.decoder.extend_with_snapshots(dec_in, dec_states, offset=0)
+                if has_cold and tokens is not None:
+                    dec_out = self.apply_cold_engrams(
+                        dec_out, tokens, history=byte_hist, record_stats=False
+                    )
                 dec_hidden = self.output_norm(dec_out)
                 logits = self.output_head(dec_hidden)
                 flat_snaps: list[mx.array] = []
@@ -858,7 +913,18 @@ class MLXTernaryHNetModel(nn.Module):
                     flat_snaps.extend(stage0._flatten_mamba_states(snap))
                 return (logits, dec_hidden, *flat_snaps)
 
-            fn = mx.compile(_ext_dec)
+            if has_cold and has_hist:
+                fn = mx.compile(
+                    lambda enc, ema, ro, toks, bh, *fd: _ext_dec(enc, ema, ro, toks, bh, *fd)
+                )
+            elif has_cold:
+                fn = mx.compile(
+                    lambda enc, ema, ro, toks, *fd: _ext_dec(enc, ema, ro, toks, None, *fd)
+                )
+            else:
+                fn = mx.compile(
+                    lambda enc, ema, ro, *fd: _ext_dec(enc, ema, ro, None, None, *fd)
+                )
             self._compiled_ext_dec_head[steps] = fn
         return fn
 
@@ -910,18 +976,42 @@ class MLXTernaryHNetModel(nn.Module):
     def _get_compiled_top_dec_head(self):
         if self._compiled_top_dec_head is None:
             stage0 = self.backbone
+            has_cold = bool(self.cold_engrams)
+            has_hist = self._history_len > 0
 
-            def _top_dec(enc: mx.array, ema_f32: mx.array, rel_offset: mx.array, *flat_dec: mx.array):
+            def _top_dec(
+                enc: mx.array,
+                ema_f32: mx.array,
+                rel_offset: mx.array,
+                token_step: mx.array | None,
+                byte_hist: mx.array | None,
+                *flat_dec: mx.array,
+            ):
                 dec_states = stage0._unflatten_mamba_states(list(flat_dec))
                 residual = stage0.residual_proj(enc.astype(stage0.residual_proj.weight.dtype)).astype(enc.dtype)
                 dechunk_in = stage0.dechunker.apply_offset(ema_f32.astype(enc.dtype), rel_offset)
                 dec_in = residual + dechunk_in
                 dec_out, next_dec_states = stage0.decoder.step(dec_in, dec_states, offset=0)
+                if has_cold and token_step is not None:
+                    dec_out = self.apply_cold_engrams(
+                        dec_out, token_step, history=byte_hist, record_stats=False
+                    )
                 dec_hidden = self.output_norm(dec_out)
                 logits = self.output_head(dec_hidden)
                 return (logits, dec_hidden, *stage0._flatten_mamba_states(next_dec_states))
 
-            self._compiled_top_dec_head = mx.compile(_top_dec)
+            if has_cold and has_hist:
+                self._compiled_top_dec_head = mx.compile(
+                    lambda enc, ema, ro, tok, bh, *fd: _top_dec(enc, ema, ro, tok, bh, *fd)
+                )
+            elif has_cold:
+                self._compiled_top_dec_head = mx.compile(
+                    lambda enc, ema, ro, tok, *fd: _top_dec(enc, ema, ro, tok, None, *fd)
+                )
+            else:
+                self._compiled_top_dec_head = mx.compile(
+                    lambda enc, ema, ro, *fd: _top_dec(enc, ema, ro, None, None, *fd)
+                )
         return self._compiled_top_dec_head
 
     def _safe_ids(self, input_ids: mx.array) -> mx.array:
@@ -1015,6 +1105,7 @@ class MLXTernaryHNetModel(nn.Module):
             core_cum_cnt=core_cum_cnt,
             byte_indices=byte_indices,
         )
+        hidden = self.apply_cold_engrams(hidden, input_ids, attention_mask=attention_mask)
         decoder_hidden = self.output_norm(hidden)
         if attention_mask is not None:
             decoder_hidden = mx.where(attention_mask.astype(mx.bool_)[..., None], decoder_hidden, 0.0)
@@ -1070,6 +1161,7 @@ class MLXTernaryHNetModel(nn.Module):
             cache.core_engram_sum = rem_sum
             cache.core_engram_cnt = rem_cnt
             cache.core_engram_conv = core_engram_out["conv_hist"]
+        hidden = self.apply_cold_engrams(hidden, input_ids)
         dec_hidden = self.output_norm(hidden)
         logits = self.output_head(dec_hidden)
         return logits, dec_hidden, cache
@@ -1192,9 +1284,27 @@ class MLXTernaryHNetModel(nn.Module):
 
             assert next_ema is not None
             rel_off_arr = mx.array([[cache.offset - next_last_boundary_offset]], dtype=mx.int32)
-            dec_res = self._get_compiled_top_dec_head()(
-                enc, next_ema, rel_off_arr, *stage0._flatten_mamba_states(cache.dec_states)
-            )
+            if self.cold_engrams and has_hist:
+                dec_res = self._get_compiled_top_dec_head()(
+                    enc,
+                    next_ema,
+                    rel_off_arr,
+                    token_step,
+                    cache.byte_history,
+                    *stage0._flatten_mamba_states(cache.dec_states),
+                )
+            elif self.cold_engrams:
+                dec_res = self._get_compiled_top_dec_head()(
+                    enc,
+                    next_ema,
+                    rel_off_arr,
+                    token_step,
+                    *stage0._flatten_mamba_states(cache.dec_states),
+                )
+            else:
+                dec_res = self._get_compiled_top_dec_head()(
+                    enc, next_ema, rel_off_arr, *stage0._flatten_mamba_states(cache.dec_states)
+                )
             logits, dec_hidden = dec_res[0], dec_res[1]
             next_dec_states = stage0._unflatten_mamba_states(list(dec_res[2:]))
             if has_core and engram_state is not None:
@@ -1253,6 +1363,7 @@ class MLXTernaryHNetModel(nn.Module):
                 next_cache.core_engram_sum = cur_sum
                 next_cache.core_engram_cnt = cur_cnt
             next_cache.core_engram_conv = engram_state["conv_hist"]
+        hidden = self.apply_cold_engrams(hidden, token_step, history=cache.byte_history)
         dec_hidden = self.output_norm(hidden)
         logits = self.output_head(dec_hidden)
         return logits, dec_hidden, next_cache
@@ -1412,9 +1523,27 @@ class MLXTernaryHNetModel(nn.Module):
         rel_offsets = mx.array([rel_off_list], dtype=mx.int32)
         if use_comp:
             n_dec_arr = stage0._mamba_state_arity * len(cache.dec_states)
-            dres = self._get_compiled_ext_dec_head(steps)(
-                enc, ema_all, rel_offsets, *stage0._flatten_mamba_states(cache.dec_states)
-            )
+            if self.cold_engrams and self._history_len > 0:
+                dres = self._get_compiled_ext_dec_head(steps)(
+                    enc,
+                    ema_all,
+                    rel_offsets,
+                    tokens,
+                    cache.byte_history,
+                    *stage0._flatten_mamba_states(cache.dec_states),
+                )
+            elif self.cold_engrams:
+                dres = self._get_compiled_ext_dec_head(steps)(
+                    enc,
+                    ema_all,
+                    rel_offsets,
+                    tokens,
+                    *stage0._flatten_mamba_states(cache.dec_states),
+                )
+            else:
+                dres = self._get_compiled_ext_dec_head(steps)(
+                    enc, ema_all, rel_offsets, *stage0._flatten_mamba_states(cache.dec_states)
+                )
             logits, dec_hidden = dres[0], dres[1]
             flat_dec_snaps = list(dres[2:])
             dec_snaps = [
@@ -1426,6 +1555,7 @@ class MLXTernaryHNetModel(nn.Module):
             dechunk_in = stage0.dechunker.apply_offset(ema_all.astype(enc.dtype), rel_offsets)
             dec_in = residual + dechunk_in
             dec_out, dec_snaps = stage0.decoder.extend_with_snapshots(dec_in, cache.dec_states, offset=cache.offset)
+            dec_out = self.apply_cold_engrams(dec_out, tokens, history=cache.byte_history)
             dec_hidden = self.output_norm(dec_out)
             logits = self.output_head(dec_hidden)
 

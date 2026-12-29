@@ -145,14 +145,47 @@ def mud_decorrelate(
     regressed val CE on a small A/B, so it was removed rather than left as a
     dead flag.
     """
-    if update.ndim != 2:
-        raise ValueError("mud_decorrelate expects a 2D matrix")
+    if update.ndim not in (2, 3):
+        raise ValueError("mud_decorrelate expects a 2D or 3D matrix")
     if passes < 1:
         raise ValueError("passes must be positive")
     if block_size is not None and block_size < 1:
         raise ValueError("block_size must be positive")
     original_dtype = update.dtype
     q = update.astype(mx.float32)
+
+    if q.ndim == 3:
+        e, r0, c0 = q.shape
+        transposed = r0 > c0
+        if transposed:
+            q = q.swapaxes(-1, -2)
+        rows, cols = q.shape[1], q.shape[2]
+        bs = rows if block_size is None else block_size
+
+        def finish_3d(whitened: mx.array) -> mx.array:
+            result = whitened.swapaxes(-1, -2) if transposed else whitened
+            return result.astype(original_dtype)
+
+        if rows >= bs and rows % bs == 0:
+            blocks = q.reshape(-1, bs, cols)
+            for _ in range(passes):
+                blocks = blocks / (mx.linalg.norm(blocks, axis=2, keepdims=True) + eps)
+                gram = blocks @ blocks.swapaxes(-1, -2)
+                blocks = lower_solve(gram, blocks, eps)
+                blocks = blocks / (mx.linalg.norm(blocks, axis=2, keepdims=True) + eps)
+            return finish_3d(blocks.reshape(e, rows, cols))
+
+        parts = []
+        for start in range(0, rows, bs):
+            block = q[:, start : start + bs, :]
+            for _ in range(passes):
+                block = block / (mx.linalg.norm(block, axis=2, keepdims=True) + eps)
+                gram = block @ block.swapaxes(-1, -2)
+                block = lower_solve(gram, block, eps)
+                block = block / (mx.linalg.norm(block, axis=2, keepdims=True) + eps)
+            parts.append(block)
+        return finish_3d(mx.concatenate(parts, axis=1) if len(parts) > 1 else parts[0])
+
     transposed = q.shape[0] > q.shape[1]
     if transposed:
         q = q.T
@@ -185,10 +218,16 @@ def mud_decorrelate(
 def cautious_mask(update: mx.array, gradient: mx.array) -> mx.array:
     mask = update * gradient > 0
     active = gradient != 0
-    scale = (
-        mx.sum(active.astype(mx.float32))
-        / mx.maximum(mx.sum(mask.astype(mx.float32)), 1.0)
-    ).astype(update.dtype)
+    if update.ndim >= 3:
+        scale = (
+            mx.sum(active.astype(mx.float32), axis=(-2, -1), keepdims=True)
+            / mx.maximum(mx.sum(mask.astype(mx.float32), axis=(-2, -1), keepdims=True), 1.0)
+        ).astype(update.dtype)
+    else:
+        scale = (
+            mx.sum(active.astype(mx.float32))
+            / mx.maximum(mx.sum(mask.astype(mx.float32)), 1.0)
+        ).astype(update.dtype)
     return update * mask.astype(update.dtype) * scale
 
 
@@ -292,12 +331,15 @@ class MUD(optim.Optimizer):
         use_eight_bit = self.eight_bit and parameter.size >= QUANT_BLOCK_SIZE
         fused_state = None
         if use_eight_bit and "momentum_buffer_q" in state:
+            grad_2d = gradient.reshape(-1, gradient.shape[-1]) if gradient.ndim > 2 else gradient
             direction, next_q, next_scale = _fused_mud_momentum(
-                gradient,
+                grad_2d,
                 state["momentum_buffer_q"],
                 state["momentum_buffer_scale"],
                 mom,
             )
+            if gradient.ndim > 2:
+                direction = direction.reshape(gradient.shape)
             fused_state = next_q, next_scale
         elif "momentum_buffer_q" in state:
             previous = dequantize_blockwise(
@@ -313,7 +355,7 @@ class MUD(optim.Optimizer):
             momentum_buffer = mom * previous + gradient
             direction = gradient + mom * momentum_buffer
         update = mud_decorrelate(direction, self.passes, block_size=self.block_size)
-        update = update * (0.2 * math.sqrt(max(parameter.shape)))
+        update = update * (0.2 * math.sqrt(max(parameter.shape[-2], parameter.shape[-1])))
         update = cautious_mask(update, gradient)
         if fused_state is not None:
             state["momentum_buffer_q"], state["momentum_buffer_scale"] = fused_state
@@ -498,8 +540,21 @@ class CMUD(optim.MultiOptimizer):
     def _is_mud_parameter(cls, path: str, parameter: mx.array) -> bool:
         depthwise_conv = path.endswith("short_conv_weight") or path.endswith("path_conv_weight")
         depth_query = path.endswith("attn_res_mix.proj.weight") or path.endswith("mlp_res_mix.proj.weight")
+        if path.endswith(".bias"):
+            return False
+        is_stacked_rfmoe = parameter.ndim == 3 and (
+            path.endswith(
+                (
+                    ".moe.bank.a_gate",
+                    ".moe.bank.b_gate",
+                    ".moe.bank.w_up",
+                    ".moe.bank.w_mid",
+                    ".moe.bank.w_down",
+                )
+            )
+        )
         return (
-            parameter.ndim == 2
+            (parameter.ndim == 2 or is_stacked_rfmoe)
             and not cls._is_embedding_parameter(path, parameter)
             and not depthwise_conv
             and not depth_query

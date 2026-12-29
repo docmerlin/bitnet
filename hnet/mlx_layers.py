@@ -133,6 +133,22 @@ class MLXMamba3State:
     phase: mx.array      # [B, d_state // 2] (fp32 cumulative RoPE phase)
 
 
+def _rot_neg_phase_pair(
+    b_vec: mx.array,
+    c_vec: mx.array,
+    phase: mx.array,
+) -> tuple[mx.array, mx.array]:
+    """Apply complex pair rotation ``R(-phase)`` to both ``B`` and ``C`` sharing one cos/sin."""
+    half = b_vec.shape[-1] // 2
+    cos_p = mx.cos(phase)
+    sin_p = mx.sin(phase)
+    b_re, b_im = b_vec[..., :half], b_vec[..., half:]
+    c_re, c_im = c_vec[..., :half], c_vec[..., half:]
+    b_rot = mx.concatenate([b_re * cos_p + b_im * sin_p, -b_re * sin_p + b_im * cos_p], axis=-1)
+    c_rot = mx.concatenate([c_re * cos_p + c_im * sin_p, -c_re * sin_p + c_im * cos_p], axis=-1)
+    return b_rot, c_rot
+
+
 def _rot_neg_phase(vec: mx.array, phase: mx.array) -> mx.array:
     """Apply complex pair rotation ``R(-phase)`` to ``vec`` [..., N] in FP32."""
     half = vec.shape[-1] // 2
@@ -311,8 +327,7 @@ class MLXTernaryMamba3Block(nn.Module):
         # Data-dependent complex RoPE cumulative phase (masked bytes have dt=0 -> phi=0).
         phi = mx.mean(dt, axis=-1, keepdims=True) * theta_raw.astype(mx.float32)
         phase = _safe_cumsum(phi, axis=1)
-        b_tilde = _rot_neg_phase(b_f, phase)
-        c_tilde = _rot_neg_phase(c_f, phase)
+        b_tilde, c_tilde = _rot_neg_phase_pair(b_f, c_f, phase)
 
         # Exact exponential-trapezoidal rewrite:
         # h_t = alpha_t h_{t-1} + beta_t (x_{t-1} outer B_{t-1}) + gamma_t (x_t outer B_t)
@@ -1116,3 +1131,136 @@ class MLXCoreByteEngram(nn.Module):
         else:
             next_hist = conv_hist
         return hidden_step + delta, next_hist
+
+
+class MLXColdByteEngramAdapter(nn.Module):
+    """Post-Stage-0 decoder cold byte-n-gram Engram adapter with a signed hyperplane gate.
+
+    Implements the winning Phase-4 cold-adapter design verified in
+    ``benchmarks/ab_rfmoe_engram.py`` (see ``adding_experts.md``):
+    - Placed post-Stage-0 decoder (raw byte rate, richest contextual hidden state,
+      zero disruption to frozen H-Net boundary routers).
+    - Uses a contextual **signed hyperplane threshold gate**
+      ``ReLU(w · RMSNorm(h_dec) - b)`` so negative-domain replay pushes old-domain
+      activations strictly negative (exact ``0.0`` via ReLU), avoiding both the
+      permanent leakage of ``sigmoid`` and the nullspace trap of unsigned ``||A·h||``.
+    - ``val_proj`` is zero-initialized for exact ``0.0`` output perturbation at step 0.
+    - ``bias`` is stored in ``float32`` and frozen during 15%-replay training, then
+      shifted upward at deployment (``shift_bias(delta)``) to dial exact zero-drift
+      shutoff on out-of-domain inputs.
+    """
+
+    def __init__(
+        self,
+        dim: int,
+        *,
+        sizes: tuple[int, ...] = (3, 4, 5, 6),
+        vocab_size: int = 4096,
+        head_dim: int = 16,
+        init_bias: float = 0.25,
+        name: str = "",
+        freeze_bias: bool = True,
+    ) -> None:
+        super().__init__()
+        from blt.ngram_hash import hash_bases
+
+        raw_sizes = tuple(int(s) for s in sizes)
+        if not raw_sizes or any(s < 2 for s in raw_sizes):
+            raise ValueError("sizes must be non-empty with values >= 2")
+        if len(set(raw_sizes)) != len(raw_sizes):
+            raise ValueError(f"sizes must not contain duplicates: {raw_sizes}")
+        if int(vocab_size) < 1 or int(head_dim) < 1:
+            raise ValueError("vocab_size and head_dim must be positive")
+        self.dim = int(dim)
+        self.sizes = tuple(sorted(raw_sizes))
+        self.max_size = max(self.sizes)
+        self.vocab_size = int(vocab_size)
+        self.head_dim = int(head_dim)
+        self.mem_dim = len(self.sizes) * self.head_dim
+        self.init_bias = float(init_bias)
+        self.name = str(name)
+        self.bases = hash_bases(self.max_size)
+
+        self.embedding = nn.Embedding(len(self.sizes) * self.vocab_size, self.head_dim)
+        self.embedding.weight = self.embedding.weight * 0.05
+        self.val_proj = nn.Linear(self.mem_dim, self.dim, bias=False)
+        self.val_proj.weight = mx.zeros((self.dim, self.mem_dim), dtype=mx.float32)
+        self.gate_norm = nn.RMSNorm(self.dim, eps=1e-5)
+        self.gate_vec = mx.random.normal((self.dim,)) * (1.0 / math.sqrt(float(self.dim)))
+        self.bias = mx.array([self.init_bias], dtype=mx.float32)
+        if freeze_bias:
+            self.freeze(keys=["bias"], recurse=False)
+        self._last_fire_rate: mx.array | None = None
+        self._last_score_mean: mx.array | None = None
+
+    @property
+    def last_fire_rate(self) -> mx.array | None:
+        return self._last_fire_rate
+
+    @property
+    def last_score_mean(self) -> mx.array | None:
+        return self._last_score_mean
+
+    def ensure_fp32_state(self) -> None:
+        """Keep threshold ``bias`` in float32 even when model weights are cast to BF16/FP16."""
+        if self.bias.dtype != mx.float32:
+            self.bias = self.bias.astype(mx.float32)
+
+    def shift_bias(self, delta: float) -> float:
+        """Shift gate threshold ``b <- b + delta`` in float32 and return the new value."""
+        self.bias = (self.bias.astype(mx.float32) + float(delta)).astype(mx.float32)
+        mx.eval(self.bias)
+        return float(self.bias.item())
+
+    def set_bias(self, value: float) -> float:
+        """Set gate threshold ``b = value`` in float32 and return the new value."""
+        self.bias = mx.array([float(value)], dtype=mx.float32)
+        mx.eval(self.bias)
+        return float(self.bias.item())
+
+    def adapter_config(self) -> dict:
+        return {
+            "dim": self.dim,
+            "sizes": list(self.sizes),
+            "vocab_size": self.vocab_size,
+            "head_dim": self.head_dim,
+            "init_bias": self.init_bias,
+            "name": self.name,
+        }
+
+    def __call__(
+        self,
+        hidden: mx.array,
+        hash_ids: mx.array,
+        *,
+        history: mx.array | None = None,
+        attention_mask: mx.array | None = None,
+        record_stats: bool = True,
+    ) -> mx.array:
+        indices, valid = _rolling_byte_ngram_hashes(
+            hash_ids,
+            self.sizes,
+            self.vocab_size,
+            self.bases,
+            history=history,
+            attention_mask=attention_mask,
+        )
+        offsets = (mx.arange(len(self.sizes), dtype=indices.dtype) * self.vocab_size)[:, None, None]
+        gathered = self.embedding(indices + offsets)  # [S, B, L, head_dim]
+        gathered = mx.where(valid[..., None], gathered, 0.0)
+        mem = gathered.transpose(1, 2, 0, 3).reshape(
+            hash_ids.shape[0], hash_ids.shape[1], self.mem_dim
+        )
+
+        h_norm = self.gate_norm(hidden.astype(mx.float32)).astype(mx.float32)
+        score = mx.sum(h_norm * self.gate_vec.astype(mx.float32), axis=-1)
+        gate = nn.relu(score - self.bias.astype(mx.float32))
+        if record_stats:
+            self._last_fire_rate = mx.stop_gradient(mx.mean((gate > 0.0).astype(mx.float32)))
+            self._last_score_mean = mx.stop_gradient(mx.mean(score))
+
+        val = self.val_proj(mem.astype(self.val_proj.weight.dtype)).astype(hidden.dtype)
+        delta = gate.astype(hidden.dtype)[..., None] * val
+        if attention_mask is not None:
+            delta = mx.where(attention_mask.astype(mx.bool_)[..., None], delta, 0.0)
+        return hidden + delta

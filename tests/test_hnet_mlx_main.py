@@ -1658,7 +1658,10 @@ def test_hnet_train_cli_defaults_bitnet_vs_transformer() -> None:
     assert opts_b == {
         "bitnet_loops": 4,
         "mod_loop_capacity": 0.5,
+        "loop_skip_threshold": 0.0,
         "hidden_loop_gate": True,
+        "mod_ratio_loss_weight": 0.03,
+        "loop_gate_coef": 0.0,
         "ffn_subln": True,
         "mud_max_row_rms": 0.5,
         "rfmoe_backend": "auto",
@@ -1684,7 +1687,10 @@ def test_hnet_train_cli_defaults_bitnet_vs_transformer() -> None:
     assert opts_2 == {
         "bitnet_loops": 4,
         "mod_loop_capacity": None,
+        "loop_skip_threshold": 0.0,
         "hidden_loop_gate": False,
+        "mod_ratio_loss_weight": 0.03,
+        "loop_gate_coef": 0.0,
         "ffn_subln": True,
         "mud_max_row_rms": 0.5,
         "rfmoe_backend": "auto",
@@ -1700,7 +1706,10 @@ def test_hnet_train_cli_defaults_bitnet_vs_transformer() -> None:
     assert opts_x == {
         "bitnet_loops": 1,
         "mod_loop_capacity": None,
+        "loop_skip_threshold": 0.0,
         "hidden_loop_gate": False,
+        "mod_ratio_loss_weight": 0.03,
+        "loop_gate_coef": 0.0,
         "ffn_subln": False,
         "mud_max_row_rms": None,
         "rfmoe_backend": "auto",
@@ -2186,8 +2195,7 @@ def test_bitloom_rfmoe_bias_controller_revives_dead_experts_and_mod_stats(tmp_pa
     #    the symmetric bias controller revives them cleanly under compiled MoD-Loop training!
     for blk in model.inner_main_network.backbone.blocks:
         if blk.moe is not None:
-            for exp in blk.moe.experts:
-                exp.bias = mx.array([8.0], dtype=exp.bias.dtype)
+            blk.moe.set_all_biases(np.full((blk.moe.num_experts,), 8.0, dtype=np.float32))
     mx.eval(model.parameters())
 
     raw = b"def fib(n):\n    return n if n < 2 else fib(n-1) + fib(n-2)\n" * 64
@@ -2218,7 +2226,7 @@ def test_bitloom_rfmoe_bias_controller_revives_dead_experts_and_mod_stats(tmp_pa
     )
     # Biases must be frozen out of trainable_parameters so C-Lion never fights the controller
     trainable_keys = {k for k, _ in tree_flatten(model.trainable_parameters())}
-    assert not any(k.endswith(".bias") and ".moe.experts." in k for k in trainable_keys)
+    assert not any(k.endswith(".bias") and ".moe." in k for k in trainable_keys)
 
     hist = trainer.train(log_fn=lambda *_: None)
     assert all(np.isfinite(r["loss"]) for r in hist)
@@ -2234,8 +2242,8 @@ def test_bitloom_rfmoe_bias_controller_revives_dead_experts_and_mod_stats(tmp_pa
     ckpt = trainer.save(tmp_path / "rfmoe_opt_a_ckpt")
     reloaded = load_hnet_model(ckpt, dtype=mx.float32)
     assert reloaded.inner_main_network.main_config.rfmoe_norm_scores is True
-    b_orig = float(blks[0].moe.experts[0].bias.item())
-    b_load = float(reloaded.inner_main_network.backbone.blocks[0].moe.experts[0].bias.item())
+    b_orig = blks[0].moe.get_expert_bias(0)
+    b_load = reloaded.inner_main_network.backbone.blocks[0].moe.get_expert_bias(0)
     assert b_orig < 8.0
     assert b_load == pytest.approx(b_orig, abs=1e-5)
 
@@ -2288,7 +2296,7 @@ def test_rfmoe_review_fixes_fp32_bias_accum_cache_and_validation(tmp_path) -> No
     )
     with pytest.raises(ValueError, match="rfmoe_backend='metal'"):
         MLXHNetTrainer(bad_model, corpus, HNetTrainingConfig(steps=1, batch_size=2, compile_step=True))
-    assert any(k.endswith(".bias") and ".moe.experts." in k for k, _ in tree_flatten(bad_model.trainable_parameters()))
+    assert any(k.endswith(".bias") and ".moe." in k for k, _ in tree_flatten(bad_model.trainable_parameters()))
 
     # P1 #1, #4, #5: BF16 model keeps FP32 bias & usage_ema across training, save, load, and accum=2
     main_cfg = main_config_for(
@@ -2317,15 +2325,14 @@ def test_rfmoe_review_fixes_fp32_bias_accum_cache_and_validation(tmp_path) -> No
     )
     moe0 = model.inner_main_network.backbone.blocks[0].moe
     assert moe0.usage_ema.dtype == mx.float32
-    assert moe0.experts[0].bias.dtype == mx.float32
+    assert moe0.bank.bias.dtype == mx.float32
 
     # Set bias = 2.0 (BF16 ULP = 0.0156) and confirm tiny step still changes FP32 bias
-    for exp in moe0.experts:
-        exp.bias = mx.array([2.0], dtype=mx.float32)
+    moe0.set_all_biases(np.full((moe0.num_experts,), 2.0, dtype=np.float32))
     ema_before = np.asarray(moe0.usage_ema).copy()
     tr_ctrl.step(0)
-    b_after = float(moe0.experts[0].bias.item())
-    assert moe0.experts[0].bias.dtype == mx.float32
+    b_after = moe0.get_expert_bias(0)
+    assert moe0.bank.bias.dtype == mx.float32
     assert abs(b_after - 2.0) > 1e-5 and abs(b_after - 2.0) < 0.01
     # With accum=2, usage_ema must advance by at most 0.01 (one EMA tick, not two!)
     ema_after = np.asarray(moe0.usage_ema)
@@ -2336,12 +2343,12 @@ def test_rfmoe_review_fixes_fp32_bias_accum_cache_and_validation(tmp_path) -> No
     reloaded = load_hnet_model(ckpt, dtype=mx.bfloat16)
     r_moe0 = reloaded.inner_main_network.backbone.blocks[0].moe
     assert r_moe0.usage_ema.dtype == mx.float32
-    assert r_moe0.experts[0].bias.dtype == mx.float32
-    assert float(r_moe0.experts[0].bias.item()) == pytest.approx(b_after, abs=1e-6)
+    assert r_moe0.bank.bias.dtype == mx.float32
+    assert r_moe0.get_expert_bias(0) == pytest.approx(b_after, abs=1e-6)
 
     # P1 #5: Reusing the same model with rfmoe_bias_controller=False cleanly unfreezes bias
     MLXHNetTrainer(model, corpus, HNetTrainingConfig(steps=1, batch_size=2, rfmoe_bias_controller=False, compile_step=True))
-    assert any(k.endswith(".bias") and ".moe.experts." in k for k, _ in tree_flatten(model.trainable_parameters()))
+    assert any(k.endswith(".bias") and ".moe." in k for k, _ in tree_flatten(model.trainable_parameters()))
 
     # P1 #2: Pinned RFMoE decode cache invalidates cleanly when theta changes
     reloaded.eval()
@@ -2751,8 +2758,7 @@ def test_append_bitloom_rfmoe_experts_preserves_output_trains_new_only_and_reloa
     base_snapshot = {k: mx.array(v) for k, v in tree_flatten(model.trainable_parameters())}
     for bi, blk in enumerate(model.inner_main_network.backbone.blocks):
         if blk.moe is not None:
-            for ei, exp in enumerate(blk.moe.experts):
-                base_snapshot[f"backbone.main_network.backbone.blocks.{bi}.moe.experts.{ei}.bias"] = mx.array(exp.bias)
+            base_snapshot[f"backbone.main_network.backbone.blocks.{bi}.moe.bank.bias"] = mx.array(blk.moe.bank.bias)
 
     # Cold append (bias=1e4 -> never fires) must preserve outputs bit-for-bit
     added = append_bitloom_rfmoe_experts(model, count=2, bias=1e4, freeze_existing=True)
@@ -3086,4 +3092,492 @@ def test_bitloom_grad_accum_4x_rfmoe_mtp_and_async_eval(tmp_path) -> None:
         assert row["bytes_per_second"] > 0.0
     # Verify MTP-3 exercised multiple heads across the 4 microbatches.
     assert len(trainer._compiled_steps) >= 3
+
+
+def test_cold_engram_signed_gate_parity_training_shutoff_and_checkpoint(tmp_path) -> None:
+    """Productized post-Stage-0 cold Engram adapter: 0-diff init, frozen base, exact streaming & MTP extend, bias shutoff, checkpoint."""
+    from hnet.mlx_main import append_bitloom_cold_engram, shift_bitloom_cold_engram_bias
+
+    cfg = bitloom_config(
+        num_stages=2,
+        stage_dims=(32, 48, 64),
+        encoder_layers=(1, 1),
+        decoder_layers=(1, 1),
+        target_ratios=(2.0, 2.0),
+        capacity_factor=1.5,
+        capacity_align=8,
+        mamba_d_state=8,
+        mamba_head_dim=16,
+        mamba_chunk_size=16,
+        n_layers_main=2,
+        n_heads_main=4,
+        ffn_multiplier_main=2.0,
+        mtp_depth=3,
+        byte_ngram_embeddings=False,
+        core_engram=False,
+    )
+    main_cfg = main_config_for(cfg, num_loops=1, path_window_size=64)
+    mx.random.seed(123)
+    model = build_bitloom(cfg, main_cfg, mod_loop_capacity=None, hidden_loop_gate=False)
+    model.set_dtype(mx.float32)
+    mx.eval(model.parameters())
+    assert model._history_len == 0
+
+    probe = _tokens(1, 24, seed=17)
+    base_logits = model(probe, use_static_capacity=False).logits
+    mx.eval(base_logits)
+    from hnet.mlx_train import _is_transient_memory_state
+
+    base_snap = {
+        k: np.asarray(v.astype(mx.float32)).copy()
+        for k, v in tree_flatten(model.parameters())
+        if not _is_transient_memory_state(k)
+    }
+
+    adapter = append_bitloom_cold_engram(
+        model,
+        sizes=(3, 4, 5),
+        vocab_size=128,
+        head_dim=8,
+        init_bias=0.25,
+        name="french",
+        freeze_existing=True,
+        freeze_bias=True,
+    )
+    assert model._history_len == 4
+    assert len(model.cold_engrams) == 1
+    assert adapter.bias.dtype == mx.float32
+    assert float(adapter.bias.item()) == pytest.approx(0.25)
+
+    # Exact 0.0 perturbation at step 0 due to zero-init val_proj.
+    step0_logits = model(probe, use_static_capacity=False).logits
+    mx.eval(step0_logits)
+    assert float(mx.max(mx.abs(step0_logits - base_logits)).item()) == 0.0
+
+    # Compiled training updates only adapter weights (not base, not frozen bias).
+    raw = b"Bonjour le monde! Les modeles neuronaux parlent francais.\n" * 40
+    cpath = write_byte_corpus(tmp_path / "fr.txt", raw)
+    corpus = ByteCorpus([cpath], seq_len=48, offset=cfg.offset)
+    trainer = MLXHNetTrainer(
+        model,
+        corpus,
+        HNetTrainingConfig(
+            steps=4,
+            batch_size=2,
+            grad_accumulation_steps=1,
+            learning_rate=2e-3,
+            fallback_learning_rate=2e-3,
+            warmup_steps=1,
+            compile_step=True,
+            log_every=10,
+            seed=5,
+        ),
+    )
+    hist = trainer.train(log_fn=lambda _: None)
+    assert all(np.isfinite(row["loss"]) for row in hist)
+
+    # Base weights + adapter bias must remain bit-for-bit untouched; val_proj must have learned.
+    for k, v in tree_flatten(model.parameters()):
+        if k in base_snap:
+            assert np.array_equal(np.asarray(v.astype(mx.float32)), base_snap[k]), f"Base param mutated: {k}"
+    assert float(adapter.bias.item()) == pytest.approx(0.25)
+    assert float(mx.max(mx.abs(adapter.val_proj.weight)).item()) > 0.0
+
+    # Ensure adapter visibly fires on probe by nudging bias slightly negative for the parity test.
+    shift_bitloom_cold_engram_bias(model, -2.0)
+    full_out = model(probe, use_static_capacity=False)
+    full_logits = full_out.logits
+    mx.eval(full_logits)
+    assert float(adapter.last_fire_rate.item()) > 0.0
+    assert float(mx.max(mx.abs(full_logits - base_logits)).item()) > 1e-4
+
+    # Exact parity: forward == prefill + step AND extend_with_hidden (both eager & compiled decode!).
+    split = 10
+    for use_compiled in (False, True):
+        if use_compiled:
+            model.enable_compiled_decode()
+        else:
+            model.disable_compiled_decode()
+        l_pre, _, cache = model.prefill_with_hidden(probe[:, :split])
+        # Verify batched extend_with_hidden on a clean cache copy before step_with_hidden mutates inner KV.
+        from hnet.mlx_model import _clone_main_cache
+
+        ext_cache = _clone_main_cache(cache)
+        step_logits = [l_pre]
+        cur_cache = cache
+        for t in range(split, probe.shape[1]):
+            lt, _, cur_cache = model.step_with_hidden(probe[:, t : t + 1], cur_cache)
+            step_logits.append(lt)
+        streamed_logits = mx.concatenate(step_logits, axis=1)
+
+        # Also verify batched extend_with_hidden (used by MTP-3 speculative decode).
+        l_ext, _, ext_snaps = model.extend_with_hidden(probe[:, split : split + 4], ext_cache)
+        l_tail, _, _ = model.step_with_hidden(probe[:, split + 4 : split + 5], ext_snaps[-1])
+        mx.eval(streamed_logits, l_ext, l_tail)
+
+        assert float(mx.max(mx.abs(streamed_logits - full_logits)).item()) < 1e-4
+        assert float(mx.max(mx.abs(l_ext - full_logits[:, split : split + 4])).item()) < 1e-4
+        assert float(mx.max(mx.abs(l_tail - full_logits[:, split + 4 : split + 5])).item()) < 1e-4
+    model.disable_compiled_decode()
+
+    # Checkpoint round-trip preserves cold_engrams.json, weights, and FP32 bias identically.
+    ckpt = trainer.save(tmp_path / "cold_engram_ckpt")
+    reloaded = load_hnet_model(ckpt, dtype=mx.float32)
+    assert len(reloaded.cold_engrams) == 1
+    assert reloaded.cold_engrams[0].name == "french"
+    assert reloaded.cold_engrams[0].bias.dtype == mx.float32
+    assert float(reloaded.cold_engrams[0].bias.item()) == pytest.approx(float(adapter.bias.item()))
+    rel_logits = reloaded(probe, use_static_capacity=False).logits
+    mx.eval(rel_logits)
+    assert float(mx.max(mx.abs(rel_logits - full_logits)).item()) < 1e-5
+
+    # Exact zero-drift shutoff when shifting bias high.
+    shift_bitloom_cold_engram_bias(reloaded, +100.0)
+    shutoff_logits = reloaded(probe, use_static_capacity=False).logits
+    mx.eval(shutoff_logits)
+    assert float(reloaded.cold_engrams[0].last_fire_rate.item()) == 0.0
+    assert float(mx.max(mx.abs(shutoff_logits - base_logits)).item()) < 1e-6
+
+
+def test_reasoning_sft_high_cap_and_uncapped_mod_loop_and_warm_start(tmp_path) -> None:
+    """#3: Reasoning SFT CLI preset, un-capped/high-cap MoD-Loop, dense learned early-exit, and R=1->R=4 warm-start."""
+    from hnet.mlx_train import _build_cli_parser, _resolve_cli_configs, load_hnet_weights_into
+
+    # 1. Verify CLI preset resolution for all 3 reasoning SFT modes.
+    parser = _build_cli_parser()
+    _, _, opts_uncap = _resolve_cli_configs(
+        parser.parse_args(["--main-backend", "bitnet", "--reasoning-sft"])
+    )
+    assert opts_uncap["mod_loop_capacity"] == pytest.approx(1.0)
+    assert opts_uncap["hidden_loop_gate"] is True
+    assert opts_uncap["mod_ratio_loss_weight"] == pytest.approx(0.0)
+    assert opts_uncap["loop_gate_coef"] == pytest.approx(1e-3)
+    assert opts_uncap["bitnet_loops"] == 4
+
+    _, _, opts_dense = _resolve_cli_configs(
+        parser.parse_args(["--main-backend", "bitnet", "--reasoning-sft", "--no-mod-loop"])
+    )
+    assert opts_dense["mod_loop_capacity"] is None
+    assert opts_dense["hidden_loop_gate"] is True
+    assert opts_dense["loop_skip_threshold"] == pytest.approx(1e-4)
+    assert opts_dense["mod_ratio_loss_weight"] == pytest.approx(0.0)
+    assert opts_dense["loop_gate_coef"] == pytest.approx(1e-3)
+
+    _, _, opts_high = _resolve_cli_configs(
+        parser.parse_args(["--main-backend", "bitnet", "--reasoning-sft", "--mod-loop-capacity", "0.90"])
+    )
+    assert opts_high["mod_loop_capacity"] == pytest.approx(0.90)
+    assert opts_high["mod_ratio_loss_weight"] == pytest.approx(0.0)
+    assert opts_high["loop_gate_coef"] == pytest.approx(1e-3)
+
+    # 2. Save an R=1, mtp_depth=0 base checkpoint and warm-start into R=4, mtp_depth=3, cap=1.0!
+    cfg_r1 = bitloom_config(
+        num_stages=2,
+        stage_dims=(32, 48, 64),
+        encoder_layers=(1, 1),
+        decoder_layers=(1, 1),
+        target_ratios=(2.0, 2.0),
+        capacity_factor=1.5,
+        capacity_align=8,
+        mamba_d_state=8,
+        mamba_head_dim=16,
+        mamba_chunk_size=16,
+        n_layers_main=3,
+        n_heads_main=4,
+        ffn_multiplier_main=2.0,
+        mtp_depth=0,
+        byte_ngram_embeddings=False,
+        core_engram=False,
+    )
+    mx.random.seed(301)
+    base_model = build_bitloom(
+        cfg_r1,
+        main_config_for(cfg_r1, num_loops=1, path_window_size=64),
+        mod_loop_capacity=None,
+        hidden_loop_gate=False,
+    )
+    base_model.set_dtype(mx.float32)
+    mx.eval(base_model.parameters())
+    raw = b"Step 1: 17 + 25 = 42. Step 2: 42 * 3 = 126.\n" * 40
+    corpus_path = write_byte_corpus(tmp_path / "reason.txt", raw)
+    corpus = ByteCorpus([corpus_path], seq_len=48, offset=cfg_r1.offset)
+    base_ckpt = MLXHNetTrainer(base_model, corpus, HNetTrainingConfig(steps=1, batch_size=2)).save(
+        tmp_path / "base_r1_ckpt"
+    )
+
+    cfg_r4 = bitloom_config(
+        num_stages=2,
+        stage_dims=(32, 48, 64),
+        encoder_layers=(1, 1),
+        decoder_layers=(1, 1),
+        target_ratios=(2.0, 2.0),
+        capacity_factor=1.5,
+        capacity_align=8,
+        mamba_d_state=8,
+        mamba_head_dim=16,
+        mamba_chunk_size=16,
+        n_layers_main=3,
+        n_heads_main=4,
+        ffn_multiplier_main=2.0,
+        mtp_depth=3,
+        byte_ngram_embeddings=False,
+        core_engram=False,
+    )
+    sft_model = build_bitloom(
+        cfg_r4,
+        main_config_for(cfg_r4, num_loops=4, path_window_size=64),
+        mod_loop_capacity=1.0,
+        mod_loop_threshold=0.5,
+        hidden_loop_gate=True,
+    )
+    loaded_keys, newly_init = load_hnet_weights_into(sft_model, base_ckpt, dtype=mx.float32)
+    assert len(loaded_keys) > 0
+    assert any("loop_gate_proj" in k for k in newly_init)
+    assert any("loop_hidden_gate" in k for k in newly_init)
+    assert any(k.startswith("mtp_transforms.") for k in newly_init)
+    assert mx.array_equal(sft_model.byte_embeddings.weight, base_model.byte_embeddings.weight).item()
+
+    # 3. Un-capped MoD-Loop (cap=1.0): 0% overflow, 0.0 ratio loss, compiled training, exact parity & R=6 eval.
+    sft_trainer = MLXHNetTrainer(
+        sft_model,
+        corpus,
+        HNetTrainingConfig(
+            steps=3,
+            batch_size=2,
+            grad_accumulation_steps=1,
+            learning_rate=1e-3,
+            warmup_steps=1,
+            mod_ratio_loss_weight=0.0,
+            loop_gate_coef=1e-3,
+            mtp_loss_coef=0.3,
+            compile_step=True,
+            log_every=10,
+            seed=9,
+        ),
+    )
+    hist = sft_trainer.train(log_fn=lambda _: None)
+    assert all(np.isfinite(r["loss"]) for r in hist)
+    assert all(r["mod_overflow_fraction"] == 0.0 for r in hist)
+    assert all(r["mod_ratio_loss"] == 0.0 for r in hist)
+
+    probe = _tokens(1, 20, seed=55)
+    out_r6 = sft_model(probe, use_static_capacity=False, num_loops=6)
+    mx.eval(out_r6.logits)
+    assert bool(mx.all(mx.isfinite(out_r6.logits)).item())
+
+    # Exact train == prefill + step parity on cap=1.0 after checkpoint roundtrip.
+    sft_ckpt = sft_trainer.save(tmp_path / "sft_uncap_ckpt")
+    rel_uncap = load_hnet_model(sft_ckpt, dtype=mx.float32)
+    assert rel_uncap.inner_main_network.mod_loop_capacity == pytest.approx(1.0)
+    full_l = rel_uncap(probe, use_static_capacity=False).logits
+    l_pre, _, cache = rel_uncap.prefill_with_hidden(probe[:, :10])
+    parts = [l_pre]
+    for t in range(10, probe.shape[1]):
+        lt, _, cache = rel_uncap.step_with_hidden(probe[:, t : t + 1], cache)
+        parts.append(lt)
+    streamed = mx.concatenate(parts, axis=1)
+    mx.eval(full_l, streamed)
+    assert float(mx.max(mx.abs(full_l - streamed)).item()) < 1e-4
+
+    # 4. Dense learned un-capped early-exit (mod_loop_capacity=None + loop_skip_threshold=0.5) persists & skips.
+    dense_model = build_bitloom(
+        cfg_r1,
+        main_config_for(cfg_r1, num_loops=4, path_window_size=64),
+        mod_loop_capacity=None,
+        loop_skip_threshold=0.5,
+        hidden_loop_gate=True,
+    )
+    load_hnet_weights_into(dense_model, base_ckpt, dtype=mx.float32)
+    # Push loop_gate_proj bias strongly negative so streaming step deterministically skips extra loops.
+    dense_model.inner_main_network.loop_gate_proj.bias = mx.full((3,), -4.0, dtype=mx.float32)
+    mx.eval(dense_model.parameters())
+    dense_ckpt = MLXHNetTrainer(dense_model, corpus, HNetTrainingConfig(steps=1, batch_size=2)).save(
+        tmp_path / "dense_uncap_ckpt"
+    )
+    rel_dense = load_hnet_model(dense_ckpt, dtype=mx.float32)
+    assert rel_dense.inner_main_network.mod_loop_capacity is None
+    assert rel_dense.inner_main_network.loop_skip_threshold == pytest.approx(0.5)
+    assert rel_dense.inner_main_network.hidden_loop_gate is True
+    _, _, d_cache = rel_dense.prefill_with_hidden(probe[:, :10])
+    rel_dense.inner_main_network.last_skipped_loops = 0
+    for t in range(10, probe.shape[1]):
+        _, _, d_cache = rel_dense.step_with_hidden(probe[:, t : t + 1], d_cache)
+    assert rel_dense.inner_main_network.last_skipped_loops > 0
+
+
+def test_batched_3d_cautious_mud_exact_parity_and_legacy_rfmoe_migration(tmp_path) -> None:
+    """#5: Batched 3D Cautious MUD matches E x 2D MUD bit-exact; stacked RFMoE + legacy ckpt load cleanly."""
+    from mlx_optim import MUD
+
+    mx.random.seed(909)
+    # 8-bit block quantization uses QUANT_BLOCK_SIZE=2048: aligned (64*128=8192) is exact with eight_bit=True;
+    # unaligned partial-tail (48*96=4608) is exact with eight_bit=False and within 1 FP16 ULP with eight_bit=True.
+    for rows, cols, bs, use_8bit in ((64, 128, 32, True), (48, 96, 32, False)):
+        w_list = [mx.random.normal((rows, cols)).astype(mx.float32) for _ in range(4)]
+        g_list = [mx.random.normal((rows, cols)).astype(mx.float32) * 0.1 for _ in range(4)]
+        # Make expert 2 have zero gradient to verify per-expert cautious_mask isolation!
+        g_list[2] = mx.zeros_like(g_list[2])
+        w_3d = mx.stack(w_list)
+        g_3d = mx.stack(g_list)
+        mx.eval(w_list, g_list, w_3d, g_3d)
+
+        opt2d = MUD(1e-3, weight_decay=0.05, block_size=bs, eight_bit=use_8bit, max_row_rms=0.5)
+        opt3d = MUD(1e-3, weight_decay=0.05, block_size=bs, eight_bit=use_8bit, max_row_rms=0.5)
+        st2 = [{} for _ in range(4)]
+        for i in range(4):
+            opt2d.init_single(w_list[i], st2[i])
+        st3: dict = {}
+        opt3d.init_single(w_3d, st3)
+
+        for _ in range(3):
+            w_list = [opt2d.apply_single(g_list[i], w_list[i], st2[i]) for i in range(4)]
+            w_3d = opt3d.apply_single(g_3d, w_3d, st3)
+            mx.eval(w_list, w_3d)
+
+        max_diff = float(mx.max(mx.abs(mx.stack(w_list) - w_3d)).item())
+        assert max_diff < 1e-6, f"3D MUD vs 2D MUD mismatch for {(rows, cols, bs, use_8bit)}: {max_diff}"
+
+    # Verify stacked RFMoE CMUD routing & legacy .moe.experts.{i}.* checkpoint migration.
+    cfg = bitloom_config(
+        num_stages=2,
+        stage_dims=(32, 48, 64),
+        encoder_layers=(1, 1),
+        decoder_layers=(1, 1),
+        target_ratios=(2.0, 2.0),
+        capacity_factor=1.5,
+        capacity_align=8,
+        mamba_d_state=8,
+        mamba_head_dim=16,
+        mamba_chunk_size=16,
+        n_layers_main=2,
+        n_heads_main=4,
+        ffn_multiplier_main=2.0,
+        byte_ngram_embeddings=False,
+        core_engram=False,
+    )
+    main_cfg = main_config_for(
+        cfg,
+        num_loops=1,
+        path_window_size=64,
+        use_rfmoe=True,
+        rfmoe_num_experts=4,
+        rfmoe_expert_dim=32,
+        rfmoe_rank=16,
+        rfmoe_backend="metal",
+    )
+    mx.random.seed(51)
+    model = build_bitloom(cfg, main_cfg, mod_loop_capacity=None, hidden_loop_gate=False)
+    model.set_dtype(mx.float32)
+    mx.eval(model.parameters())
+
+    for k, v in tree_flatten(model.trainable_parameters()):
+        if ".moe.bank." in k:
+            if k.endswith(".bias"):
+                assert not HNetCMUD._is_mud_parameter(k, v)
+            else:
+                assert HNetCMUD._is_mud_parameter(k, v)
+
+    raw = b"Stacked 3D RFMoE with batched Cautious MUD.\n" * 40
+    cpath = write_byte_corpus(tmp_path / "stk.txt", raw)
+    corpus = ByteCorpus([cpath], seq_len=48, offset=cfg.offset)
+    ckpt = MLXHNetTrainer(model, corpus, HNetTrainingConfig(steps=1, batch_size=2)).save(tmp_path / "stk_ckpt")
+
+    # Synthesize a legacy checkpoint with .moe.experts.{i}.* keys and confirm bit-exact auto-migration.
+    weights = dict(mx.load(str(ckpt / "model.safetensors")))
+    legacy = {}
+    for k, v in weights.items():
+        if ".moe.bank." not in k:
+            legacy[k] = v
+            continue
+        prefix, field = k.split(".moe.bank.", 1)
+        for i in range(v.shape[0]):
+            if field == "bias":
+                legacy[f"{prefix}.moe.experts.{i}.bias"] = v[i : i + 1]
+            else:
+                legacy[f"{prefix}.moe.experts.{i}.{field}.weight"] = v[i]
+    legacy_dir = tmp_path / "legacy_ckpt"
+    legacy_dir.mkdir()
+    for fname in ("config.json", "main_config.json", "bitloom_adapter.json", "training_config.json"):
+        (legacy_dir / fname).write_text((ckpt / fname).read_text(encoding="utf-8"), encoding="utf-8")
+    mx.save_safetensors(str(legacy_dir / "model.safetensors"), legacy)
+
+    reloaded = load_hnet_model(legacy_dir, dtype=mx.float32)
+    probe = _tokens(1, 20, seed=13)
+    y1 = model(probe, use_static_capacity=False).logits
+    y2 = reloaded(probe, use_static_capacity=False).logits
+    mx.eval(y1, y2)
+    assert float(mx.max(mx.abs(y1 - y2)).item()) == 0.0
+
+
+def test_stage_capacity_factors_and_seq_len_warmup(tmp_path) -> None:
+    """Per-stage capacity factors eliminate cubic 3-stage padding and seq_len warmup compiles cleanly."""
+    cfg = bitloom_config(num_stages=3)
+    assert cfg.stage_capacity_factors == (1.2, 1.02, 1.02)
+    c0 = cfg.chunk_capacity(1024, 0)
+    c1 = cfg.chunk_capacity(c0, 1)
+    c2 = cfg.chunk_capacity(c1, 2)
+    # Non-compounding per-stage factors shrink S1: 240->208 and S2: 120->88
+    assert c0 == 496
+    assert c1 == 208
+    assert c2 == 88
+    # Proportional override scaling preserves non-compounding ratios
+    c2_tight = cfg.chunk_capacity(
+        cfg.chunk_capacity(cfg.chunk_capacity(1024, 0, capacity_factor_override=1.1), 1, capacity_factor_override=1.1),
+        2,
+        capacity_factor_override=1.1,
+    )
+    assert c2_tight < c2
+
+    # Verify seq_len_start -> full seq_len compiled training transition and checkpoint roundtrip.
+    small_cfg = bitloom_config(
+        num_stages=2,
+        stage_dims=(32, 48, 64),
+        encoder_layers=(1, 1),
+        decoder_layers=(1, 1),
+        target_ratios=(2.0, 2.0),
+        stage_capacity_factors=(1.25, 1.05),
+        capacity_align=8,
+        mamba_d_state=8,
+        mamba_head_dim=16,
+        mamba_chunk_size=16,
+        n_layers_main=2,
+        n_heads_main=4,
+        ffn_multiplier_main=2.0,
+        byte_ngram_embeddings=False,
+        core_engram=False,
+    )
+    model = build_bitloom(
+        small_cfg,
+        main_config_for(small_cfg, num_loops=1, path_window_size=64),
+        mod_loop_capacity=None,
+        hidden_loop_gate=False,
+    )
+    raw = b"Sequence length warmup starts shorter then ramps to full context.\n" * 64
+    cpath = write_byte_corpus(tmp_path / "seq_warm.txt", raw)
+    corpus = ByteCorpus([cpath], seq_len=64, offset=small_cfg.offset)
+    tr = MLXHNetTrainer(
+        model,
+        corpus,
+        HNetTrainingConfig(
+            steps=4,
+            batch_size=2,
+            seq_len_start=32,
+            seq_len_warmup_steps=2,
+            compile_step=True,
+            log_every=10,
+            seed=3,
+        ),
+    )
+    assert tr.active_seq_len_at(0) == 32
+    assert tr.active_seq_len_at(1) == 32
+    assert tr.active_seq_len_at(2) == 64
+    hist = tr.train(log_fn=lambda _: None)
+    assert len(hist) == 4
+    assert all(np.isfinite(r["loss"]) for r in hist)
+    # Compiled both L=32 and L=64 keys cleanly
+    assert len(tr._compiled_steps) == 2
+
+    ckpt = tr.save(tmp_path / "scf_ckpt")
+    reloaded = load_hnet_model(ckpt, dtype=mx.float32)
+    assert reloaded.config.stage_capacity_factors == (1.25, 1.05)
 

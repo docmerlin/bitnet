@@ -277,6 +277,9 @@ _SSD_OUTPUT = mx.fast.metal_kernel(
     auto B = b + token*N;
     auto C = c_in + token*N;
     auto G = dy + token*stride + h*P;
+    threadgroup float cs_s[Q];
+    for (uint ci = lane; ci < Q; ci += 32) cs_s[ci] = CS[ci];
+    simdgroup_barrier(mem_flags::mem_threadgroup);
 
     // Stream 16 columns of the causal matrix at a time.
     #pragma clang loop unroll(disable)
@@ -335,7 +338,7 @@ _SSD_OUTPUT = mx.fast.metal_kernel(
                     // Mamba-3's second tap belongs only to *later* rows.
                     // Exclude the diagonal in all four contractions.
                     float decay = hi < length && (TRAP ? hi > lo : hi >= lo)
-                        ? exp(CS[hi] - CS[lo]) : 0;
+                        ? exp(cs_s[hi] - cs_s[lo]) : 0;
                     score[i][j].thread_elements()[v] *= decay;
                 }
             }
@@ -379,13 +382,13 @@ _SSD_OUTPUT = mx.fast.metal_kernel(
                     left[i] = load_frag<false, FAST>(X, stride, length, P, a,k,r,c);
                 else left[i] = load_frag<false, FAST>(G, stride, length, P, a,k,r,c);
                 if (MODE == 0 && t < length) {
-                    float f = exp(CS[t]);
+                    float f = exp(cs_s[t]);
                     scale_frag(left[i], f, f);
                 }
                 if (MODE == 3 && t < length) {
                     float f = float(DT[ulong(t)*H]);
                     scale_frag(left[i], f, f);
-                    f = exp(CS[Q-1] - CS[t]);
+                    f = exp(cs_s[Q-1] - cs_s[t]);
                     scale_frag(left[i], f, f);
                 }
             }
@@ -402,7 +405,7 @@ _SSD_OUTPUT = mx.fast.metal_kernel(
         for (uint i = 0; i < M/8; ++i) {
             uint t = m+i*8+r;
             if (t >= length) continue;
-            float f = MODE == 1 ? exp(CS[Q-1]-CS[t]) : MODE == 2 ? exp(CS[t]) : 1;
+            float f = MODE == 1 ? exp(cs_s[Q-1]-cs_s[t]) : MODE == 2 ? exp(cs_s[t]) : 1;
             #pragma clang loop unroll(full)
             for (uint j = 0; j < W/8; ++j)
                 #pragma clang loop unroll(full)
@@ -459,6 +462,312 @@ _SSD_OUTPUT = mx.fast.metal_kernel(
     }
     """,
 )
+
+
+# Fused paired backward kernel computing dC, dB, positive (<dC, C>) and negative (<dB, B>)
+# in a single launch by sharing the lower-triangular score matrix M_ij = <G_i, Xs_j> * W_ij
+# in threadgroup SRAM (16 KB for Q=64). Cuts G@Xs^T GEMMs and exp() calls in half.
+_SSD_BC_GRAD = mx.fast.metal_kernel(
+    name="bitloom_ssd_bc_grad",
+    input_names=["x", "b", "c_in", "dt", "cs", "states", "ds", "dy"],
+    output_names=["dc_out", "db_out", "pos_out", "neg_out"],
+    header=_SSD_HEADER,
+    source=r"""
+    ulong index = threadgroup_position_in_grid.z;
+    ulong batch = index / (H * ulong(CHUNKS));
+    ulong h = (index / CHUNKS) % H;
+    ulong chunk = index % CHUNKS;
+    ulong start = chunk * Q;
+    uint length = FULL ? Q : min(ulong(Q), ulong(x_shape[1]) - start);
+    ulong token = batch * x_shape[1] + start;
+    constexpr ulong stride = ulong(H) * P;
+    auto X = x + token * stride + h * P;
+    auto G = dy + token * stride + h * P;
+    auto DT = dt + token * H + h;
+    auto B = b + token * N;
+    auto C = c_in + token * N;
+    auto CS = cs + index * Q;
+
+    uint lane = thread_position_in_threadgroup.x;
+    uint sg = thread_position_in_threadgroup.y;
+    uint r = ((lane >> 1) & 3) + ((lane >> 2) & 4);
+    uint c = ((lane & 1) << 1) + ((lane >> 1) & 4);
+    uint n = threadgroup_position_in_grid.x * W;
+    constexpr uint NB = Q / 16;
+    constexpr uint N_TRI = NB * (NB + 1) / 2;
+
+    threadgroup float cs_s[Q];
+    threadgroup float score_sm[Q * Q];
+    uint tid = sg * 32 + lane;
+    for (uint ci = tid; ci < Q; ci += NB * 32) cs_s[ci] = CS[ci];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Phase 1: Compute lower-triangular M_ij = <G_i, DT_j * X_j> * W_ij once across NB simdgroups.
+    for (uint blk_i = sg; blk_i < N_TRI; blk_i += NB) {
+        uint rb = 0;
+        uint rem = blk_i;
+        while (rem > rb) {
+            rem -= (rb + 1);
+            ++rb;
+        }
+        uint cb = rem;
+        uint row0 = rb * 16;
+        uint col0 = cb * 16;
+        Frag score[2][2];
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 2; ++i)
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 2; ++j) score[i][j] = zero_frag();
+
+        #pragma clang loop unroll(disable)
+        for (uint u = 0; u < P; u += 8) {
+            Frag left[2], right[2];
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < 2; ++i)
+                left[i] = load_frag<false, FAST>(G, stride, length, P, row0 + i * 8, u, r, c);
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 2; ++j) {
+                uint a = col0 + j * 8;
+                right[j] = load_frag<true, FAST>(X, stride, length, P, u, a, r, c);
+                #pragma clang loop unroll(full)
+                for (uint v = 0; v < 2; ++v)
+                    if (a + c + v < length)
+                        right[j].thread_elements()[v] *= float(DT[ulong(a + c + v) * H]);
+            }
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < 2; ++i)
+                #pragma clang loop unroll(full)
+                for (uint j = 0; j < 2; ++j)
+                    simdgroup_multiply_accumulate(score[i][j], left[i], right[j], score[i][j]);
+        }
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 2; ++i) {
+            uint row = row0 + i * 8 + r;
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 2; ++j) {
+                uint col_base = col0 + j * 8 + c;
+                #pragma clang loop unroll(full)
+                for (uint v = 0; v < 2; ++v) {
+                    uint col = col_base + v;
+                    float decay = (row < length && (TRAP ? row > col : row >= col))
+                        ? exp(cs_s[row] - cs_s[col]) : 0.0f;
+                    score_sm[row * Q + col] = score[i][j].thread_elements()[v] * decay;
+                }
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint m = sg * 16;
+    uint tiles_n = (N + W - 1) / W;
+
+    // Phase 2A: dC[m:m+16] = sum_{cb <= sg} score_sm[m:m+16, cb*16:] @ B[cb*16:] + exp(cs) * (G @ Sprev)
+    {
+        Frag acc[2][W / 8];
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 2; ++i)
+            #pragma clang loop unroll(full)
+            for (uint w = 0; w < W / 8; ++w) acc[i][w] = zero_frag();
+
+        #pragma clang loop unroll(disable)
+        for (uint cb = 0; cb <= sg; ++cb) {
+            uint col0 = cb * 16;
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 2; ++j) {
+                uint a = col0 + j * 8;
+                Frag s_f[2];
+                #pragma clang loop unroll(full)
+                for (uint i = 0; i < 2; ++i)
+                    s_f[i] = load_frag<false, true>(score_sm, Q, Q, Q, m + i * 8, a, r, c);
+                #pragma clang loop unroll(full)
+                for (uint w = 0; w < W / 8; ++w) {
+                    Frag bz = load_frag<false, FAST>(B, N, length, N, a, n + w * 8, r, c);
+                    #pragma clang loop unroll(full)
+                    for (uint i = 0; i < 2; ++i)
+                        simdgroup_multiply_accumulate(acc[i][w], s_f[i], bz, acc[i][w]);
+                }
+            }
+        }
+        if (chunk > 0) {
+            auto Sprev = states + (index - 1) * P * N;
+            Frag off[2][W / 8];
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < 2; ++i)
+                #pragma clang loop unroll(full)
+                for (uint w = 0; w < W / 8; ++w) off[i][w] = zero_frag();
+            #pragma clang loop unroll(disable)
+            for (uint k = 0; k < P; k += 8) {
+                Frag left[2], right[W / 8];
+                #pragma clang loop unroll(full)
+                for (uint i = 0; i < 2; ++i)
+                    left[i] = load_frag<false, FAST>(G, stride, length, P, m + i * 8, k, r, c);
+                #pragma clang loop unroll(full)
+                for (uint w = 0; w < W / 8; ++w)
+                    right[w] = load_frag<false, FAST>(Sprev, N, P, N, k, n + w * 8, r, c);
+                #pragma clang loop unroll(full)
+                for (uint i = 0; i < 2; ++i)
+                    #pragma clang loop unroll(full)
+                    for (uint w = 0; w < W / 8; ++w)
+                        simdgroup_multiply_accumulate(off[i][w], left[i], right[w], off[i][w]);
+            }
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < 2; ++i) {
+                uint t = m + i * 8 + r;
+                if (t >= length) continue;
+                float f = exp(cs_s[t]);
+                #pragma clang loop unroll(full)
+                for (uint w = 0; w < W / 8; ++w)
+                    #pragma clang loop unroll(full)
+                    for (uint v = 0; v < 2; ++v)
+                        acc[i][w].thread_elements()[v] += f * off[i][w].thread_elements()[v];
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 2; ++i) {
+            uint t = m + i * 8 + r;
+            float dot = 0.0f;
+            if (t < length) {
+                #pragma clang loop unroll(full)
+                for (uint w = 0; w < W / 8; ++w)
+                    #pragma clang loop unroll(full)
+                    for (uint v = 0; v < 2; ++v) {
+                        uint col = n + w * 8 + c + v;
+                        if (col >= N) continue;
+                        float val = acc[i][w].thread_elements()[v];
+                        dc_out[((token + t) * H + h) * N + col] = val;
+                        dot += val * float(C[ulong(t) * N + col]);
+                    }
+            }
+            dot += simd_shuffle_xor(dot, 1);
+            dot += simd_shuffle_xor(dot, 8);
+            if (c == 0 && t < Q) {
+                pos_out[(index * Q + t) * tiles_n + (n / W)] = dot;
+            }
+        }
+    }
+
+    // Phase 2B: dB[m:m+16] = sum_{rb >= sg} score_sm[rb*16:, m:m+16]^T @ C[rb*16:] + DT*exp(cs[Q-1]-cs) * (X @ dS)
+    {
+        Frag acc[2][W / 8];
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 2; ++i)
+            #pragma clang loop unroll(full)
+            for (uint w = 0; w < W / 8; ++w) acc[i][w] = zero_frag();
+
+        #pragma clang loop unroll(disable)
+        for (uint rb = sg; rb < NB; ++rb) {
+            uint row0 = rb * 16;
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 2; ++j) {
+                uint a = row0 + j * 8;
+                Frag st_f[2];
+                #pragma clang loop unroll(full)
+                for (uint i = 0; i < 2; ++i)
+                    st_f[i] = load_frag<true, true>(score_sm, Q, Q, Q, m + i * 8, a, r, c);
+                #pragma clang loop unroll(full)
+                for (uint w = 0; w < W / 8; ++w) {
+                    Frag cz = load_frag<false, FAST>(C, N, length, N, a, n + w * 8, r, c);
+                    #pragma clang loop unroll(full)
+                    for (uint i = 0; i < 2; ++i)
+                        simdgroup_multiply_accumulate(acc[i][w], st_f[i], cz, acc[i][w]);
+                }
+            }
+        }
+        {
+            auto dS = ds + index * P * N;
+            Frag off[2][W / 8];
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < 2; ++i)
+                #pragma clang loop unroll(full)
+                for (uint w = 0; w < W / 8; ++w) off[i][w] = zero_frag();
+            #pragma clang loop unroll(disable)
+            for (uint k = 0; k < P; k += 8) {
+                Frag left[2], right[W / 8];
+                #pragma clang loop unroll(full)
+                for (uint i = 0; i < 2; ++i) {
+                    uint a = m + i * 8;
+                    uint t = a + r;
+                    left[i] = load_frag<false, FAST>(X, stride, length, P, a, k, r, c);
+                    if (t < length) {
+                        float f = float(DT[ulong(t) * H]) * exp(cs_s[Q - 1] - cs_s[t]);
+                        scale_frag(left[i], f, f);
+                    }
+                }
+                #pragma clang loop unroll(full)
+                for (uint w = 0; w < W / 8; ++w)
+                    right[w] = load_frag<false, FAST>(dS, N, P, N, k, n + w * 8, r, c);
+                #pragma clang loop unroll(full)
+                for (uint i = 0; i < 2; ++i)
+                    #pragma clang loop unroll(full)
+                    for (uint w = 0; w < W / 8; ++w)
+                        simdgroup_multiply_accumulate(off[i][w], left[i], right[w], off[i][w]);
+            }
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < 2; ++i) {
+                uint t = m + i * 8 + r;
+                if (t >= length) continue;
+                #pragma clang loop unroll(full)
+                for (uint w = 0; w < W / 8; ++w)
+                    #pragma clang loop unroll(full)
+                    for (uint v = 0; v < 2; ++v)
+                        acc[i][w].thread_elements()[v] += off[i][w].thread_elements()[v];
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 2; ++i) {
+            uint t = m + i * 8 + r;
+            float dot = 0.0f;
+            if (t < length) {
+                #pragma clang loop unroll(full)
+                for (uint w = 0; w < W / 8; ++w)
+                    #pragma clang loop unroll(full)
+                    for (uint v = 0; v < 2; ++v) {
+                        uint col = n + w * 8 + c + v;
+                        if (col >= N) continue;
+                        float val = acc[i][w].thread_elements()[v];
+                        db_out[((token + t) * H + h) * N + col] = val;
+                        dot += val * float(B[ulong(t) * N + col]);
+                    }
+            }
+            dot += simd_shuffle_xor(dot, 1);
+            dot += simd_shuffle_xor(dot, 8);
+            if (c == 0 && t < Q) {
+                neg_out[(index * Q + t) * tiles_n + (n / W)] = dot;
+            }
+        }
+    }
+    """,
+)
+
+
+def _ssd_bc_grad_dispatch(x, b, c, dt, cs, states, ds, dy, *, trap: bool):
+    batch, heads, chunks, q = cs.shape
+    length, p, n = x.shape[1], x.shape[-1], b.shape[-1]
+    w = 32 if n >= 32 else 16 if n >= 16 else 8
+    fast = length % q == 0 and q % 16 == 0 and p % 8 == n % 8 == 0 and n % w == 0
+    tiles = (n + w - 1) // w
+    nb = q // 16
+    template = [
+        ("H", heads),
+        ("P", p),
+        ("N", n),
+        ("Q", q),
+        ("CHUNKS", chunks),
+        ("FULL", length % q == 0),
+        ("TRAP", trap),
+        ("W", w),
+        ("FAST", fast),
+    ]
+    out_shape = (batch, length, heads, n)
+    part_shape = (*cs.shape, tiles)
+    return _SSD_BC_GRAD(
+        inputs=[x, b, c, dt, cs, states, ds, dy],
+        template=template,
+        grid=(32 * tiles, nb, batch * heads * chunks),
+        threadgroup=(32, nb, 1),
+        output_shapes=[out_shape, out_shape, part_shape, part_shape],
+        output_dtypes=[mx.float32, mx.float32, mx.float32, mx.float32],
+    )
 
 
 def _ssd_dispatch(x, bc, dt, cs, *, back=False, mode=None, extra=()):
@@ -520,8 +829,13 @@ def _ssd_vjp(primals, cotangents, output):
         output_dtypes=[mx.float32, mx.float32],
     )
     dx, scalar = _ssd_dispatch(x, b, dt, cs, mode=1, extra=(c, skip, ds, dy))
-    dc, positive = _ssd_dispatch(x, b, dt, cs, mode=2, extra=(c, skip, states, dy))
-    db, negative = _ssd_dispatch(x, b, dt, cs, mode=3, extra=(c, skip, ds, dy))
+    if q <= 64 and q % 16 == 0 and b.shape[-1] <= 32:
+        dc, db, positive, negative = _ssd_bc_grad_dispatch(
+            x, b, c, dt, cs, states, ds, dy, trap=(skip.ndim == 3)
+        )
+    else:
+        dc, positive = _ssd_dispatch(x, b, dt, cs, mode=2, extra=(c, skip, states, dy))
+        db, negative = _ssd_dispatch(x, b, dt, cs, mode=3, extra=(c, skip, ds, dy))
     # Each local exp(cs_i - cs_j) contributes its product to i and
     # subtracts it from j. Contracting dC*C and dB*B gives those sums
     # including the incoming/outgoing state terms, without a QxQ adjoint.
