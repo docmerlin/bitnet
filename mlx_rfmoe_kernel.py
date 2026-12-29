@@ -60,94 +60,125 @@ _GEMV = mx.fast.metal_kernel(
 )
 
 
-# One SIMD group owns a 32 x 32 register tile. In the forward pass B is
-# transposed, in dX neither operand is transposed, and in dW A is transposed.
-# Gathering fragments directly lets dW skip inactive tokens along K, while
-# forward and dX scatter to the original rows. Inactive tiles only store zeros.
+# Each SIMD group accumulates a 32x32 tile in FP32. Neighboring groups
+# share the routed rows and weights of an eight-wide reduction panel.
 _MMA = mx.fast.metal_kernel(
     name="rfmoe_mma",
     input_names=["a", "b", "indices", "counts"],
     output_names=["out"],
     header="#include <metal_simdgroup_matrix>\n",
     source=r"""
-        uint e = threadgroup_position_in_grid.z;
-        constexpr uint M = 32, N = 32;
-        uint m = threadgroup_position_in_grid.y * M;
-        uint n = threadgroup_position_in_grid.x * N;
-        uint count = counts[e];
+        constexpr uint threads = (BM/32)*(BN/32)*32;
+        constexpr uint pad = 16 / sizeof(T);
+        constexpr uint AS = 8 + pad, BS = (FWD ? 8 : BN) + pad;
+        threadgroup T sa[BM * AS];
+        threadgroup T sb[(FWD ? BN : 8) * BS];
 
-        // Apple 8x8 fragments hold two adjacent columns per lane.
-        uint lane = thread_index_in_simdgroup;
-        uint r = ((lane >> 1) & 3) + ((lane >> 2) & 4);
-        uint c = ((lane & 1) << 1) + ((lane >> 1) & 4);
+        uint e = threadgroup_position_in_grid.z;
+        uint m = threadgroup_position_in_grid.y * BM;
+        uint n = threadgroup_position_in_grid.x * BN;
+        uint count = counts[e];
         auto ids = indices + ulong(e) * L;
         auto A = a + (a_shape[0] == 1 ? 0 : ulong(e) * L * K);
-        auto B = b + (b_shape[0] == 1 ? 0 : ulong(e) * (DW ? L : K) * D);
-        auto C = out + ulong(e) * (DW ? K : L) * D;
-        using Frag = simdgroup_float8x8;
-        Frag acc[M/8][N/8];
-        uint rows[M/8];
-        #pragma clang loop unroll(full)
-        for (uint i = 0; i < M/8; ++i) {
-            uint idx = m + i * 8 + r;
-            if (!DW) rows[i] = idx < L ? ids[idx] : 0;
-            #pragma clang loop unroll(full)
-            for (uint j = 0; j < N/8; ++j)
-                acc[i][j] = make_filled_simdgroup_matrix<float,8,8>(0.0f);
+        auto B = b + ulong(e) * K * D;
+        auto C = out + ulong(e) * L * D;
+        uint tid = thread_position_in_threadgroup.x;
+
+        // Inactive rows occupy the suffix of the per-expert permutation.
+        if (m >= count) {
+            for (uint p = tid*4; p < BM*BN; p += threads*4) {
+                uint row = ids[m + p/BN];
+                #pragma clang loop unroll(full)
+                for (uint v = 0; v < 4; ++v)
+                    C[ulong(row)*D + n + p%BN + v] = 0;
+            }
+            return;
         }
 
-        uint end = DW ? count : (m < count ? K : 0);
-        for (uint k = 0; k < end; k += 8) {
-            Frag left[M/8], right[N/8];
-            uint t0 = 0, t1 = 0, tr = 0;
-            if (DW) {
-                if (k+c < count) t0 = ids[k+c];
-                if (k+c+1 < count) t1 = ids[k+c+1];
-                if (k+r < count) tr = ids[k+r];
-            }
+        // Each Apple 8x8 fragment lane holds two adjacent columns.
+        uint lane = thread_index_in_simdgroup;
+        uint group = simdgroup_index_in_threadgroup;
+        uint r = ((lane >> 1) & 3) + ((lane >> 2) & 4);
+        uint c = ((lane & 1) << 1) + ((lane >> 1) & 4);
+        uint sm = (group / (BN/32)) * 32 + r;
+        uint sn = (group % (BN/32)) * 32 + c;
+        using Frag = simdgroup_float8x8;
+        Frag acc[4][4];
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 4; ++i)
             #pragma clang loop unroll(full)
-            for (uint i = 0; i < M/8; ++i) {
-                if (DW) {
-                    uint o = m + i * 8 + r;
-                    left[i].thread_elements()[0] = k+c < count ? float(A[ulong(t0)*K + o]) : 0;
-                    left[i].thread_elements()[1] = k+c+1 < count ? float(A[ulong(t1)*K + o]) : 0;
-                } else {
-                    ulong p = ulong(rows[i]) * K + k + c;
-                    left[i].thread_elements()[0] = float(A[p]);
-                    left[i].thread_elements()[1] = float(A[p+1]);
-                }
-            }
+            for (uint j = 0; j < 4; ++j)
+                acc[i][j] = make_filled_simdgroup_matrix<float,8,8>(0.0f);
+
+        // Load contiguous runs in storage order. Transpose the forward
+        // weights only on the read from threadgroup memory.
+        constexpr uint VA = BM * 8 / threads, VB = 8 * BN / threads;
+        uint ar = tid*VA / 8, ac = tid*VA % 8;
+        uint br = tid*VB / (FWD ? 8 : BN), bc = tid*VB % (FWD ? 8 : BN);
+        ulong pa = ulong(ids[m+ar])*K + ac;
+        ulong pb = FWD ? ulong(n+br)*K + bc : ulong(br)*D + n+bc;
+        for (uint k = 0; k < K; k += 8) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             #pragma clang loop unroll(full)
-            for (uint j = 0; j < N/8; ++j) {
-                uint col = n + j * 8 + c;
-                if (FWD) {
-                    right[j].thread_elements()[0] = float(B[ulong(col)*K + k+r]);
-                    right[j].thread_elements()[1] = float(B[ulong(col+1)*K + k+r]);
-                } else {
-                    ulong p = ulong(DW ? tr : k+r) * D + col;
-                    right[j].thread_elements()[0] = DW && k+r >= count ? 0 : float(B[p]);
-                    right[j].thread_elements()[1] = DW && k+r >= count ? 0 : float(B[p+1]);
-                }
-            }
+            for (uint v = 0; v < VA; ++v)
+                sa[ar*AS + ac+v] = A[pa + k+v];
             #pragma clang loop unroll(full)
-            for (uint i = 0; i < M/8; ++i) {
+            for (uint v = 0; v < VB; ++v)
+                sb[br*BS + bc+v] = B[pb + (FWD ? k : k*D) + v];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            Frag left[4], right[4];
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < 4; ++i) {
                 #pragma clang loop unroll(full)
-                for (uint j = 0; j < N/8; ++j)
-                    simdgroup_multiply_accumulate(acc[i][j], left[i], right[j], acc[i][j]);
+                for (uint v = 0; v < 2; ++v) {
+                    uint y = sm+i*8, x = sn+i*8+v;
+                    left[i].thread_elements()[v] = float(sa[y*AS + c+v]);
+                    right[i].thread_elements()[v] = float(sb[FWD ? x*BS + r : r*BS + x]);
+                }
             }
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < 4; ++i)
+                #pragma clang loop unroll(full)
+                for (uint j = 0; j < 4; ++j)
+                    simdgroup_multiply_accumulate(acc[i][j], left[i], right[j], acc[i][j]);
         }
         #pragma clang loop unroll(full)
-        for (uint i = 0; i < M/8; ++i) {
-            uint idx = m + i * 8 + r;
-            if (DW || idx < L) {
-                ulong base = ulong(DW ? idx : rows[i]) * D + n + c;
-                #pragma clang loop unroll(full)
-                for (uint j = 0; j < N/8; ++j) {
-                    C[base + j*8] = !DW && idx >= count ? T(0) : T(acc[i][j].thread_elements()[0]);
-                    C[base + j*8+1] = !DW && idx >= count ? T(0) : T(acc[i][j].thread_elements()[1]);
-                }
+        for (uint i = 0; i < 4; ++i) {
+            uint idx = m + sm + i*8;
+            ulong base = ulong(ids[idx])*D + n + sn;
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 4; ++j) {
+                C[base+j*8] = idx < count ? T(acc[i][j].thread_elements()[0]) : T(0);
+                C[base+j*8+1] = idx < count ? T(acc[i][j].thread_elements()[1]) : T(0);
             }
         }
+    """,
+)
+
+
+# Pack both dW operands in one pass. Each expert writes precisely its active
+# prefix, in token order, at the offset computed from the actual route counts.
+_PACK_DW = mx.fast.metal_kernel(
+    name="rfmoe_pack_dw",
+    input_names=["dy", "x", "indices", "segments"],
+    output_names=["dy_p", "x_p"],
+    source=r"""
+        uint e = threadgroup_position_in_grid.z;
+        uint t = threadgroup_position_in_grid.y;
+        uint begin = segments[e*2], end = segments[e*2+1];
+        if (t >= end-begin) return;
+        uint token = indices[e*L+t];
+        ulong row = ulong(e)*L + token;
+        ulong a = row*K, b = (x_shape[0] == 1 ? token : row)*D;
+        ulong dst = begin+t;
+        uint tid = thread_position_in_threadgroup.x;
+        for (uint i = tid*4; i < K; i += 512)
+            for (uint v = 0; v < 4; ++v)
+                dy_p[dst*K+i+v] = dy[a+i+v];
+        for (uint i = tid*4; i < D; i += 512)
+            for (uint v = 0; v < 4; ++v)
+                x_p[dst*D+i+v] = x[b+i+v];
     """,
 )
 
@@ -211,21 +242,44 @@ def compact_routes(active: mx.array) -> tuple[mx.array, mx.array] | None:
     return indices, counts
 
 
-def _mma(a: mx.array, b: mx.array, indices: mx.array, counts: mx.array, mode: str) -> mx.array:
+def _packed_dw(dy, x, indices, counts):
     experts, tokens = indices.shape
+    outputs, inputs = dy.shape[-1], x.shape[-1]
+    ends = mx.cumsum(counts)
+    segments = mx.stack((ends - counts, ends), axis=1)
+    # Reserve the all-active capacity for static compilation. segmented_mm
+    # only reduces the specified [begin, end) intervals, never the unused tail.
+    capacity = experts * tokens
+    dy_p, x_p = _PACK_DW(
+        inputs=[dy, x, indices, segments],
+        template=[("L", tokens), ("K", outputs), ("D", inputs)],
+        grid=(128, tokens, experts),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(capacity, outputs), (capacity, inputs)],
+        output_dtypes=[dy.dtype, x.dtype],
+    )
+    return mx.segmented_mm(dy_p.T, x_p, segments)
+
+
+def _mma(a: mx.array, b: mx.array, indices: mx.array, counts: mx.array, mode: str) -> mx.array:
+    if mode == "dw":
+        return _packed_dw(a, b, indices, counts)
+    experts, tokens = indices.shape
+    forward = mode == "forward"
     k = a.shape[-1]
-    d = b.shape[1] if mode == "forward" else b.shape[2]
-    dw = mode == "dw"
-    rows = k if dw else tokens
+    d = b.shape[1] if forward else b.shape[2]
+    bm = 64 if forward and tokens % 64 == 0 else 32
+    bn = 64 if d % 64 == 0 else 32
+    threads = (bm // 32) * (bn // 32) * 32
     return _MMA(
         inputs=[a, b, indices, counts],
         template=[
-            ("T", a.dtype), ("FWD", mode == "forward"), ("DW", dw),
-            ("K", k), ("D", d), ("L", tokens),
+            ("T", a.dtype), ("FWD", forward), ("K", k), ("D", d), ("L", tokens),
+            ("BM", bm), ("BN", bn),
         ],
-        grid=(d, rows // 32, experts),
-        threadgroup=(32, 1, 1),
-        output_shapes=[(experts, rows, d)],
+        grid=(d // bn * threads, tokens // bm, experts),
+        threadgroup=(threads, 1, 1),
+        output_shapes=[(experts, tokens, d)],
         output_dtypes=[a.dtype],
     )[0]
 

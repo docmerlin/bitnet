@@ -41,6 +41,10 @@ _effective_weight_cache: ContextVar[dict[tuple[object, str], object] | None] = C
     "effective_weight_cache",
     default=None,
 )
+_step_ste_weight_cache: ContextVar[dict[tuple[int, str], mx.array] | None] = ContextVar(
+    "step_ste_weight_cache",
+    default=None,
+)
 _recurrent_quantized_matmul: ContextVar[bool] = ContextVar("recurrent_quantized_matmul", default=False)
 # "last" = last-query PaTH decode (default); "recompute" = full open-chunk path_chunk baseline.
 _path_decode_mode: ContextVar[str] = ContextVar("path_decode_mode", default="last")
@@ -75,6 +79,59 @@ def _grad_fusion_barrier(x: mx.array) -> mx.array:
 @_grad_fusion_barrier.vjp
 def _grad_fusion_barrier_vjp(primals, cotangents, outputs):
     return mx.sum(cotangents[..., None], axis=-1)
+
+
+def _quantize_ternary_detached(
+    weight: mx.array,
+    per_tensor_weight_scale: bool,
+    dtype,
+) -> mx.array:
+    """Detached BitNet 1.58-bit ternary quantization (exact forward of STE)."""
+    if per_tensor_weight_scale:
+        axis = (-2, -1) if weight.ndim >= 3 else None
+        weight_scale = mx.maximum(mx.mean(mx.abs(weight), axis=axis, keepdims=True), 1e-5)
+    else:
+        weight_scale = mx.maximum(mx.mean(mx.abs(weight), axis=-1, keepdims=True), 1e-5)
+    normalized = weight / weight_scale
+    ternary = mx.where(normalized > 0.5, 1.0, mx.where(normalized < -0.5, -1.0, 0.0))
+    return mx.stop_gradient(ternary * weight_scale).astype(dtype)
+
+
+@mx.custom_function
+def _ste_cached_weight(weight: mx.array, cached_quantized: mx.array) -> mx.array:
+    """Return step-cached quantized weight with identity STE gradient to ``weight``.
+
+    Zero forward arithmetic (avoids ``q + (w - sg(w))`` cancellation and DRAM reads)
+    and zero-copy identity VJP when ``weight.dtype == cached_quantized.dtype``.
+    """
+    return cached_quantized
+
+
+@_ste_cached_weight.vjp
+def _ste_cached_weight_vjp(primals, cotangent, output):
+    weight, cached_quantized = primals
+    return cotangent.astype(weight.dtype), mx.zeros_like(cached_quantized)
+
+
+def collect_step_ste_targets(model: nn.Module) -> list[tuple[nn.Module, str, bool]]:
+    """Collect ``(module, attr_name, per_tensor_scale)`` entries eligible for step-scoped STE caching."""
+    targets: list[tuple[nn.Module, str, bool]] = []
+    seen: set[tuple[int, str]] = set()
+    for _, mod in model.named_modules():
+        if isinstance(mod, MLXRFMoE) and not mod.cold_experts:
+            bank = mod.bank
+            per_tensor = bool(bank._config.per_tensor_weight_scale)
+            for attr in ("a_gate", "b_gate", "w_up", "w_mid", "w_down"):
+                key = (id(bank), attr)
+                if key not in seen:
+                    seen.add(key)
+                    targets.append((bank, attr, per_tensor))
+        elif isinstance(mod, MLXHBitLinear):
+            key = (id(mod), "weight")
+            if key not in seen:
+                seen.add(key)
+                targets.append((mod, "weight", bool(mod.config.per_tensor_weight_scale)))
+    return targets
 
 
 _MEMORY_EPS = 1e-6
@@ -528,6 +585,16 @@ class MLXHBitLinear(nn.Module):
     ) -> mx.array:
         if self._pinned_dense is not None and weight is None:
             return self._pinned_dense
+        if weight is None:
+            step_cache = _step_ste_weight_cache.get()
+            if step_cache is not None:
+                cached_q = step_cache.get((id(self), "weight"))
+                if (
+                    cached_q is not None
+                    and cached_q.dtype == dtype
+                    and cached_q.shape == self.weight.shape
+                ):
+                    return _ste_cached_weight(self.weight, cached_q)
         cache = _effective_weight_cache.get()
         key = None
         if cache is not None:
@@ -933,6 +1000,15 @@ class MLXRFMoEBank(nn.Module):
         dtype,
         cache_key: object | None = None,
     ) -> mx.array:
+        step_cache = _step_ste_weight_cache.get()
+        if step_cache is not None and isinstance(cache_key, tuple) and len(cache_key) >= 2:
+            cached_q = step_cache.get((id(self), cache_key[1]))
+            if (
+                cached_q is not None
+                and cached_q.dtype == dtype
+                and cached_q.shape == weight.shape
+            ):
+                return _ste_cached_weight(weight, cached_q)
         cache = _effective_weight_cache.get()
         key = None
         if cache is not None and cache_key is not None:
@@ -1149,7 +1225,10 @@ class MLXRFMoE(nn.Module):
             score_input.dtype,
             (id(self), "a_gate", id(a_gate_w), self._pin_generation),
         )
-        z = mx.einsum("td,erd->etr", score_input, a_gate)
+        # Single dense GEMM beats einsum("td,erd->etr") in both fwd and bwd on Metal.
+        z = (
+            score_input @ a_gate.reshape(-1, score_input.shape[-1]).T
+        ).reshape(score_input.shape[0], a_gate.shape[0], self._rank).transpose(1, 0, 2)
         # Keep score norm and threshold subtraction in float32 so BF16 ULP
         # rounding cannot stall small bias-controller adjustments.
         z_f32 = z.astype(mx.float32)

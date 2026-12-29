@@ -3581,3 +3581,81 @@ def test_stage_capacity_factors_and_seq_len_warmup(tmp_path) -> None:
     reloaded = load_hnet_model(ckpt, dtype=mx.float32)
     assert reloaded.config.stage_capacity_factors == (1.25, 1.05)
 
+
+@pytest.mark.parametrize("ckpt", [False, True])
+def test_step_ste_weight_cache_parity(tmp_path, ckpt: bool) -> None:
+    """Step-scoped STE weight cache must match live ternarization across accum & checkpointing."""
+    small_cfg = bitloom_config(
+        num_stages=2,
+        stage_dims=(32, 48, 64),
+        encoder_layers=(1, 1),
+        decoder_layers=(1, 1),
+        target_ratios=(2.0, 2.0),
+        stage_capacity_factors=(1.25, 1.05),
+        capacity_align=8,
+        mamba_d_state=8,
+        mamba_head_dim=16,
+        mamba_chunk_size=16,
+        n_layers_main=3,
+        n_heads_main=4,
+        ffn_multiplier_main=2.0,
+        byte_ngram_embeddings=False,
+        core_engram=False,
+    )
+    raw = b"Step-scoped STE weight caching reuses quantized weights across microbatches.\n" * 64
+    cpath = write_byte_corpus(tmp_path / f"ste_cache_{int(ckpt)}.txt", raw)
+    corpus = ByteCorpus([cpath], seq_len=64, offset=small_cfg.offset)
+
+    results = []
+    final_params = []
+    for use_cache in (False, True):
+        mx.random.seed(909)
+        mcfg = main_config_for(
+            small_cfg,
+            num_loops=2,
+            path_window_size=64,
+            use_rfmoe=True,
+            rfmoe_backend="metal",
+            rfmoe_num_experts=4,
+            rfmoe_expert_dim=32,
+            rfmoe_rank=16,
+        )
+        model = build_bitloom(
+            small_cfg,
+            mcfg,
+            checkpoint_activations=ckpt,
+            adaptive_looping=True,
+            mod_loop_capacity=None,
+            hidden_loop_gate=False,
+        )
+        model.set_dtype(mx.bfloat16)
+        mx.eval(model.parameters())
+        tr = MLXHNetTrainer(
+            model,
+            corpus,
+            HNetTrainingConfig(
+                steps=2,
+                batch_size=2,
+                grad_accumulation_steps=2,
+                learning_rate=1e-3,
+                fallback_learning_rate=3e-4,
+                mud_eight_bit=True,
+                compile_step=True,
+                step_ste_weight_cache=use_cache,
+                log_every=10,
+                seed=7,
+            ),
+        )
+        assert bool(tr._ste_cache_targets) is use_cache
+        hist = tr.train(log_fn=lambda _: None)
+        results.append(hist)
+        final_params.append(dict(tree_flatten(model.trainable_parameters())))
+
+    for r_ref, r_cached in zip(results[0], results[1]):
+        assert abs(r_ref["loss"] - r_cached["loss"]) < 1e-4, (r_ref["loss"], r_cached["loss"])
+        assert abs(r_ref["grad_norm"] - r_cached["grad_norm"]) < 1e-3, (r_ref["grad_norm"], r_cached["grad_norm"])
+    for k in final_params[0]:
+        diff = float(mx.max(mx.abs(final_params[0][k].astype(mx.float32) - final_params[1][k].astype(mx.float32))).item())
+        assert diff < 2e-3, f"param {k} diverged: {diff}"
+
+

@@ -14,51 +14,76 @@ from training.token_progress import momentum_warmup
 QUANT_BLOCK_SIZE = 2048
 MASTER_DTYPES = {"float32": mx.float32, "float16": mx.float16, "bfloat16": mx.bfloat16}
 
+# The same grid handles a single rectangular RHS and a batch of them.
+# Each SIMD group owns eight columns through all row blocks, as in PaTH.
 _RECTANGULAR_LOWER_SOLVE = mx.fast.metal_kernel(
     name="mud_rectangular_lower_solve",
     input_names=["matrix", "rhs", "diagonal_epsilon"],
     output_names=["solution"],
+    header="#include <metal_simdgroup_matrix>\n",
     source=r"""
-        uint column = thread_position_in_grid.x;
-        uint rows = matrix_shape[0];
-        uint columns = rhs_shape[1];
-        if (column >= columns) {
-            return;
-        }
-        for (uint row = 0; row < rows; ++row) {
-            float value = float(rhs[row * columns + column]);
-            for (uint inner = 0; inner < row; ++inner) {
-                value -= float(matrix[row * rows + inner])
-                    * float(solution[inner * columns + column]);
-            }
-            value /= float(matrix[row * rows + row]) + float(diagonal_epsilon);
-            solution[row * columns + column] = T(value);
-        }
-    """,
-)
+        using Frag = simdgroup_float8x8;
+        constexpr ulong M = ROWS, N = COLS;
+        constexpr uint blocks = (M + 7) / 8;
+        constexpr bool cache = M <= 1024;
+        // Eight FP32 columns use 32 bytes per row. Beyond 32 KiB we
+        // reload our own output pairs. No lane reads another lane's stores.
+        threadgroup float2 solved[cache ? blocks * 32 : 1];
 
-_BATCHED_RECTANGULAR_LOWER_SOLVE = mx.fast.metal_kernel(
-    name="mud_batched_rectangular_lower_solve",
-    input_names=["matrix", "rhs", "diagonal_epsilon"],
-    output_names=["solution"],
-    source=r"""
-        uint column = thread_position_in_grid.x;
-        uint batch = thread_position_in_grid.y;
-        uint rows = matrix_shape[1];
-        uint columns = rhs_shape[2];
-        if (column >= columns || batch >= rhs_shape[0]) {
-            return;
-        }
-        uint matrix_offset = batch * rows * rows;
-        uint rhs_offset = batch * rows * columns;
-        for (uint row = 0; row < rows; ++row) {
-            float value = float(rhs[rhs_offset + row * columns + column]);
-            for (uint inner = 0; inner < row; ++inner) {
-                value -= float(matrix[matrix_offset + row * rows + inner])
-                    * float(solution[rhs_offset + inner * columns + column]);
+        ulong batch = threadgroup_position_in_grid.y;
+        auto L = matrix + batch * M * M;
+        auto B = rhs + batch * M * N;
+        auto X = solution + batch * M * N;
+
+        // Each Apple 8x8 fragment lane holds two adjacent columns.
+        uint lane = thread_index_in_simdgroup;
+        uint r = ((lane >> 1) & 3) + ((lane >> 2) & 4);
+        uint c = ((lane & 1) << 1) + ((lane >> 1) & 4);
+        uint col = threadgroup_position_in_grid.x * 8 + c;
+
+        for (uint i = 0; i < blocks; ++i) {
+            uint row = i*8 + r;
+            bool valid = M % 8 == 0 || row < M;
+            // Pad the final diagonal tile with identity, all other tails with zero.
+            float d = valid ? L[row*M + row] + float(diagonal_epsilon) : 1.0f;
+            float coeff[7];
+            #pragma clang loop unroll(full)
+            for (uint k = 0; k < 7; ++k)
+                coeff[k] = valid && k < r ? L[row*M + i*8 + k] : 0;
+
+            Frag acc;
+            #pragma clang loop unroll(full)
+            for (uint v = 0; v < 2; ++v)
+                acc.thread_elements()[v] = valid && (N % 8 == 0 || col+v < N)
+                    ? B[row*N + col+v] : 0;
+
+            // Subtract previously solved tiles: B_i - sum_j L_ij X_j.
+            for (uint j = 0; j < i; ++j) {
+                Frag a, x;
+                #pragma clang loop unroll(full)
+                for (uint v = 0; v < 2; ++v) {
+                    a.thread_elements()[v] = valid ? -L[row*M + j*8 + c+v] : 0;
+                    x.thread_elements()[v] = cache ? solved[j*32 + lane][v]
+                        : (N % 8 == 0 || col+v < N ? X[(j*8+r)*N + col+v] : 0);
+                }
+                simdgroup_multiply_accumulate(acc, a, x, acc);
             }
-            value /= float(matrix[matrix_offset + row * rows + row]) + float(diagonal_epsilon);
-            solution[rhs_offset + row * columns + column] = T(value);
+
+            // Forward substitution within the tile. Keep the column-pair
+            // bits (0 and 3) and select the pivot row for each shuffle.
+            float2 y = float2(acc.thread_elements()[0], acc.thread_elements()[1]);
+            #pragma clang loop unroll(full)
+            for (uint k = 0; k < 7; ++k) {
+                ushort pivot = (lane & 9) | ((k & 3) << 1) | ((k & 4) << 2);
+                float2 z = simd_shuffle(y / d, pivot);
+                y = fma(-coeff[k], z, y);
+            }
+            y /= d;
+            if (cache) solved[i*32 + lane] = y;
+            if (valid) {
+                if (N % 8 == 0 || col < N) X[row*N + col] = y.x;
+                if (N % 8 == 0 || col+1 < N) X[row*N + col+1] = y.y;
+            }
         }
     """,
 )
@@ -109,23 +134,16 @@ _FUSED_MUD_MOMENTUM = mx.fast.metal_kernel(
 
 
 def lower_solve(matrix: mx.array, rhs: mx.array, diagonal_epsilon: float = 0.0) -> mx.array:
-    epsilon = mx.array(diagonal_epsilon, dtype=mx.float32)
-    if rhs.ndim == 3:
-        batches, _, columns = rhs.shape
-        return _BATCHED_RECTANGULAR_LOWER_SOLVE(
-            inputs=[matrix.astype(mx.float32), rhs.astype(mx.float32), epsilon],
-            template=[("T", mx.float32)],
-            grid=(columns, batches, 1),
-            threadgroup=(min(columns, 256), 1, 1),
-            output_shapes=[rhs.shape],
-            output_dtypes=[mx.float32],
-        )[0]
-    columns = rhs.shape[1]
+    """Solve (tril(matrix) + diagonal_epsilon * I) X = rhs in FP32."""
+    if rhs.ndim not in (2, 3) or matrix.shape != (*rhs.shape[:-1], rhs.shape[-2]):
+        raise ValueError("expected [M, M] and [M, N] with an optional matching batch dimension")
+    rows, columns = rhs.shape[-2:]
+    batches = rhs.shape[0] if rhs.ndim == 3 else 1
     return _RECTANGULAR_LOWER_SOLVE(
-        inputs=[matrix.astype(mx.float32), rhs.astype(mx.float32), epsilon],
-        template=[("T", mx.float32)],
-        grid=(columns, 1, 1),
-        threadgroup=(min(columns, 256), 1, 1),
+        inputs=[matrix.astype(mx.float32), rhs.astype(mx.float32), _as_float32_array(diagonal_epsilon)],
+        template=[("ROWS", rows), ("COLS", columns)],
+        grid=(32 * ((columns + 7) // 8), batches, 1),
+        threadgroup=(32, 1, 1),
         output_shapes=[rhs.shape],
         output_dtypes=[mx.float32],
     )[0]

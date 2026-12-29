@@ -16,11 +16,67 @@ from mlx_optim import (
     _fused_mud_momentum,
     cautious_mask,
     dequantize_blockwise,
+    lower_solve,
     mud_decorrelate,
     quantize_blockwise,
 )
 from optim import cautious_mask as torch_cautious_mask
 from optim import mud_decorrelate as torch_mud_decorrelate
+
+
+@pytest.mark.parametrize("batch", [(), (3,)], ids=["single", "batched"])
+@pytest.mark.parametrize(
+    "rows, columns",
+    [
+        (1, 1), (1, 13), (7, 5), (8, 8), (8, 13), (15, 1), (15, 16),
+        (16, 64), (17, 13), (128, 768), (128, 1024), (128, 3072),
+        (1024, 5), (1025, 13),
+    ],
+)
+def test_mlx_lower_solve_matches_torch(batch, rows, columns):
+    rng = np.random.default_rng(rows + columns)
+    # Leave noise above the diagonal to catch accidental reads of that triangle.
+    matrix = rng.normal(0, 0.01, (*batch, rows, rows)).astype(np.float32)
+    diagonal = np.arange(rows)
+    matrix[..., diagonal, diagonal] = rng.uniform(0.75, 1.25, (*batch, rows))
+    rhs = rng.normal(size=(*batch, rows, columns)).astype(np.float32)
+    epsilon = 0.125
+    expected = torch.linalg.solve_triangular(
+        torch.from_numpy(matrix) + epsilon * torch.eye(rows), torch.from_numpy(rhs), upper=False
+    )
+    actual = mx.compile(lower_solve)(mx.array(matrix), mx.array(rhs), mx.array(epsilon))
+    assert actual.dtype == mx.float32
+    np.testing.assert_allclose(np.array(actual), expected.numpy(), rtol=1e-5, atol=1e-5)
+
+
+def test_mlx_lower_solve_strided_bfloat16_and_zero_pivot():
+    matrix = mx.array([[2, 3], [8, 0]], dtype=mx.bfloat16).T
+    rhs = mx.array([[1, 2], [3, 4], [5, 6]], dtype=mx.bfloat16).T
+    solve = mx.compile(lower_solve)
+    for eps in (0.125, 0.25):
+        actual = solve(matrix, rhs, mx.array(eps))
+        first = rhs[0].astype(mx.float32) / (2 + eps)
+        second = (rhs[1].astype(mx.float32) - 3 * first) / eps
+        assert actual.dtype == mx.float32
+        assert mx.allclose(actual, mx.stack([first, second]), atol=1e-5).item()
+
+
+@pytest.mark.parametrize("shape", [(2, 32, 41), (2, 41, 31), (41, 31)])
+def test_mlx_compiled_mud_blocks_match_torch(shape):
+    values = np.random.default_rng(42).normal(size=shape).astype(np.float32)
+    # A zero row after orientation needs the epsilon on the Gram diagonal.
+    if shape[-2] > shape[-1]:
+        values[..., 9] = 0
+    else:
+        values[..., 9, :] = 0
+    expected = torch.stack([
+        torch_mud_decorrelate(x, passes=2, block_size=16)
+        for x in torch.from_numpy(values).reshape(-1, *shape[-2:])
+    ]).reshape(shape)
+    whiten = mx.compile(lambda x: mud_decorrelate(x, passes=2, block_size=16))
+    actual = whiten(mx.array(values))
+    assert mx.all(mx.isfinite(actual)).item()
+    np.testing.assert_allclose(np.array(actual), expected.numpy(), rtol=2e-4, atol=2e-5)
 
 
 def test_mlx_mud_and_cautious_mask_match_pytorch() -> None:

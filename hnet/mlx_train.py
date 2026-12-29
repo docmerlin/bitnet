@@ -136,6 +136,7 @@ class HNetTrainingConfig:
     distill_temperature: float = 1.0
     seq_len_start: int | None = None
     seq_len_warmup_steps: int = 0
+    step_ste_weight_cache: bool | None = None
 
 
 def learning_rate_at(step: int, config: HNetTrainingConfig) -> float:
@@ -228,6 +229,46 @@ class MLXHNetTrainer:
             if hasattr(inner_main, "main_config")
             else None
         )
+        has_ckpt = bool(getattr(inner_main, "checkpoint_activations", False))
+        use_step_ste = (
+            bool(self.config.step_ste_weight_cache)
+            if self.config.step_ste_weight_cache is not None
+            else bool(
+                self.config.grad_accumulation_steps > 1
+                or has_ckpt
+                or (self._max_loops is not None and self._max_loops > 1)
+            )
+        )
+        if use_step_ste:
+            from mlx_model import (
+                _quantize_ternary_detached,
+                _step_ste_weight_cache,
+                collect_step_ste_targets,
+            )
+
+            self._ste_cache_targets = collect_step_ste_targets(self.model)
+            self._ste_cache_keys = tuple((id(mod), attr) for mod, attr, _ in self._ste_cache_targets)
+            self._ste_cache_var = _step_ste_weight_cache
+            self._ste_quant_fn = _quantize_ternary_detached
+        else:
+            self._ste_cache_targets = []
+            self._ste_cache_keys = ()
+            self._ste_cache_var = None
+            self._ste_quant_fn = None
+        self._compiled_prequant = None
+        if self._ste_cache_targets:
+            def _prequant_impl() -> tuple[mx.array, ...]:
+                qfn = self._ste_quant_fn
+                return tuple(
+                    qfn(getattr(mod, attr), per_tensor, getattr(mod, attr).dtype)
+                    for mod, attr, per_tensor in self._ste_cache_targets
+                )
+
+            self._compiled_prequant = (
+                mx.compile(_prequant_impl, inputs=[self.model.state])
+                if self.config.compile_step
+                else _prequant_impl
+            )
 
         self._use_distill = bool(
             self.config.distill_alpha > 0.0 and hasattr(self.corpus, "k_bytes")
@@ -475,11 +516,65 @@ class MLXHNetTrainer:
         cap_factor: float | None,
         seq_len: int | None = None,
     ):
+        use_ste = bool(self._ste_cache_keys)
+        ste_keys = self._ste_cache_keys
+        ste_var = self._ste_cache_var
+
+        def _call_with_ste(fn_call, cached_ste):
+            if not use_ste or cached_ste is None:
+                return fn_call()
+            tok = ste_var.set(dict(zip(ste_keys, cached_ste)))
+            try:
+                return fn_call()
+            finally:
+                ste_var.reset(tok)
+
         if self._use_distill:
             if not self.config.compile_step:
                 return (
-                    lambda tokens, mask, t_ids, t_probs, gate_coef, rfmoe_lam, rfmoe_s, rfmoe_alpha: (
-                        self._raw_loss_and_grad(
+                    lambda tokens, mask, t_ids, t_probs, gate_coef, rfmoe_lam, rfmoe_s, rfmoe_alpha, cached_ste=None: _call_with_ste(
+                        lambda: self._raw_loss_and_grad(
+                            tokens,
+                            mask,
+                            gate_coef,
+                            rfmoe_lam,
+                            rfmoe_s,
+                            rfmoe_alpha,
+                            mtp_index,
+                            active_loops,
+                            cap_factor,
+                            t_ids,
+                            t_probs,
+                        ),
+                        cached_ste,
+                    )
+                )
+            key = ("distill", mtp_index, active_loops, cap_factor, seq_len, use_ste)
+            fn = self._compiled_steps.get(key)
+            if fn is None:
+                if use_ste:
+                    def _distill_step(
+                        tokens, mask, t_ids, t_probs, gate_coef, rfmoe_lam, rfmoe_s, rfmoe_alpha, cached_ste
+                    ):
+                        return _call_with_ste(
+                            lambda: self._raw_loss_and_grad(
+                                tokens,
+                                mask,
+                                gate_coef,
+                                rfmoe_lam,
+                                rfmoe_s,
+                                rfmoe_alpha,
+                                mtp_index,
+                                active_loops,
+                                cap_factor,
+                                t_ids,
+                                t_probs,
+                            ),
+                            cached_ste,
+                        )
+                else:
+                    def _distill_step(tokens, mask, t_ids, t_probs, gate_coef, rfmoe_lam, rfmoe_s, rfmoe_alpha):
+                        return self._raw_loss_and_grad(
                             tokens,
                             mask,
                             gate_coef,
@@ -492,12 +587,46 @@ class MLXHNetTrainer:
                             t_ids,
                             t_probs,
                         )
+
+                fn = mx.compile(_distill_step, inputs=[self.model.state], outputs=[self.model.state])
+                self._compiled_steps[key] = fn
+            return fn
+        if not self.config.compile_step:
+            return lambda tokens, mask, gate_coef, rfmoe_lam, rfmoe_s, rfmoe_alpha, cached_ste=None: _call_with_ste(
+                lambda: self._raw_loss_and_grad(
+                    tokens,
+                    mask,
+                    gate_coef,
+                    rfmoe_lam,
+                    rfmoe_s,
+                    rfmoe_alpha,
+                    mtp_index,
+                    active_loops,
+                    cap_factor,
+                ),
+                cached_ste,
+            )
+        key = (mtp_index, active_loops, cap_factor, seq_len, use_ste)
+        fn = self._compiled_steps.get(key)
+        if fn is None:
+            if use_ste:
+                def _step(tokens, mask, gate_coef, rfmoe_lam, rfmoe_s, rfmoe_alpha, cached_ste):
+                    return _call_with_ste(
+                        lambda: self._raw_loss_and_grad(
+                            tokens,
+                            mask,
+                            gate_coef,
+                            rfmoe_lam,
+                            rfmoe_s,
+                            rfmoe_alpha,
+                            mtp_index,
+                            active_loops,
+                            cap_factor,
+                        ),
+                        cached_ste,
                     )
-                )
-            key = ("distill", mtp_index, active_loops, cap_factor, seq_len)
-            fn = self._compiled_steps.get(key)
-            if fn is None:
-                def _distill_step(tokens, mask, t_ids, t_probs, gate_coef, rfmoe_lam, rfmoe_s, rfmoe_alpha):
+            else:
+                def _step(tokens, mask, gate_coef, rfmoe_lam, rfmoe_s, rfmoe_alpha):
                     return self._raw_loss_and_grad(
                         tokens,
                         mask,
@@ -508,40 +637,7 @@ class MLXHNetTrainer:
                         mtp_index,
                         active_loops,
                         cap_factor,
-                        t_ids,
-                        t_probs,
                     )
-
-                fn = mx.compile(_distill_step, inputs=[self.model.state], outputs=[self.model.state])
-                self._compiled_steps[key] = fn
-            return fn
-        if not self.config.compile_step:
-            return lambda tokens, mask, gate_coef, rfmoe_lam, rfmoe_s, rfmoe_alpha: self._raw_loss_and_grad(
-                tokens,
-                mask,
-                gate_coef,
-                rfmoe_lam,
-                rfmoe_s,
-                rfmoe_alpha,
-                mtp_index,
-                active_loops,
-                cap_factor,
-            )
-        key = (mtp_index, active_loops, cap_factor, seq_len)
-        fn = self._compiled_steps.get(key)
-        if fn is None:
-            def _step(tokens, mask, gate_coef, rfmoe_lam, rfmoe_s, rfmoe_alpha):
-                return self._raw_loss_and_grad(
-                    tokens,
-                    mask,
-                    gate_coef,
-                    rfmoe_lam,
-                    rfmoe_s,
-                    rfmoe_alpha,
-                    mtp_index,
-                    active_loops,
-                    cap_factor,
-                )
 
             fn = mx.compile(_step, inputs=[self.model.state], outputs=[self.model.state])
             self._compiled_steps[key] = fn
@@ -605,6 +701,12 @@ class MLXHNetTrainer:
             from mlx_model import _rfmoe_defer_ema
 
             defer_tok = _rfmoe_defer_ema.set(True)
+        cached_ste: tuple[mx.array, ...] | None = None
+        if self._compiled_prequant is not None:
+            cached_ste = self._compiled_prequant()
+            if accum > 1:
+                mx.async_eval(*cached_ste)
+
         try:
             for micro in range(accum):
                 batch_tup = self.sample_batch(seq_len=cur_seq_len)
@@ -613,16 +715,27 @@ class MLXHNetTrainer:
                     if mtp_depth > 0 and self.config.mtp_loss_coef > 0.0
                     else None
                 )
+                grad_fn = self._get_grad_step(mtp_idx, active_loops, cap_factor, cur_seq_len)
                 if self._use_distill:
                     tokens, mask, t_ids, t_probs = batch_tup
-                    (loss, aux), grads = self._get_grad_step(mtp_idx, active_loops, cap_factor, cur_seq_len)(
-                        tokens, mask, t_ids, t_probs, gate_coef_arr, rf_lam_arr, rf_s_arr, rf_alpha_arr
-                    )
+                    if cached_ste is not None:
+                        (loss, aux), grads = grad_fn(
+                            tokens, mask, t_ids, t_probs, gate_coef_arr, rf_lam_arr, rf_s_arr, rf_alpha_arr, cached_ste
+                        )
+                    else:
+                        (loss, aux), grads = grad_fn(
+                            tokens, mask, t_ids, t_probs, gate_coef_arr, rf_lam_arr, rf_s_arr, rf_alpha_arr
+                        )
                 else:
                     tokens, mask = batch_tup
-                    (loss, aux), grads = self._get_grad_step(mtp_idx, active_loops, cap_factor, cur_seq_len)(
-                        tokens, mask, gate_coef_arr, rf_lam_arr, rf_s_arr, rf_alpha_arr
-                    )
+                    if cached_ste is not None:
+                        (loss, aux), grads = grad_fn(
+                            tokens, mask, gate_coef_arr, rf_lam_arr, rf_s_arr, rf_alpha_arr, cached_ste
+                        )
+                    else:
+                        (loss, aux), grads = grad_fn(
+                            tokens, mask, gate_coef_arr, rf_lam_arr, rf_s_arr, rf_alpha_arr
+                        )
                 (
                     ce_loss,
                     ratio_loss,
@@ -695,6 +808,7 @@ class MLXHNetTrainer:
                         async_items.extend(rf_score_acc)
                     mx.async_eval(*async_items)
         finally:
+            cached_ste = None
             if defer_tok is not None:
                 from mlx_model import _rfmoe_defer_ema
 
