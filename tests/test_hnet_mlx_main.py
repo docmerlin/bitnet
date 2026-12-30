@@ -3716,4 +3716,153 @@ def test_selective_checkpointing_and_fused_accum_parity(tmp_path) -> None:
             assert abs(hist[0]["grad_norm"] - ref_gn) < 2e-3, (mode, hist[0]["grad_norm"], ref_gn)
 
 
+def test_split_packing_and_mtp3_stop_before_draft_core_parity() -> None:
+    """Split packing packs inner core while keeping outer FP; MTP-3 matches vanilla bit-for-bit."""
+    from blt.mlx_layers import MLXHBitLinear as OuterHBitLinear
+    from mlx_model import MLXHBitLinear as InnerHBitLinear
+
+    cfg = bitloom_config(
+        num_stages=3,
+        stage_dims=(64, 64, 64, 128),
+        encoder_layers=(1, 1, 1),
+        decoder_layers=(1, 1, 1),
+        target_ratios=(2.0, 2.0, 2.0),
+        mamba_d_state=8,
+        mamba_head_dim=32,
+        mamba_chunk_size=16,
+        n_layers_main=4,
+        n_heads_main=4,
+        ffn_multiplier_main=2.0,
+        mtp_depth=3,
+        byte_ngram_embeddings=True,
+        byte_ngram_vocab_size=128,
+        core_engram=True,
+        core_engram_vocab_size=128,
+    )
+    mx.random.seed(123)
+    mcfg = main_config_for(cfg, num_loops=2, path_window_size=64)
+    model = build_bitloom(cfg, mcfg, mod_loop_capacity=0.5, hidden_loop_gate=True)
+    model.eval()
+    mx.eval(model.parameters())
+
+    model.pin_inference_weights(prefer_packed=False, prefer_packed_inner=True)
+    try:
+        outer_mods = [m for _, m in model.named_modules() if isinstance(m, OuterHBitLinear)]
+        inner_mods = [m for _, m in model.inner_main_network.backbone.named_modules() if isinstance(m, InnerHBitLinear)]
+        assert outer_mods and all(m._pinned_weight is not None and m._pinned_packed is None for m in outer_mods)
+        assert inner_mods and any(m._pinned_packed is not None for m in inner_mods)
+    finally:
+        model.clear_pinned_inference_weights()
+
+    # Exact FP32 parity between single-sync vanilla and stop-before-draft-core MTP-3
+    model.pin_inference_weights(prefer_packed=False, prefer_packed_inner=False)
+    model.enable_compiled_decode()
+    try:
+        prompt = _tokens(1, 24, seed=404)
+        tok_v, st_v = generate(model, prompt, max_new_bytes=32, eos_id=-1, speculative=False)
+        tok_m, st_m = generate(model, prompt, max_new_bytes=32, eos_id=-1, speculative=True)
+        assert mx.array_equal(tok_v, tok_m).item()
+        assert st_m.main_steps <= st_v.main_steps
+    finally:
+        model.disable_compiled_decode()
+        model.clear_pinned_inference_weights()
+
+
+def test_sequential_eagle3_drafter_train_roundtrip_and_speculative_parity(tmp_path) -> None:
+    """EAGLE-3 sequential drafter trains, round-trips checkpoints, and matches greedy AR bit-for-bit."""
+    import math
+    from hnet.mlx_train import HNetTrainingConfig, MLXHNetTrainer, load_hnet_model
+
+    cfg = bitloom_config(
+        num_stages=3,
+        stage_dims=(64, 64, 64, 128),
+        encoder_layers=(1, 1, 1),
+        decoder_layers=(1, 1, 1),
+        target_ratios=(2.0, 2.0, 2.0),
+        mamba_d_state=8,
+        mamba_head_dim=32,
+        mamba_chunk_size=16,
+        n_layers_main=4,
+        n_heads_main=4,
+        ffn_multiplier_main=2.0,
+        mtp_depth=4,
+        mtp_mode="sequential",
+        byte_ngram_embeddings=True,
+        byte_ngram_vocab_size=128,
+        core_engram=True,
+        core_engram_vocab_size=128,
+    )
+    mx.random.seed(777)
+    mcfg = main_config_for(cfg, num_loops=2, path_window_size=64)
+    model = build_bitloom(cfg, mcfg, mod_loop_capacity=0.5, hidden_loop_gate=True)
+    assert model.mtp_drafter is not None and len(model.mtp_transforms) == 0
+
+    raw = b"Sequential EAGLE-3 byte drafter conditions on hidden state and drafted bytes.\n" * 64
+    cpath = write_byte_corpus(tmp_path / "eagle_seq.txt", raw)
+    corpus = ByteCorpus([cpath], seq_len=64, offset=cfg.offset)
+    tr = MLXHNetTrainer(
+        model,
+        corpus,
+        HNetTrainingConfig(
+            steps=2,
+            batch_size=2,
+            learning_rate=1e-3,
+            fallback_learning_rate=3e-4,
+            mtp_loss_coef=0.3,
+            compile_step=True,
+            log_every=10,
+            seed=17,
+        ),
+    )
+    w_before = mx.array(model.mtp_drafter.fuse_proj.weight)
+    mx.eval(w_before)
+    hist = tr.train(log_fn=lambda _: None)
+    assert len(hist) == 2 and all(math.isfinite(h["loss"]) for h in hist)
+    assert float(mx.max(mx.abs(model.mtp_drafter.fuse_proj.weight - w_before)).item()) > 0.0
+
+    ckpt_dir = tmp_path / "seq_ckpt"
+    tr.save(ckpt_dir)
+    reloaded = load_hnet_model(ckpt_dir, dtype=mx.float32)
+    assert reloaded.config.mtp_mode == "sequential"
+    assert reloaded.config.mtp_depth == 4
+    assert reloaded.mtp_drafter is not None
+
+    # Verify exact greedy parity between vanilla and batched sequential speculative decode
+    reloaded.eval()
+    reloaded.pin_inference_weights(prefer_packed=False, prefer_packed_inner=False)
+    reloaded.enable_compiled_decode()
+    try:
+        prompt = _tokens(1, 24, seed=505)
+        tok_v, st_v = generate(reloaded, prompt, max_new_bytes=32, eos_id=-1, speculative=False)
+        tok_s, st_s = generate(reloaded, prompt, max_new_bytes=32, eos_id=-1, speculative=True)
+        assert mx.array_equal(tok_v, tok_s).item()
+        assert st_s.main_steps <= st_v.main_steps
+    finally:
+        reloaded.disable_compiled_decode()
+        reloaded.clear_pinned_inference_weights()
+
+    # Verify attach_sequential_drafter + EAGLE-3 KL distillation rollout loss on frozen base
+    reloaded.attach_sequential_drafter(mtp_depth=6, freeze_base=True)
+    assert reloaded.config.mtp_depth == 6
+    trainable_keys = [k for k, _ in tree_flatten(reloaded.trainable_parameters())]
+    assert trainable_keys and all(k.startswith("mtp_drafter.") for k in trainable_keys)
+    xb = _tokens(2, 32, seed=506)
+    out = reloaded(xb, use_static_capacity=False)
+    labels = mx.concatenate([xb[:, 1:], mx.zeros((2, 1), dtype=mx.int32)], axis=1)
+    lmask = mx.concatenate([mx.ones((2, 31), dtype=mx.bool_), mx.zeros((2, 1), dtype=mx.bool_)], axis=1)
+    kl_loss = reloaded.mtp_drafter.rollout_loss(
+        mx.stop_gradient(out.decoder_hidden),
+        labels,
+        lmask,
+        reloaded.byte_embeddings,
+        reloaded.output_head,
+        steps=6,
+        target_logits=mx.stop_gradient(out.logits),
+        distill_alpha=0.7,
+        self_draft_mix=0.5,
+    )
+    mx.eval(kl_loss)
+    assert math.isfinite(float(kl_loss.item())) and float(kl_loss.item()) > 0.0
+
+
 

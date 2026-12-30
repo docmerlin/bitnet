@@ -88,8 +88,13 @@ class TernaryHNetConfig:
     per_tensor_weight_scale: bool = False
     mid_fixed_scale: float | None = None
 
-    # Optional byte-level Multi-Token Prediction heads.
+    # Optional byte-level Multi-Token Prediction / EAGLE-3 sequential drafter.
+    # - "parallel": independent Medusa-style linear heads (`mtp_transforms`)
+    # - "sequential": 1-layer recurrent hidden-state drafter (`mtp_drafter`)
+    #   conditioning step k+1 on [h_k, byte_embed(draft_k)] (DeepSeek-V3 / EAGLE-3).
     mtp_depth: int = 0
+    mtp_mode: str = "parallel"
+    mtp_drafter_ffn_mult: float = 2.0
 
     # Optional #1: Stage-0 byte-level hash n-gram embeddings (BLT Eq. 3).
     byte_ngram_embeddings: bool = False
@@ -229,6 +234,12 @@ class TernaryHNetConfig:
             raise ValueError("mid_fixed_scale must be positive")
         if self.mtp_depth < 0:
             raise ValueError("mtp_depth must be non-negative")
+        if self.mtp_mode not in ("parallel", "sequential"):
+            raise ValueError(
+                f"unsupported mtp_mode: {self.mtp_mode!r} (expected 'parallel' or 'sequential')"
+            )
+        if self.mtp_drafter_ffn_mult <= 0.0:
+            raise ValueError("mtp_drafter_ffn_mult must be positive")
 
     @staticmethod
     def _validate_attn_dim(dim: int, num_heads: int, name: str) -> None:

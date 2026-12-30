@@ -18,7 +18,15 @@ Each :class:`MLXHNetStage` runs:
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 import math
+
+
+@lru_cache(maxsize=64)
+def _cached_offset_arr(val: int) -> mx.array:
+    arr = mx.array([[int(val)]], dtype=mx.int32)
+    mx.eval(arr)
+    return arr
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -34,6 +42,7 @@ from hnet.mlx_layers import (
     MLXDeChunkLayer,
     MLXMamba3State,
     MLXRoutingModule,
+    MLXSequentialByteDrafter,
     MLXTernaryMamba3Block,
     _safe_cumsum,
     mlx_ratio_loss,
@@ -315,6 +324,9 @@ class MLXHNetStage(nn.Module):
         self._compiled_decode = False
         self._compiled_enc_route = None
         self._compiled_dec = None
+        self._compiled_fused = None
+        self._compiled_ext_enc_route: dict[int, object] = {}
+        self._compiled_ext_dec: dict[int, object] = {}
 
     @property
     def _mamba_state_arity(self) -> int:
@@ -341,6 +353,9 @@ class MLXHNetStage(nn.Module):
         self._compiled_decode = self.encoder.mixer == "mamba3"
         self._compiled_enc_route = None
         self._compiled_dec = None
+        self._compiled_fused = None
+        self._compiled_ext_enc_route = {}
+        self._compiled_ext_dec = {}
         if isinstance(self.main_network, MLXHNetStage):
             self.main_network.enable_compiled_decode()
         elif hasattr(self.main_network, "enable_compiled_decode"):
@@ -357,6 +372,9 @@ class MLXHNetStage(nn.Module):
     def _invalidate_compiled_decode(self) -> None:
         self._compiled_enc_route = None
         self._compiled_dec = None
+        self._compiled_fused = None
+        self._compiled_ext_enc_route = {}
+        self._compiled_ext_dec = {}
         if isinstance(self.main_network, MLXHNetStage):
             self.main_network._invalidate_compiled_decode()
 
@@ -383,6 +401,80 @@ class MLXHNetStage(nn.Module):
 
             self._compiled_dec = mx.compile(_dec)
         return self._compiled_dec
+
+    def _get_compiled_fused(self):
+        """Speculative single-sync graph for inner stages (enc+route+dec assuming b == False)."""
+        if self._compiled_fused is None:
+            n_enc = self._mamba_state_arity * len(self.encoder.blocks)
+
+            def _fused(
+                hidden_step: mx.array,
+                prev_q: mx.array,
+                ema_f32: mx.array,
+                rel_offset: mx.array,
+                *flat_states: mx.array,
+            ):
+                enc_states = self._unflatten_mamba_states(list(flat_states[:n_enc]))
+                dec_states = self._unflatten_mamba_states(list(flat_states[n_enc:]))
+                enc, next_enc_states = self.encoder.step(hidden_step, enc_states, offset=0)
+                p, b, _, next_q = self.router.step(enc, prev_q)
+                residual = self.residual_proj(enc.astype(self.residual_proj.weight.dtype)).astype(enc.dtype)
+                dechunk_in = self.dechunker.apply_offset(ema_f32.astype(enc.dtype), rel_offset)
+                dec_in = residual + dechunk_in
+                dec_out, next_dec_states = self.decoder.step(dec_in, dec_states, offset=0)
+                return (
+                    b,
+                    dec_out,
+                    enc,
+                    p,
+                    next_q,
+                    *self._flatten_mamba_states(next_enc_states),
+                    *self._flatten_mamba_states(next_dec_states),
+                )
+
+            self._compiled_fused = mx.compile(_fused)
+        return self._compiled_fused
+
+    def _get_compiled_ext_enc_route(self, steps: int):
+        fn = self._compiled_ext_enc_route.get(steps)
+        if fn is None:
+            router = self.router
+
+            def _ext_enc(hidden_chunk: mx.array, prev_q: mx.array, *flat_enc: mx.array):
+                enc_states = self._unflatten_mamba_states(list(flat_enc))
+                enc, enc_snaps = self.encoder.extend_with_snapshots(hidden_chunk, enc_states, offset=0)
+                q_all = router._l2_normalize(router.q_proj(enc), router.eps)
+                k_all = router._l2_normalize(router.k_proj(enc), router.eps)
+                prev_qs = mx.concatenate([prev_q, q_all[:, :-1]], axis=1) if steps > 1 else prev_q
+                cos_all = mx.sum(prev_qs * k_all, axis=-1)
+                p_all = router.prob_from_cos(cos_all)
+                b_all = p_all >= 0.5
+                flat_snaps: list[mx.array] = []
+                for snap in enc_snaps:
+                    flat_snaps.extend(self._flatten_mamba_states(snap))
+                return (enc, q_all, p_all, b_all, *flat_snaps)
+
+            fn = mx.compile(_ext_enc)
+            self._compiled_ext_enc_route[steps] = fn
+        return fn
+
+    def _get_compiled_ext_dec(self, steps: int):
+        fn = self._compiled_ext_dec.get(steps)
+        if fn is None:
+            def _ext_dec(enc: mx.array, ema_all: mx.array, rel_offsets: mx.array, *flat_dec: mx.array):
+                dec_states = self._unflatten_mamba_states(list(flat_dec))
+                residual = self.residual_proj(enc.astype(self.residual_proj.weight.dtype)).astype(enc.dtype)
+                dechunk_in = self.dechunker.apply_offset(ema_all.astype(enc.dtype), rel_offsets)
+                dec_in = residual + dechunk_in
+                dec_out, dec_snaps = self.decoder.extend_with_snapshots(dec_in, dec_states, offset=0)
+                flat_snaps: list[mx.array] = []
+                for snap in dec_snaps:
+                    flat_snaps.extend(self._flatten_mamba_states(snap))
+                return (dec_out, *flat_snaps)
+
+            fn = mx.compile(_ext_dec)
+            self._compiled_ext_dec[steps] = fn
+        return fn
 
     def _pad_to_inner(self, x: mx.array) -> mx.array:
         if self.pad_dimension is None:
@@ -627,27 +719,46 @@ class MLXHNetStage(nn.Module):
         core_engram: MLXCoreByteEngram | None = None,
         core_pending_mem: mx.array | None = None,
         core_engram_state: dict | None = None,
-    ) -> tuple[mx.array, MLXStageCache]:
+        stop_before_core: bool = False,
+    ) -> tuple[mx.array | None, MLXStageCache]:
         """O(1) causal streaming step for ``hidden_step`` [1, 1, D].
 
         Skips ``main_network`` completely whenever ``boundary_mask == False``.
+        When ``stop_before_core=True`` and this step would invoke the innermost
+        main network, returns ``(None, cache)`` without running the core (used by
+        speculative verification to avoid wasted core passes on unverified drafts).
         """
-        if self._compiled_decode and cache.prev_q is not None:
-            enc_res = self._get_compiled_enc_route()(
-                hidden_step, cache.prev_q, *self._flatten_mamba_states(cache.enc_states)
+        use_fused = (
+            self._compiled_decode
+            and cache.prev_q is not None
+            and cache.ema_state is not None
+        )
+        if use_fused:
+            flat_enc = self._flatten_mamba_states(cache.enc_states)
+            flat_dec = self._flatten_mamba_states(cache.dec_states)
+            n_enc = len(flat_enc)
+            rel_off_no_b = _cached_offset_arr(
+                min(cache.offset - cache.last_boundary_offset, self.dechunker.max_offset - 1)
             )
-            enc, p, b, next_q = enc_res[0], enc_res[1], enc_res[2], enc_res[3]
-            next_enc_states = self._unflatten_mamba_states(list(enc_res[4:]))
+            f_res = self._get_compiled_fused()(
+                hidden_step, cache.prev_q, cache.ema_state, rel_off_no_b, *flat_enc, *flat_dec
+            )
+            b, dec_out, enc, p, next_q = f_res[0], f_res[1], f_res[2], f_res[3], f_res[4]
+            next_enc_states = self._unflatten_mamba_states(list(f_res[5 : 5 + n_enc]))
+            next_dec_states = self._unflatten_mamba_states(list(f_res[5 + n_enc :]))
         else:
             enc, next_enc_states = self.encoder.step(hidden_step, cache.enc_states, offset=cache.offset)
             p, b, _, next_q = self.router.step(enc, cache.prev_q)
+            dec_out = None
+            next_dec_states = None
 
         next_main_cache = cache.main_cache
         next_ema = cache.ema_state
         next_last_boundary_offset = cache.last_boundary_offset
-        if bool(b[0, 0].item()):
-            if step_counts is not None:
-                step_counts[self.stage_idx] += 1
+        did_boundary = bool(b[0, 0].item())
+        if did_boundary:
+            if stop_before_core and not isinstance(self.main_network, MLXHNetStage):
+                return None, cache
             prev_span_val = cache.offset - cache.last_boundary_offset
             next_last_boundary_offset = cache.offset
             inner_in = self._pad_to_inner(enc)
@@ -659,8 +770,15 @@ class MLXHNetStage(nn.Module):
                     core_engram=core_engram,
                     core_pending_mem=core_pending_mem,
                     core_engram_state=core_engram_state,
+                    stop_before_core=stop_before_core,
                 )
+                if inner_out is None:
+                    return None, cache
+                if step_counts is not None:
+                    step_counts[self.stage_idx] += 1
             else:
+                if step_counts is not None:
+                    step_counts[self.stage_idx] += 1
                 if (
                     core_engram is not None
                     and core_pending_mem is not None
@@ -672,7 +790,7 @@ class MLXHNetStage(nn.Module):
                     core_engram_state["conv_hist"] = next_conv
                     core_engram_state["fired"] = True
                 if getattr(self.main_network, "accepts_chunk_meta", False):
-                    prev_spans = mx.array([[prev_span_val]], dtype=mx.int32)
+                    prev_spans = _cached_offset_arr(prev_span_val)
                     inner_out, next_main_cache = self.main_network.step(
                         inner_in,
                         cache.main_cache,
@@ -689,18 +807,21 @@ class MLXHNetStage(nn.Module):
             next_ema = self.dechunker.step(inner_out, p, cache.ema_state)
 
         assert next_ema is not None
-        rel_off_arr = mx.array([[cache.offset - next_last_boundary_offset]], dtype=mx.int32)
-        if self._compiled_decode:
-            dec_res = self._get_compiled_dec()(
-                enc, next_ema, rel_off_arr, *self._flatten_mamba_states(cache.dec_states)
+        if not use_fused or did_boundary:
+            rel_off_arr = _cached_offset_arr(
+                min(cache.offset - next_last_boundary_offset, self.dechunker.max_offset - 1)
             )
-            dec_out = dec_res[0]
-            next_dec_states = self._unflatten_mamba_states(list(dec_res[1:]))
-        else:
-            residual = self.residual_proj(enc.astype(self.residual_proj.weight.dtype)).astype(enc.dtype)
-            dechunk_in = self.dechunker.apply_offset(next_ema.astype(enc.dtype), rel_off_arr)
-            dec_in = residual + dechunk_in
-            dec_out, next_dec_states = self.decoder.step(dec_in, cache.dec_states, offset=cache.offset)
+            if self._compiled_decode:
+                dec_res = self._get_compiled_dec()(
+                    enc, next_ema, rel_off_arr, *self._flatten_mamba_states(cache.dec_states)
+                )
+                dec_out = dec_res[0]
+                next_dec_states = self._unflatten_mamba_states(list(dec_res[1:]))
+            else:
+                residual = self.residual_proj(enc.astype(self.residual_proj.weight.dtype)).astype(enc.dtype)
+                dechunk_in = self.dechunker.apply_offset(next_ema.astype(enc.dtype), rel_off_arr)
+                dec_in = residual + dechunk_in
+                dec_out, next_dec_states = self.decoder.step(dec_in, cache.dec_states, offset=cache.offset)
 
         return dec_out, MLXStageCache(
             enc_states=next_enc_states,
@@ -711,6 +832,226 @@ class MLXHNetStage(nn.Module):
             offset=cache.offset + 1,
             last_boundary_offset=next_last_boundary_offset,
         )
+
+    def extend_with_snapshots(
+        self,
+        hidden_chunk: mx.array,
+        cache: MLXStageCache,
+        *,
+        step_counts: list[int] | None = None,
+        core_engram: MLXCoreByteEngram | None = None,
+        core_engram_ctx: dict | None = None,
+        byte_indices: list[int] | None = None,
+        stop_before_core_from_idx: int | None = None,
+    ) -> tuple[mx.array | None, list[MLXStageCache]]:
+        """Batched multi-step extend for inner H-Net stages with per-step rollback snapshots.
+
+        Replaces sequential per-boundary ``stage.step`` loops during speculative
+        verification so Stages 1..S-1 execute as single batched Mamba-3 kernels.
+        Returns ``(dec_out, cache_snaps)`` of length ``actual_steps <= steps``
+        (or ``(None, [])`` if truncated at step 0 by ``stop_before_core_from_idx``).
+        """
+        steps = hidden_chunk.shape[1]
+        if steps == 1:
+            stop_now = stop_before_core_from_idx is not None and stop_before_core_from_idx <= 0
+            pending_mem = None
+            engram_state = None
+            b_idx = byte_indices[0] if byte_indices is not None else 0
+            if core_engram is not None and core_engram_ctx is not None:
+                last_f = core_engram_ctx["last_fired_b"]
+                if last_f < 0:
+                    span_sum = core_engram_ctx["prefix_sums"][b_idx]
+                    span_cnt = core_engram_ctx["prefix_cnts"][b_idx]
+                else:
+                    span_sum = core_engram_ctx["prefix_sums"][b_idx] - core_engram_ctx["prefix_sums"][last_f]
+                    span_cnt = b_idx - last_f
+                pending_mem = span_sum / float(max(span_cnt, 1))
+                engram_state = {"conv_hist": core_engram_ctx["cur_conv"], "fired": False}
+            out_1, next_c = self.step(
+                hidden_chunk,
+                _clone_main_cache(cache),
+                step_counts=step_counts,
+                core_engram=core_engram,
+                core_pending_mem=pending_mem,
+                core_engram_state=engram_state,
+                stop_before_core=stop_now,
+            )
+            if out_1 is None:
+                return None, []
+            if core_engram is not None and core_engram_ctx is not None and engram_state is not None and engram_state["fired"]:
+                core_engram_ctx["last_fired_b"] = b_idx
+                core_engram_ctx["cur_conv"] = engram_state["conv_hist"]
+                core_engram_ctx["fired_at"][b_idx] = engram_state["conv_hist"]
+            return out_1, [next_c]
+
+        use_comp = self._compiled_decode and cache.prev_q is not None
+        if use_comp:
+            n_enc_arr = self._mamba_state_arity * len(cache.enc_states)
+            res = self._get_compiled_ext_enc_route(steps)(
+                hidden_chunk, cache.prev_q, *self._flatten_mamba_states(cache.enc_states)
+            )
+            enc, q_all, p_all, b_all = res[0], res[1], res[2], res[3]
+            flat_snaps = list(res[4:])
+            enc_snaps = [
+                self._unflatten_mamba_states(flat_snaps[t * n_enc_arr : (t + 1) * n_enc_arr])
+                for t in range(steps)
+            ]
+        else:
+            enc, enc_snaps = self.encoder.extend_with_snapshots(
+                hidden_chunk, cache.enc_states, offset=cache.offset
+            )
+            router = self.router
+            q_all = router._l2_normalize(router.q_proj(enc), router.eps)
+            k_all = router._l2_normalize(router.k_proj(enc), router.eps)
+            if cache.prev_q is None:
+                cos_rest = mx.sum(q_all[:, :-1] * k_all[:, 1:], axis=-1)
+                p_rest = router.prob_from_cos(cos_rest)
+                p_all = mx.concatenate([mx.ones((1, 1), dtype=mx.float32), p_rest], axis=1)
+            else:
+                prev_qs = mx.concatenate([cache.prev_q, q_all[:, :-1]], axis=1)
+                p_all = router.prob_from_cos(mx.sum(prev_qs * k_all, axis=-1))
+            b_all = p_all >= 0.5
+        mx.eval(b_all)
+        b_list = b_all[0].tolist()
+        sel_idx = [t for t, fired in enumerate(b_list) if fired]
+
+        actual_steps = steps
+        inner_outs_by_t: dict[int, mx.array] = {}
+        inner_caches_by_t: dict[int, object] = {}
+
+        if sel_idx:
+            if isinstance(self.main_network, MLXHNetStage):
+                sel_mx = mx.array(sel_idx, dtype=mx.int32)
+                inner_in = self._pad_to_inner(mx.take(enc, sel_mx, axis=1))
+                inner_byte_indices = (
+                    [byte_indices[t] for t in sel_idx] if byte_indices is not None else None
+                )
+                inner_stop_idx = None
+                if stop_before_core_from_idx is not None:
+                    for k, t in enumerate(sel_idx):
+                        if t >= stop_before_core_from_idx:
+                            inner_stop_idx = k
+                            break
+                inner_out_all, inner_snaps = self.main_network.extend_with_snapshots(
+                    inner_in,
+                    cache.main_cache,
+                    step_counts=step_counts,
+                    core_engram=core_engram,
+                    core_engram_ctx=core_engram_ctx,
+                    byte_indices=inner_byte_indices,
+                    stop_before_core_from_idx=inner_stop_idx,
+                )
+                inner_actual = len(inner_snaps)
+                if inner_actual < len(sel_idx):
+                    actual_steps = sel_idx[inner_actual]
+                    if actual_steps == 0:
+                        return None, []
+                if inner_actual > 0 and inner_out_all is not None:
+                    inner_unpad = self._unpad_from_inner(inner_out_all)
+                    for k in range(inner_actual):
+                        t = sel_idx[k]
+                        inner_outs_by_t[t] = inner_unpad[:, k : k + 1]
+                        inner_caches_by_t[t] = inner_snaps[k]
+                        if step_counts is not None:
+                            step_counts[self.stage_idx] += 1
+            else:
+                cur_mc = cache.main_cache
+                cur_last_b_core = cache.last_boundary_offset
+                for t in sel_idx:
+                    if stop_before_core_from_idx is not None and t >= stop_before_core_from_idx:
+                        actual_steps = t
+                        if actual_steps == 0:
+                            return None, []
+                        break
+                    if step_counts is not None:
+                        step_counts[self.stage_idx] += 1
+                    prev_span_val = (cache.offset + t) - cur_last_b_core
+                    cur_last_b_core = cache.offset + t
+                    branch_mc = _clone_main_cache(cur_mc)
+                    inner_in = self._pad_to_inner(enc[:, t : t + 1])
+                    p_t = p_all[:, t : t + 1]
+                    if core_engram is not None and core_engram_ctx is not None:
+                        b_idx = byte_indices[t] if byte_indices is not None else t
+                        last_f = core_engram_ctx["last_fired_b"]
+                        if last_f < 0:
+                            span_sum = core_engram_ctx["prefix_sums"][b_idx]
+                            span_cnt = core_engram_ctx["prefix_cnts"][b_idx]
+                        else:
+                            span_sum = core_engram_ctx["prefix_sums"][b_idx] - core_engram_ctx["prefix_sums"][last_f]
+                            span_cnt = b_idx - last_f
+                        pending_mem = span_sum / float(max(span_cnt, 1))
+                        inner_in, next_conv = core_engram.step(
+                            inner_in, pending_mem, core_engram_ctx["cur_conv"]
+                        )
+                        core_engram_ctx["last_fired_b"] = b_idx
+                        core_engram_ctx["cur_conv"] = next_conv
+                        core_engram_ctx["fired_at"][b_idx] = next_conv
+                    if getattr(self.main_network, "accepts_chunk_meta", False):
+                        prev_spans = _cached_offset_arr(prev_span_val)
+                        inner_out, cur_mc = self.main_network.step(
+                            inner_in, branch_mc, chunk_probs=p_t, prev_spans=prev_spans
+                        )
+                    else:
+                        inner_out, cur_mc = self.main_network.step(inner_in, branch_mc)
+                    if step_counts is not None:
+                        step_counts[-1] += 1
+                    inner_outs_by_t[t] = self._unpad_from_inner(inner_out)
+                    inner_caches_by_t[t] = cur_mc
+
+        cur_ema = cache.ema_state
+        cur_mc_snap = cache.main_cache
+        cur_last_b = cache.last_boundary_offset
+        ema_list: list[mx.array] = []
+        rel_off_list: list[int] = []
+        mc_snaps: list = []
+        ema_snaps: list[mx.array] = []
+        last_b_snaps: list[int] = []
+        for t in range(actual_steps):
+            if t in inner_outs_by_t:
+                cur_last_b = cache.offset + t
+                cur_mc_snap = inner_caches_by_t[t]
+                cur_ema = self.dechunker.step(inner_outs_by_t[t], p_all[:, t : t + 1], cur_ema)
+            assert cur_ema is not None
+            ema_list.append(cur_ema)
+            rel_off_list.append((cache.offset + t) - cur_last_b)
+            mc_snaps.append(cur_mc_snap)
+            ema_snaps.append(cur_ema)
+            last_b_snaps.append(cur_last_b)
+
+        enc_used = enc[:, :actual_steps] if actual_steps < steps else enc
+        ema_all = mx.concatenate(ema_list, axis=1)
+        rel_offsets = mx.array([rel_off_list], dtype=mx.int32)
+        if use_comp:
+            n_dec_arr = self._mamba_state_arity * len(cache.dec_states)
+            dres = self._get_compiled_ext_dec(actual_steps)(
+                enc_used, ema_all, rel_offsets, *self._flatten_mamba_states(cache.dec_states)
+            )
+            dec_out = dres[0]
+            flat_dec_snaps = list(dres[1:])
+            dec_snaps = [
+                self._unflatten_mamba_states(flat_dec_snaps[t * n_dec_arr : (t + 1) * n_dec_arr])
+                for t in range(actual_steps)
+            ]
+        else:
+            residual = self.residual_proj(enc_used.astype(self.residual_proj.weight.dtype)).astype(enc_used.dtype)
+            dechunk_in = self.dechunker.apply_offset(ema_all.astype(enc_used.dtype), rel_offsets)
+            dec_out, dec_snaps = self.decoder.extend_with_snapshots(
+                residual + dechunk_in, cache.dec_states, offset=cache.offset
+            )
+
+        snaps = [
+            MLXStageCache(
+                enc_states=enc_snaps[t],
+                dec_states=dec_snaps[t],
+                prev_q=q_all[:, t : t + 1],
+                ema_state=ema_snaps[t],
+                main_cache=mc_snaps[t],
+                offset=cache.offset + t + 1,
+                last_boundary_offset=last_b_snaps[t],
+            )
+            for t in range(actual_steps)
+        ]
+        return dec_out, snaps
 
 
 class MLXTernaryHNetModel(nn.Module):
@@ -757,14 +1098,23 @@ class MLXTernaryHNetModel(nn.Module):
         self.backbone = MLXHNetStage(config, stage_idx=0, main_network=main_network)
         self.output_norm = nn.RMSNorm(config.byte_dim, eps=_TORCH_FLOAT32_EPS)
         self.output_head = nn.Linear(config.byte_dim, config.vocab_size, bias=False)
-        self.mtp_transforms = [
-            MLXBLTMTPTransform(config.byte_dim) for _ in range(config.mtp_depth)
-        ]
+        if config.mtp_depth > 0 and config.mtp_mode == "sequential":
+            self.mtp_transforms = []
+            self.mtp_drafter: MLXSequentialByteDrafter | None = MLXSequentialByteDrafter(
+                config.byte_dim, ffn_mult=config.mtp_drafter_ffn_mult
+            )
+        else:
+            self.mtp_transforms = [
+                MLXBLTMTPTransform(config.byte_dim) for _ in range(config.mtp_depth)
+            ]
+            self.mtp_drafter = None
         self._compiled_top_enc_route = None
         self._compiled_top_dec_head = None
+        self._compiled_top_fused = None
         self._compiled_ext_enc_route: dict[int, object] = {}
         self._compiled_ext_dec_head: dict[int, object] = {}
         self._compiled_decode = False
+        self._weights_pinned = False
 
     def enable_compiled_decode(self) -> None:
         """Enable compiled streaming decode for outer Mamba-3 stages and main network."""
@@ -773,6 +1123,7 @@ class MLXTernaryHNetModel(nn.Module):
         self._compiled_decode = self.config.mixer == "mamba3"
         self._compiled_top_enc_route = None
         self._compiled_top_dec_head = None
+        self._compiled_top_fused = None
         self._compiled_ext_enc_route = {}
         self._compiled_ext_dec_head = {}
         self.backbone.enable_compiled_decode()
@@ -785,6 +1136,7 @@ class MLXTernaryHNetModel(nn.Module):
     def _invalidate_compiled_decode(self) -> None:
         self._compiled_top_enc_route = None
         self._compiled_top_dec_head = None
+        self._compiled_top_fused = None
         self._compiled_ext_enc_route = {}
         self._compiled_ext_dec_head = {}
         self.backbone._invalidate_compiled_decode()
@@ -798,6 +1150,65 @@ class MLXTernaryHNetModel(nn.Module):
         for adapter in self.cold_engrams:
             max_n = max(max_n, adapter.max_size)
         self._history_len = max(max_n - 1, 0)
+
+    def attach_sequential_drafter(
+        self,
+        *,
+        mtp_depth: int = 6,
+        ffn_mult: float = 2.0,
+        freeze_base: bool = False,
+    ) -> MLXSequentialByteDrafter:
+        """Attach an EAGLE-3 / DeepSeek-V3 sequential byte drafter to this model.
+
+        Can be called on any trained BitLoom checkpoint (even one trained with
+        ``mtp_depth=0`` or legacy parallel ``mtp_transforms``) for fast post-hoc
+        EAGLE-3 distillation. When ``freeze_base=True``, freezes the entire base
+        model and leaves only ``self.mtp_drafter`` trainable.
+        """
+        if mtp_depth < 1:
+            raise ValueError(f"mtp_depth must be >= 1, got {mtp_depth}")
+        if self._compiled_decode:
+            self.disable_compiled_decode()
+        if self._weights_pinned:
+            self.clear_pinned_inference_weights()
+        target_dtype = self.output_head.weight.dtype
+        drafter = MLXSequentialByteDrafter(self.config.byte_dim, ffn_mult=ffn_mult)
+        drafter.set_dtype(target_dtype)
+        # Keep gate bias in float32 for clean small-step optimization
+        drafter.update_gate.bias = drafter.update_gate.bias.astype(mx.float32)
+        if freeze_base:
+            self.freeze(recurse=True)
+        self.mtp_transforms = []
+        self.mtp_drafter = drafter
+        object.__setattr__(self.config, "mtp_depth", int(mtp_depth))
+        object.__setattr__(self.config, "mtp_mode", "sequential")
+        object.__setattr__(self.config, "mtp_drafter_ffn_mult", float(ffn_mult))
+        if freeze_base:
+            self.mtp_drafter.unfreeze(recurse=True)
+        mx.eval(self.mtp_drafter.parameters())
+        self._invalidate_compiled_decode()
+        return drafter
+
+    def draft_mtp_greedy(
+        self,
+        dec_hidden: mx.array,
+        first_tokens: mx.array,
+        steps: int,
+    ) -> mx.array:
+        """Draft ``steps`` greedy future bytes shaped ``[*dec_hidden.shape[:-1], steps]``."""
+        if self.mtp_drafter is not None:
+            return self.mtp_drafter.draft_greedy(
+                dec_hidden,
+                first_tokens,
+                self.byte_embeddings,
+                self.output_head,
+                steps,
+            )
+        cols = [
+            mx.argmax(self.mtp_logits(dec_hidden, idx), axis=-1).astype(mx.int32)[..., None]
+            for idx in range(steps)
+        ]
+        return mx.concatenate(cols, axis=-1)
 
     def attach_cold_engram(self, adapter: MLXColdByteEngramAdapter) -> MLXColdByteEngramAdapter:
         """Attach a post-Stage-0 decoder cold Engram adapter and refresh history/decode caches."""
@@ -850,6 +1261,7 @@ class MLXTernaryHNetModel(nn.Module):
         if fn is None:
             stage0 = self.backbone
             router = stage0.router
+            has_core = self.core_engram is not None
 
             def _ext_enc(
                 tokens: mx.array,
@@ -869,6 +1281,9 @@ class MLXTernaryHNetModel(nn.Module):
                 flat_snaps: list[mx.array] = []
                 for snap in enc_snaps:
                     flat_snaps.extend(stage0._flatten_mamba_states(snap))
+                if has_core and self.core_engram is not None:
+                    bm_all = self.core_engram.byte_memory(self._hash_ids(tokens), history=byte_hist)
+                    return (enc, q_all, p_all, b_all, bm_all, *flat_snaps)
                 return (enc, q_all, p_all, b_all, *flat_snaps)
 
             if self._history_len > 0:
@@ -882,12 +1297,14 @@ class MLXTernaryHNetModel(nn.Module):
             self._compiled_ext_enc_route[steps] = fn
         return fn
 
-    def _get_compiled_ext_dec_head(self, steps: int):
-        fn = self._compiled_ext_dec_head.get(steps)
+    def _get_compiled_ext_dec_head(self, steps: int, *, with_mtp: bool = False):
+        key = (steps, bool(with_mtp and self.config.mtp_depth > 0))
+        fn = self._compiled_ext_dec_head.get(key)
         if fn is None:
             stage0 = self.backbone
             has_cold = bool(self.cold_engrams)
             has_hist = self._history_len > 0
+            include_mtp = key[1]
 
             def _ext_dec(
                 enc: mx.array,
@@ -911,6 +1328,13 @@ class MLXTernaryHNetModel(nn.Module):
                 flat_snaps: list[mx.array] = []
                 for snap in dec_snaps:
                     flat_snaps.extend(stage0._flatten_mamba_states(snap))
+                if include_mtp:
+                    ver_ids = mx.argmax(logits[0], axis=-1).astype(mx.int32)  # [S]
+                    drafts = self.draft_mtp_greedy(
+                        dec_hidden[0], ver_ids, self.config.mtp_depth
+                    )  # [S, K]
+                    ver_and_drafts = mx.concatenate([ver_ids[:, None], drafts], axis=1)  # [S, 1+K]
+                    return (ver_and_drafts, logits, dec_hidden, *flat_snaps)
                 return (logits, dec_hidden, *flat_snaps)
 
             if has_cold and has_hist:
@@ -925,7 +1349,7 @@ class MLXTernaryHNetModel(nn.Module):
                 fn = mx.compile(
                     lambda enc, ema, ro, *fd: _ext_dec(enc, ema, ro, None, None, *fd)
                 )
-            self._compiled_ext_dec_head[steps] = fn
+            self._compiled_ext_dec_head[key] = fn
         return fn
 
     def _get_compiled_top_enc_route(self):
@@ -949,10 +1373,10 @@ class MLXTernaryHNetModel(nn.Module):
                 if has_hist:
                     extras.append(self._advance_byte_history(byte_hist, token_step))
                 if has_core and self.core_engram is not None:
-                    byte_mem_t = self.core_engram.byte_memory(
-                        self._hash_ids(token_step), history=byte_hist
+                    cur_sum_out = self.core_engram.step_accumulate_memory(
+                        self._hash_ids(token_step), core_sum, history=byte_hist
                     )
-                    extras.append(core_sum + byte_mem_t if core_sum is not None else byte_mem_t)
+                    extras.append(cur_sum_out)
                 return (enc, p, b, next_q, *extras, *stage0._flatten_mamba_states(next_enc_states))
 
             if has_hist and has_core:
@@ -998,7 +1422,8 @@ class MLXTernaryHNetModel(nn.Module):
                     )
                 dec_hidden = self.output_norm(dec_out)
                 logits = self.output_head(dec_hidden)
-                return (logits, dec_hidden, *stage0._flatten_mamba_states(next_dec_states))
+                argmax_tok = mx.argmax(logits[:, -1:], axis=-1).astype(mx.int32)
+                return (argmax_tok, logits, dec_hidden, *stage0._flatten_mamba_states(next_dec_states))
 
             if has_cold and has_hist:
                 self._compiled_top_dec_head = mx.compile(
@@ -1013,6 +1438,86 @@ class MLXTernaryHNetModel(nn.Module):
                     lambda enc, ema, ro, *fd: _top_dec(enc, ema, ro, None, None, *fd)
                 )
         return self._compiled_top_dec_head
+
+    def _get_compiled_top_fused(self):
+        """Speculative single-sync Stage-0 graph: enc+route+dec+head assuming b == False.
+
+        On ~60% of bytes (no Stage-0 boundary), this completes the entire byte step
+        including greedy argmax in ONE Metal submission and ONE host sync. On the
+        remaining ~40%, the inner stages run and only ``_compiled_top_dec_head`` is
+        re-evaluated with the updated EMA state.
+        """
+        if self._compiled_top_fused is None:
+            stage0 = self.backbone
+            has_hist = self._history_len > 0
+            has_core = self.core_engram is not None
+            has_cold = bool(self.cold_engrams)
+            n_enc = stage0._mamba_state_arity * len(stage0.encoder.blocks)
+
+            def _top_fused(
+                token_step: mx.array,
+                byte_hist: mx.array | None,
+                core_sum: mx.array | None,
+                prev_q: mx.array,
+                ema_f32: mx.array,
+                rel_offset: mx.array,
+                *flat_states: mx.array,
+            ):
+                enc_states = stage0._unflatten_mamba_states(list(flat_states[:n_enc]))
+                dec_states = stage0._unflatten_mamba_states(list(flat_states[n_enc:]))
+                embeds = self.embed_bytes(token_step, None, history=byte_hist)
+                enc, next_enc_states = stage0.encoder.step(embeds, enc_states, offset=0)
+                p, b, _, next_q = stage0.router.step(enc, prev_q)
+                extras: list[mx.array] = []
+                if has_hist:
+                    extras.append(self._advance_byte_history(byte_hist, token_step))
+                if has_core and self.core_engram is not None:
+                    extras.append(
+                        self.core_engram.step_accumulate_memory(
+                            self._hash_ids(token_step), core_sum, history=byte_hist
+                        )
+                    )
+                residual = stage0.residual_proj(enc.astype(stage0.residual_proj.weight.dtype)).astype(enc.dtype)
+                dechunk_in = stage0.dechunker.apply_offset(ema_f32.astype(enc.dtype), rel_offset)
+                dec_in = residual + dechunk_in
+                dec_out, next_dec_states = stage0.decoder.step(dec_in, dec_states, offset=0)
+                if has_cold:
+                    dec_out = self.apply_cold_engrams(
+                        dec_out, token_step, history=byte_hist, record_stats=False
+                    )
+                dec_hidden = self.output_norm(dec_out)
+                logits = self.output_head(dec_hidden)
+                argmax_tok = mx.argmax(logits[:, -1:], axis=-1).astype(mx.int32)
+                flag_and_tok = mx.concatenate([b.astype(mx.int32), argmax_tok], axis=1)
+                return (
+                    flag_and_tok,
+                    logits,
+                    dec_hidden,
+                    enc,
+                    p,
+                    next_q,
+                    *extras,
+                    *stage0._flatten_mamba_states(next_enc_states),
+                    *stage0._flatten_mamba_states(next_dec_states),
+                )
+
+            if has_hist and has_core:
+                self._compiled_top_fused = mx.compile(
+                    lambda tok, bh, csum, pq, ema, ro, *fs: _top_fused(tok, bh, csum, pq, ema, ro, *fs)
+                )
+            elif has_hist:
+                self._compiled_top_fused = mx.compile(
+                    lambda tok, bh, pq, ema, ro, *fs: _top_fused(tok, bh, None, pq, ema, ro, *fs)
+                )
+            elif has_core:
+                self._compiled_top_fused = mx.compile(
+                    lambda tok, csum, pq, ema, ro, *fs: _top_fused(tok, None, csum, pq, ema, ro, *fs)
+                )
+            else:
+                self._compiled_top_fused = mx.compile(
+                    lambda tok, pq, ema, ro, *fs: _top_fused(tok, None, None, pq, ema, ro, *fs)
+                )
+        return self._compiled_top_fused
 
     def _safe_ids(self, input_ids: mx.array) -> mx.array:
         if self.config.pad_id >= 0:
@@ -1176,7 +1681,8 @@ class MLXTernaryHNetModel(nn.Module):
         cache: MLXStageCache,
         *,
         step_counts: list[int] | None = None,
-    ) -> tuple[mx.array, mx.array, MLXStageCache]:
+        return_greedy_id: bool = False,
+    ):
         stage0 = self.backbone
         has_hist = self._history_len > 0
         has_core = self.core_engram is not None
@@ -1185,60 +1691,81 @@ class MLXTernaryHNetModel(nn.Module):
             self._compiled_decode
             and stage0._compiled_decode
             and cache.prev_q is not None
+            and cache.ema_state is not None
             and (not has_core or cache.core_engram_sum is not None)
         ):
+            rel_off_no_b = _cached_offset_arr(
+                min(cache.offset - cache.last_boundary_offset, stage0.dechunker.max_offset - 1)
+            )
+            flat_enc = stage0._flatten_mamba_states(cache.enc_states)
+            flat_dec = stage0._flatten_mamba_states(cache.dec_states)
+            n_enc = len(flat_enc)
+            fused_fn = self._get_compiled_top_fused()
             if has_hist and has_core:
-                enc_res = self._get_compiled_top_enc_route()(
+                f_res = fused_fn(
                     token_step,
                     cache.byte_history,
                     cache.core_engram_sum,
                     cache.prev_q,
-                    *stage0._flatten_mamba_states(cache.enc_states),
+                    cache.ema_state,
+                    rel_off_no_b,
+                    *flat_enc,
+                    *flat_dec,
                 )
-                enc, p, b, next_q, next_byte_hist, cur_sum = (
-                    enc_res[0], enc_res[1], enc_res[2], enc_res[3], enc_res[4], enc_res[5]
-                )
-                next_enc_states = stage0._unflatten_mamba_states(list(enc_res[6:]))
+                flag_and_tok, logits, dec_hidden, enc, p, next_q = f_res[0], f_res[1], f_res[2], f_res[3], f_res[4], f_res[5]
+                next_byte_hist, cur_sum = f_res[6], f_res[7]
+                state_base = 8
             elif has_hist:
-                enc_res = self._get_compiled_top_enc_route()(
+                f_res = fused_fn(
                     token_step,
                     cache.byte_history,
                     cache.prev_q,
-                    *stage0._flatten_mamba_states(cache.enc_states),
+                    cache.ema_state,
+                    rel_off_no_b,
+                    *flat_enc,
+                    *flat_dec,
                 )
-                enc, p, b, next_q, next_byte_hist = (
-                    enc_res[0], enc_res[1], enc_res[2], enc_res[3], enc_res[4]
-                )
-                cur_sum = None
-                next_enc_states = stage0._unflatten_mamba_states(list(enc_res[5:]))
+                flag_and_tok, logits, dec_hidden, enc, p, next_q = f_res[0], f_res[1], f_res[2], f_res[3], f_res[4], f_res[5]
+                next_byte_hist, cur_sum = f_res[6], None
+                state_base = 7
             elif has_core:
-                enc_res = self._get_compiled_top_enc_route()(
+                f_res = fused_fn(
                     token_step,
                     cache.core_engram_sum,
                     cache.prev_q,
-                    *stage0._flatten_mamba_states(cache.enc_states),
+                    cache.ema_state,
+                    rel_off_no_b,
+                    *flat_enc,
+                    *flat_dec,
                 )
-                enc, p, b, next_q, cur_sum = (
-                    enc_res[0], enc_res[1], enc_res[2], enc_res[3], enc_res[4]
-                )
-                next_byte_hist = None
-                next_enc_states = stage0._unflatten_mamba_states(list(enc_res[5:]))
+                flag_and_tok, logits, dec_hidden, enc, p, next_q = f_res[0], f_res[1], f_res[2], f_res[3], f_res[4], f_res[5]
+                next_byte_hist, cur_sum = None, f_res[6]
+                state_base = 7
             else:
-                enc_res = self._get_compiled_top_enc_route()(
+                f_res = fused_fn(
                     token_step,
                     cache.prev_q,
-                    *stage0._flatten_mamba_states(cache.enc_states),
+                    cache.ema_state,
+                    rel_off_no_b,
+                    *flat_enc,
+                    *flat_dec,
                 )
-                enc, p, b, next_q = enc_res[0], enc_res[1], enc_res[2], enc_res[3]
+                flag_and_tok, logits, dec_hidden, enc, p, next_q = f_res[0], f_res[1], f_res[2], f_res[3], f_res[4], f_res[5]
                 next_byte_hist, cur_sum = None, None
-                next_enc_states = stage0._unflatten_mamba_states(list(enc_res[4:]))
+                state_base = 6
+
+            next_enc_states = stage0._unflatten_mamba_states(list(f_res[state_base : state_base + n_enc]))
+            next_dec_states = stage0._unflatten_mamba_states(list(f_res[state_base + n_enc :]))
 
             cur_cnt = cache.core_engram_cnt + 1 if has_core else 0
             engram_state = {"conv_hist": cache.core_engram_conv, "fired": False} if has_core else None
             next_main_cache = cache.main_cache
             next_ema = cache.ema_state
             next_last_boundary_offset = cache.last_boundary_offset
-            if bool(b[0, 0].item()):
+
+            # Single host sync reads BOTH boundary decision and speculative greedy token!
+            b_flag, greedy_tok_id = flag_and_tok[0].tolist()
+            if b_flag:
                 if step_counts is not None:
                     step_counts[stage0.stage_idx] += 1
                 prev_span_val = cache.offset - cache.last_boundary_offset
@@ -1282,31 +1809,33 @@ class MLXTernaryHNetModel(nn.Module):
                 inner_out = stage0._unpad_from_inner(inner_out)
                 next_ema = stage0.dechunker.step(inner_out, p, cache.ema_state)
 
-            assert next_ema is not None
-            rel_off_arr = mx.array([[cache.offset - next_last_boundary_offset]], dtype=mx.int32)
-            if self.cold_engrams and has_hist:
-                dec_res = self._get_compiled_top_dec_head()(
-                    enc,
-                    next_ema,
-                    rel_off_arr,
-                    token_step,
-                    cache.byte_history,
-                    *stage0._flatten_mamba_states(cache.dec_states),
-                )
-            elif self.cold_engrams:
-                dec_res = self._get_compiled_top_dec_head()(
-                    enc,
-                    next_ema,
-                    rel_off_arr,
-                    token_step,
-                    *stage0._flatten_mamba_states(cache.dec_states),
-                )
-            else:
-                dec_res = self._get_compiled_top_dec_head()(
-                    enc, next_ema, rel_off_arr, *stage0._flatten_mamba_states(cache.dec_states)
-                )
-            logits, dec_hidden = dec_res[0], dec_res[1]
-            next_dec_states = stage0._unflatten_mamba_states(list(dec_res[2:]))
+                rel_off_arr = _cached_offset_arr(0)
+                if self.cold_engrams and has_hist:
+                    dec_res = self._get_compiled_top_dec_head()(
+                        enc,
+                        next_ema,
+                        rel_off_arr,
+                        token_step,
+                        cache.byte_history,
+                        *flat_dec,
+                    )
+                elif self.cold_engrams:
+                    dec_res = self._get_compiled_top_dec_head()(
+                        enc,
+                        next_ema,
+                        rel_off_arr,
+                        token_step,
+                        *flat_dec,
+                    )
+                else:
+                    dec_res = self._get_compiled_top_dec_head()(
+                        enc, next_ema, rel_off_arr, *flat_dec
+                    )
+                argmax_arr, logits, dec_hidden = dec_res[0], dec_res[1], dec_res[2]
+                next_dec_states = stage0._unflatten_mamba_states(list(dec_res[3:]))
+                if return_greedy_id:
+                    greedy_tok_id = int(argmax_arr[0, 0].item())
+
             if has_core and engram_state is not None:
                 if engram_state["fired"]:
                     next_sum = mx.zeros_like(cur_sum)
@@ -1330,6 +1859,8 @@ class MLXTernaryHNetModel(nn.Module):
                 core_engram_cnt=next_cnt,
                 core_engram_conv=next_conv_out,
             )
+            if return_greedy_id:
+                return logits, dec_hidden, next_cache, int(greedy_tok_id)
             return logits, dec_hidden, next_cache
 
         next_byte_hist = self._advance_byte_history(cache.byte_history, token_step)
@@ -1366,6 +1897,9 @@ class MLXTernaryHNetModel(nn.Module):
         hidden = self.apply_cold_engrams(hidden, token_step, history=cache.byte_history)
         dec_hidden = self.output_norm(hidden)
         logits = self.output_head(dec_hidden)
+        if return_greedy_id:
+            greedy_tok_id = int(mx.argmax(logits[:, -1:], axis=-1)[0, 0].item())
+            return logits, dec_hidden, next_cache, greedy_tok_id
         return logits, dec_hidden, next_cache
 
     def extend_with_hidden(
@@ -1374,13 +1908,19 @@ class MLXTernaryHNetModel(nn.Module):
         cache: MLXStageCache,
         *,
         step_counts: list[int] | None = None,
-    ) -> tuple[mx.array, mx.array, list[MLXStageCache]]:
+        stop_before_draft_core: bool = False,
+        return_verify_and_drafts: bool = False,
+    ):
         """Verify ``S`` candidate bytes in one batched outer pass with per-byte rollback snapshots.
 
-        Runs outer Mamba-2 encoder, router, residual projection, decoder, and
+        Runs outer Mamba-3 encoder, router, residual projection, decoder, and
         output head as batched GEMMs over all ``S`` bytes with only ONE host sync
         for boundary decisions, invoking ``main_network`` only on bytes that cross
         a chunk boundary.
+
+        When ``stop_before_draft_core=True``, unverified draft positions ``t >= 1``
+        truncate before triggering an expensive innermost core step so rejected
+        drafts never waste core compute while preserving exact greedy output.
         """
         steps = tokens.shape[1]
         stage0 = self.backbone
@@ -1401,7 +1941,12 @@ class MLXTernaryHNetModel(nn.Module):
                     *stage0._flatten_mamba_states(cache.enc_states),
                 )
             enc, q_all, p_all, b_all = res[0], res[1], res[2], res[3]
-            flat_snaps = list(res[4:])
+            if self.core_engram is not None:
+                byte_mem_all = res[4]
+                flat_snaps = list(res[5:])
+            else:
+                byte_mem_all = None
+                flat_snaps = list(res[4:])
             enc_snaps = [
                 stage0._unflatten_mamba_states(flat_snaps[t * n_enc_arr : (t + 1) * n_enc_arr])
                 for t in range(steps)
@@ -1425,21 +1970,116 @@ class MLXTernaryHNetModel(nn.Module):
                 cos_all = mx.sum(prev_qs * k_all, axis=-1)
                 p_all = router.prob_from_cos(cos_all)
             b_all = p_all >= 0.5
+            byte_mem_all = (
+                self.core_engram.byte_memory(self._hash_ids(tokens), history=cache.byte_history)
+                if self.core_engram is not None
+                else None
+            )
         mx.eval(b_all)
         b_list = b_all[0].tolist()
+        sel_idx = [t for t, fired in enumerate(b_list) if fired]
 
-        byte_mem_all = (
-            self.core_engram.byte_memory(self._hash_ids(tokens), history=cache.byte_history)
-            if self.core_engram is not None
-            else None
-        )
+        # Precompute per-byte Core-Engram prefix sums so batched inner stages
+        # share exact span pools and snapshots without mutating caller cache.
+        core_engram_ctx: dict | None = None
+        prefix_sums: list[mx.array] = []
+        prefix_cnts: list[int] = []
+        if self.core_engram is not None and byte_mem_all is not None:
+            run_sum = cache.core_engram_sum
+            run_cnt = cache.core_engram_cnt
+            for t in range(steps):
+                bm_t = byte_mem_all[:, t : t + 1, :]
+                run_sum = bm_t if run_sum is None else (run_sum + bm_t)
+                run_cnt = run_cnt + 1
+                prefix_sums.append(run_sum)
+                prefix_cnts.append(run_cnt)
+            core_engram_ctx = {
+                "prefix_sums": prefix_sums,
+                "prefix_cnts": prefix_cnts,
+                "last_fired_b": -1,
+                "cur_conv": cache.core_engram_conv,
+                "fired_at": {},
+            }
+
+        actual_steps = steps
+        inner_outs_by_t: dict[int, mx.array] = {}
+        inner_caches_by_t: dict[int, object] = {}
+
+        if sel_idx:
+            if isinstance(stage0.main_network, MLXHNetStage):
+                sel_mx = mx.array(sel_idx, dtype=mx.int32)
+                inner_in = stage0._pad_to_inner(mx.take(enc, sel_mx, axis=1))
+                inner_stop_idx = None
+                if stop_before_draft_core:
+                    for k, t in enumerate(sel_idx):
+                        if t >= 1:
+                            inner_stop_idx = k
+                            break
+                inner_out_all, inner_snaps = stage0.main_network.extend_with_snapshots(
+                    inner_in,
+                    cache.main_cache,
+                    step_counts=step_counts,
+                    core_engram=self.core_engram,
+                    core_engram_ctx=core_engram_ctx,
+                    byte_indices=sel_idx,
+                    stop_before_core_from_idx=inner_stop_idx,
+                )
+                inner_actual = len(inner_snaps)
+                if inner_actual < len(sel_idx):
+                    actual_steps = sel_idx[inner_actual]
+                if inner_actual > 0 and inner_out_all is not None:
+                    inner_unpad = stage0._unpad_from_inner(inner_out_all)
+                    for k in range(inner_actual):
+                        t = sel_idx[k]
+                        inner_outs_by_t[t] = inner_unpad[:, k : k + 1]
+                        inner_caches_by_t[t] = inner_snaps[k]
+                        if step_counts is not None:
+                            step_counts[stage0.stage_idx] += 1
+            else:
+                cur_mc = cache.main_cache
+                cur_last_b_core = cache.last_boundary_offset
+                for t in sel_idx:
+                    if stop_before_draft_core and t >= 1:
+                        actual_steps = t
+                        break
+                    if step_counts is not None:
+                        step_counts[stage0.stage_idx] += 1
+                    prev_span_val = (cache.offset + t) - cur_last_b_core
+                    cur_last_b_core = cache.offset + t
+                    branch_mc = _clone_main_cache(cur_mc)
+                    inner_in = stage0._pad_to_inner(enc[:, t : t + 1])
+                    p_t = p_all[:, t : t + 1]
+                    if self.core_engram is not None and core_engram_ctx is not None:
+                        last_f = core_engram_ctx["last_fired_b"]
+                        if last_f < 0:
+                            span_sum = core_engram_ctx["prefix_sums"][t]
+                            span_cnt = core_engram_ctx["prefix_cnts"][t]
+                        else:
+                            span_sum = core_engram_ctx["prefix_sums"][t] - core_engram_ctx["prefix_sums"][last_f]
+                            span_cnt = t - last_f
+                        pending_mem = span_sum / float(max(span_cnt, 1))
+                        inner_in, next_conv = self.core_engram.step(
+                            inner_in, pending_mem, core_engram_ctx["cur_conv"]
+                        )
+                        core_engram_ctx["last_fired_b"] = t
+                        core_engram_ctx["cur_conv"] = next_conv
+                        core_engram_ctx["fired_at"][t] = next_conv
+                    if getattr(stage0.main_network, "accepts_chunk_meta", False):
+                        prev_spans = _cached_offset_arr(prev_span_val)
+                        inner_out, cur_mc = stage0.main_network.step(
+                            inner_in, branch_mc, chunk_probs=p_t, prev_spans=prev_spans
+                        )
+                    else:
+                        inner_out, cur_mc = stage0.main_network.step(inner_in, branch_mc)
+                    if step_counts is not None:
+                        step_counts[-1] += 1
+                    inner_outs_by_t[t] = stage0._unpad_from_inner(inner_out)
+                    inner_caches_by_t[t] = cur_mc
+
         cur_main_cache = cache.main_cache
         cur_ema = cache.ema_state
         cur_last_b = cache.last_boundary_offset
         cur_byte_hist = cache.byte_history
-        cur_sum = cache.core_engram_sum
-        cur_cnt = cache.core_engram_cnt
-        cur_conv = cache.core_engram_conv
         ema_list: list[mx.array] = []
         rel_off_list: list[int] = []
         main_cache_snaps: list = []
@@ -1448,67 +2088,30 @@ class MLXTernaryHNetModel(nn.Module):
         byte_hist_snaps: list[mx.array | None] = []
         engram_snaps: list[tuple[mx.array | None, int, mx.array | None]] = []
 
-        for t in range(steps):
+        last_fired_seen = -1
+        last_conv_seen = cache.core_engram_conv
+        zero_sum_ref = mx.zeros_like(prefix_sums[0]) if prefix_sums else None
+        for t in range(actual_steps):
             cur_byte_hist = self._advance_byte_history(cur_byte_hist, tokens[:, t : t + 1])
-            pending_mem = None
-            engram_state: dict | None = None
-            if self.core_engram is not None and byte_mem_all is not None:
-                bm_t = byte_mem_all[:, t : t + 1, :]
-                cur_sum = bm_t if cur_sum is None else (cur_sum + bm_t)
-                cur_cnt = cur_cnt + 1
-                pending_mem = cur_sum / float(cur_cnt)
-                engram_state = {"conv_hist": cur_conv, "fired": False}
-
-            if b_list[t]:
-                if step_counts is not None:
-                    step_counts[stage0.stage_idx] += 1
-                prev_span_val = (cache.offset + t) - cur_last_b
+            if t in inner_outs_by_t:
                 cur_last_b = cache.offset + t
-                branch_main = _clone_main_cache(cur_main_cache)
-                inner_in = stage0._pad_to_inner(enc[:, t : t + 1])
-                p_t = p_all[:, t : t + 1]
-                if isinstance(stage0.main_network, MLXHNetStage):
-                    inner_out, cur_main_cache = stage0.main_network.step(
-                        inner_in,
-                        branch_main,
-                        step_counts=step_counts,
-                        core_engram=self.core_engram,
-                        core_pending_mem=pending_mem,
-                        core_engram_state=engram_state,
-                    )
-                else:
-                    if (
-                        self.core_engram is not None
-                        and pending_mem is not None
-                        and engram_state is not None
-                    ):
-                        inner_in, next_conv = self.core_engram.step(
-                            inner_in, pending_mem, engram_state["conv_hist"]
-                        )
-                        engram_state["conv_hist"] = next_conv
-                        engram_state["fired"] = True
-                    if getattr(stage0.main_network, "accepts_chunk_meta", False):
-                        prev_spans = mx.array([[prev_span_val]], dtype=mx.int32)
-                        inner_out, cur_main_cache = stage0.main_network.step(
-                            inner_in,
-                            branch_main,
-                            chunk_probs=p_t,
-                            prev_spans=prev_spans,
-                        )
-                        if step_counts is not None:
-                            step_counts[-1] += 1
-                    else:
-                        inner_out, cur_main_cache = stage0.main_network.step(inner_in, branch_main)
-                        if step_counts is not None:
-                            step_counts[-1] += 1
-                inner_out = stage0._unpad_from_inner(inner_out)
-                cur_ema = stage0.dechunker.step(inner_out, p_t, cur_ema)
+                cur_main_cache = inner_caches_by_t[t]
+                cur_ema = stage0.dechunker.step(inner_outs_by_t[t], p_all[:, t : t + 1], cur_ema)
 
-            if self.core_engram is not None and engram_state is not None:
-                if engram_state["fired"]:
-                    cur_sum = mx.zeros_like(cur_sum)
-                    cur_cnt = 0
-                cur_conv = engram_state["conv_hist"]
+            if core_engram_ctx is not None:
+                if t in core_engram_ctx["fired_at"]:
+                    last_fired_seen = t
+                    last_conv_seen = core_engram_ctx["fired_at"][t]
+                if last_fired_seen < 0:
+                    snap_sum, snap_cnt = prefix_sums[t], prefix_cnts[t]
+                elif last_fired_seen == t:
+                    snap_sum, snap_cnt = zero_sum_ref, 0
+                else:
+                    snap_sum = prefix_sums[t] - prefix_sums[last_fired_seen]
+                    snap_cnt = t - last_fired_seen
+                engram_snaps.append((snap_sum, snap_cnt, last_conv_seen))
+            else:
+                engram_snaps.append((None, 0, None))
 
             assert cur_ema is not None
             ema_list.append(cur_ema)
@@ -1517,47 +2120,61 @@ class MLXTernaryHNetModel(nn.Module):
             ema_snaps.append(cur_ema)
             last_b_snaps.append(cur_last_b)
             byte_hist_snaps.append(cur_byte_hist)
-            engram_snaps.append((cur_sum, cur_cnt, cur_conv))
 
+        enc_used = enc[:, :actual_steps] if actual_steps < steps else enc
+        tokens_used = tokens[:, :actual_steps] if actual_steps < steps else tokens
         ema_all = mx.concatenate(ema_list, axis=1)
         rel_offsets = mx.array([rel_off_list], dtype=mx.int32)
+        ver_and_drafts = None
         if use_comp:
             n_dec_arr = stage0._mamba_state_arity * len(cache.dec_states)
+            want_mtp = bool(return_verify_and_drafts and self.config.mtp_depth > 0)
+            dec_fn = self._get_compiled_ext_dec_head(actual_steps, with_mtp=want_mtp)
             if self.cold_engrams and self._history_len > 0:
-                dres = self._get_compiled_ext_dec_head(steps)(
-                    enc,
+                dres = dec_fn(
+                    enc_used,
                     ema_all,
                     rel_offsets,
-                    tokens,
+                    tokens_used,
                     cache.byte_history,
                     *stage0._flatten_mamba_states(cache.dec_states),
                 )
             elif self.cold_engrams:
-                dres = self._get_compiled_ext_dec_head(steps)(
-                    enc,
+                dres = dec_fn(
+                    enc_used,
                     ema_all,
                     rel_offsets,
-                    tokens,
+                    tokens_used,
                     *stage0._flatten_mamba_states(cache.dec_states),
                 )
             else:
-                dres = self._get_compiled_ext_dec_head(steps)(
-                    enc, ema_all, rel_offsets, *stage0._flatten_mamba_states(cache.dec_states)
+                dres = dec_fn(
+                    enc_used, ema_all, rel_offsets, *stage0._flatten_mamba_states(cache.dec_states)
                 )
-            logits, dec_hidden = dres[0], dres[1]
-            flat_dec_snaps = list(dres[2:])
+            if want_mtp:
+                ver_and_drafts, logits, dec_hidden = dres[0], dres[1], dres[2]
+                flat_dec_snaps = list(dres[3:])
+            else:
+                logits, dec_hidden = dres[0], dres[1]
+                flat_dec_snaps = list(dres[2:])
             dec_snaps = [
                 stage0._unflatten_mamba_states(flat_dec_snaps[t * n_dec_arr : (t + 1) * n_dec_arr])
-                for t in range(steps)
+                for t in range(actual_steps)
             ]
         else:
-            residual = stage0.residual_proj(enc.astype(stage0.residual_proj.weight.dtype)).astype(enc.dtype)
-            dechunk_in = stage0.dechunker.apply_offset(ema_all.astype(enc.dtype), rel_offsets)
+            residual = stage0.residual_proj(enc_used.astype(stage0.residual_proj.weight.dtype)).astype(enc_used.dtype)
+            dechunk_in = stage0.dechunker.apply_offset(ema_all.astype(enc_used.dtype), rel_offsets)
             dec_in = residual + dechunk_in
             dec_out, dec_snaps = stage0.decoder.extend_with_snapshots(dec_in, cache.dec_states, offset=cache.offset)
-            dec_out = self.apply_cold_engrams(dec_out, tokens, history=cache.byte_history)
+            dec_out = self.apply_cold_engrams(dec_out, tokens_used, history=cache.byte_history)
             dec_hidden = self.output_norm(dec_out)
             logits = self.output_head(dec_hidden)
+            if return_verify_and_drafts and self.config.mtp_depth > 0:
+                ver_ids = mx.argmax(logits[0], axis=-1).astype(mx.int32)
+                drafts = self.draft_mtp_greedy(
+                    dec_hidden[0], ver_ids, self.config.mtp_depth
+                )
+                ver_and_drafts = mx.concatenate([ver_ids[:, None], drafts], axis=1)
 
         cache_snaps = [
             MLXStageCache(
@@ -1573,8 +2190,10 @@ class MLXTernaryHNetModel(nn.Module):
                 core_engram_cnt=engram_snaps[t][1],
                 core_engram_conv=engram_snaps[t][2],
             )
-            for t in range(steps)
+            for t in range(actual_steps)
         ]
+        if return_verify_and_drafts:
+            return logits, dec_hidden, cache_snaps, ver_and_drafts
         return logits, dec_hidden, cache_snaps
 
     def step(
@@ -1595,14 +2214,21 @@ class MLXTernaryHNetModel(nn.Module):
             node = node.main_network
         return node
 
-    def pin_inference_weights(self, *, prefer_packed: bool = False) -> None:
+    def pin_inference_weights(
+        self,
+        *,
+        prefer_packed: bool = False,
+        prefer_packed_inner: bool | None = None,
+    ) -> None:
         """Materialize ternarized weights once for fast autoregressive generation.
 
-        ``prefer_packed=True`` packs outer Mamba-2 projections to 2-bit ternary
-        (7.1x smaller footprint via ``ternary_fused_linear_m1`` / ``quantized_matmul``);
-        default ``False`` keeps pinned compute-dtype weights which fuse faster
-        inside ``mx.compile`` at small outer widths (``dim <= 512``).
+        ``prefer_packed`` controls the outer Mamba-3 H-Net stages (default ``False``
+        keeps compute-dtype weights which fuse faster at small widths ``dim <= 512``).
+        ``prefer_packed_inner`` controls the heavy inner BitNet core (defaults to
+        ``prefer_packed`` for backwards compatibility; set ``True`` to combine fast
+        FP outer stages with 2-bit packed inner core).
         """
+        inner_packed = prefer_packed if prefer_packed_inner is None else bool(prefer_packed_inner)
         to_eval: list[mx.array] = []
         for _, module in self.named_modules():
             if isinstance(module, MLXHBitLinear):
@@ -1616,9 +2242,10 @@ class MLXTernaryHNetModel(nn.Module):
         inner = self.inner_main_network
         if hasattr(inner, "pin_inference_weights"):
             try:
-                inner.pin_inference_weights(prefer_packed=prefer_packed)
+                inner.pin_inference_weights(prefer_packed=inner_packed)
             except TypeError:
                 inner.pin_inference_weights()
+        self._weights_pinned = True
         self._invalidate_compiled_decode()
 
     def clear_pinned_inference_weights(self) -> None:
@@ -1628,4 +2255,5 @@ class MLXTernaryHNetModel(nn.Module):
         inner = self.inner_main_network
         if hasattr(inner, "clear_pinned_inference_weights"):
             inner.clear_pinned_inference_weights()
+        self._weights_pinned = False
         self._invalidate_compiled_decode()

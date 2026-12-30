@@ -160,7 +160,7 @@ _PATH_DECODE = mx.fast.metal_kernel(
     input_names=[
         "qkv", "projected", "history", "conv_w", "x_norm", "head_w", "head_small",
         "q_prev", "k_prev", "v_prev", "w_prev", "beta_prev", "lf_prev", "t_prev",
-        "memory_m", "memory_z", "memory_initialized", "params",
+        "memory_m", "memory_z", "memory_initialized", "params", "key_gate",
     ],
     output_names=["y", "t_new", "q_cat", "k_cat", "v_cat", "w_cat", "beta_cat", "lf_cat", "hist_new"],
     source=r"""
@@ -314,10 +314,10 @@ _PATH_DECODE = mx.fast.metal_kernel(
             for (uint t = 0; t < DPL; ++t) {
                 uint idx = h * D + lane + 32 * t;
                 float c = float(projected[b * HD + idx]) * float(cw[idx * 3 + 2]);
-                if (n_hist >= 1) {
+                if (!POINTWISE && n_hist >= 1) {
                     c += float(history[(b * n_hist + n_hist - 1) * HD + idx]) * float(cw[idx * 3 + 1]);
                 }
-                if (n_hist >= 2) {
+                if (!POINTWISE && n_hist >= 2) {
                     c += float(history[(b * n_hist + n_hist - 2) * HD + idx]) * float(cw[idx * 3]);
                 }
                 cs[t] = c / (1.0f + exp(-c));
@@ -365,6 +365,11 @@ _PATH_DECODE = mx.fast.metal_kernel(
         }
         float beta_new = 2.0f / (1.0f + exp(-bd));
         float lf_new = min(fd, 0.0f) - log1p(exp(-abs(fd)));
+        if (GATED) {
+            float g_step = key_gate[b * L + Lp];
+            beta_new *= g_step;
+            lf_new *= g_step;
+        }
         if (tid == 0) {
             beta_cat[(b * L + Lp) * H + h] = beta_new;
             lf_cat[(b * L + Lp) * H + h] = lf_new;
@@ -483,6 +488,10 @@ _PATH_DECODE = mx.fast.metal_kernel(
             float m_max = -INFINITY;
             for (uint j = lane; j < L; j += 32) {
                 float logit = (qk[j] - corr[j]) * scale + pf[Lp] - pf[j];
+                if (GATED && j < Lp) {
+                    float kg = key_gate[b * L + j];
+                    logit += (kg > 0.0f) ? log(max(kg, 1e-6f)) : -1e4f;
+                }
                 qk[j] = logit;
                 m_max = max(m_max, logit);
             }
@@ -547,13 +556,24 @@ def _compiled_path_step(
     hist_dtype,
     favor: bool,
     grouped: bool = False,
+    pointwise: bool = False,
+    gated: bool = False,
 ):
     cache_shape = (batch, heads, length, dim)
 
     def dispatch(*inputs):
         return _PATH_DECODE(
             inputs=list(inputs),
-            template=[("T", dtype), ("D", dim), ("H", heads), ("LMAX", lmax), ("FAVOR", favor), ("GROUPED", grouped)],
+            template=[
+                ("T", dtype),
+                ("D", dim),
+                ("H", heads),
+                ("LMAX", lmax),
+                ("FAVOR", favor),
+                ("GROUPED", grouped),
+                ("POINTWISE", pointwise),
+                ("GATED", gated),
+            ],
             grid=(256 * batch * heads, 1, 1),
             threadgroup=(256, 1, 1),
             output_shapes=[
@@ -601,6 +621,8 @@ def path_decode_step_m1(
     norm_eps: float,
     chunk_width: int,
     favor: bool,
+    pointwise: bool = False,
+    key_gate: mx.array | None = None,
 ) -> tuple[mx.array, ...]:
     """One PaTH decode step from the raw projections of one token.
 
@@ -610,6 +632,10 @@ def path_decode_step_m1(
     to start one, ``t_prev`` its running T. ``memory`` is (M, z, initialized);
     ``weights`` is (conv (H*D,3), head_w, head_small) from pack_path_head_weights;
     stacked over B layers (leading axis) it is grouped: batch row b runs layer b.
+    ``pointwise=True`` disables cross-token causal conv lags (used by MoD-Loop
+    identity PaTH gating). ``key_gate`` (B,L) fp32 scales ``beta``/``log_forget``
+    at the new token by ``key_gate[:, -1]`` and biases off-diagonal logits by
+    ``log(max(key_gate[:, j], 1e-6))`` (or ``-1e4`` when ``<= 0``).
 
     Returns (context with the gated Infini memory read, T, q, k, v, w, beta,
     log_forget, history): the grown caches and the new path history.
@@ -618,7 +644,7 @@ def path_decode_step_m1(
     hidden = projected.shape[-1]
     dim = hidden // heads
     length = 1 if prev is None else prev[1].shape[2] + 1
-    n_hist = 0 if history is None else history.shape[1]
+    n_hist = 0 if (pointwise or history is None) else history.shape[1]
     if dim not in (32, 64, 128, 256) or dim * heads != hidden:
         raise ValueError("path_decode_step_m1 requires head_dim in {32, 64, 128, 256}")
     if length > chunk_width or chunk_width > PATH_DECODE_MAX_WIDTH:
@@ -630,15 +656,18 @@ def path_decode_step_m1(
     grouped = weights[0].ndim == 3
     if grouped and weights[0].shape[0] != batch:
         raise ValueError("grouped weights need one layer per batch row")
+    gated = key_gate is not None
     kernel = _compiled_path_step(
-        batch, heads, length, dim, n_hist, chunk_width, qkv.dtype, projected.dtype, favor, grouped
+        batch, heads, length, dim, n_hist, chunk_width, qkv.dtype, projected.dtype,
+        favor, grouped, pointwise, gated,
     )
-    # Unread slots (no open chunk, no history) still need an array.
+    # Unread slots (no open chunk, no history, no key_gate) still need an array.
     prev = (qkv,) * 6 if prev is None else prev
+    kg_arr = key_gate.astype(mx.float32).reshape(batch, length) if gated else _step_params(length, n_hist, norm_eps)
     return tuple(kernel(
         qkv.reshape(batch, 3 * hidden),
         projected.reshape(batch, hidden),
-        projected if history is None else history,
+        projected if (pointwise or history is None) else history,
         weights[0],
         x_norm.reshape(batch, hidden),
         weights[1],
@@ -647,4 +676,5 @@ def path_decode_step_m1(
         qkv if t_prev is None else t_prev,
         *memory,
         _step_params(length, n_hist, norm_eps),
+        kg_arr,
     ))

@@ -85,6 +85,7 @@ class HNetCMUD(CMUD):
             or path.endswith(".dechunker.offset_scale")
             or path.endswith(".dechunker.offset_shift")
             or path.startswith("cold_engrams.")
+            or path.startswith("mtp_drafter.")
         ):
             return False
         return CMUD._is_mud_parameter(path, parameter)
@@ -341,7 +342,17 @@ class MLXHNetTrainer:
                 total = total + self.config.mod_ratio_loss_weight * output.mod_ratio_loss
 
             mtp_loss = mx.array(0.0, dtype=mx.float32)
-            if mtp_index is not None and self.config.mtp_loss_coef > 0.0:
+            if self.model.mtp_drafter is not None and self.model.config.mtp_depth > 0 and self.config.mtp_loss_coef > 0.0:
+                mtp_loss = self.model.mtp_drafter.rollout_loss(
+                    output.decoder_hidden,
+                    labels,
+                    loss_mask,
+                    self.model.byte_embeddings,
+                    self.model.output_head,
+                    steps=self.model.config.mtp_depth,
+                )
+                total = total + self.config.mtp_loss_coef * mtp_loss
+            elif mtp_index is not None and self.config.mtp_loss_coef > 0.0:
                 m_labels, m_mask = shifted_mtp_labels(labels, loss_mask, mtp_index)
                 m_logits = self.model.mtp_logits(output.decoder_hidden, mtp_index)
                 mtp_loss = masked_mean(
@@ -1155,6 +1166,8 @@ def load_hnet_model(directory: str | Path, *, dtype=mx.bfloat16) -> MLXTernaryHN
     raw_cfg.setdefault("byte_ngram_embeddings", False)
     raw_cfg.setdefault("core_engram", False)
     raw_cfg.setdefault("stage_capacity_factors", None)
+    raw_cfg.setdefault("mtp_mode", "parallel")
+    raw_cfg.setdefault("mtp_drafter_ffn_mult", 2.0)
     for key in (
         "stage_dims",
         "encoder_layers",

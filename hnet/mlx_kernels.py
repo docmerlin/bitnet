@@ -1072,3 +1072,175 @@ def _mamba3_step(proj, *args):
 
 mamba3_step = mx.compile(_mamba3_step)
 mamba3_extend_snapshots = mx.compile(_mamba3_extend)
+
+
+# ---------------------------------------------------------------------------
+# Fused M=1 rolling byte n-gram hash + embedding lookup kernels (inference)
+# ---------------------------------------------------------------------------
+
+_NGRAM_HEADER = r"""
+inline ulong mod_mersenne31(ulong x) {
+    x = (x & 0x7fffffffULL) + (x >> 31);
+    x = (x & 0x7fffffffULL) + (x >> 31);
+    return (x >= 0x7fffffffULL) ? (x - 0x7fffffffULL) : x;
+}
+"""
+
+_NGRAM_EMBED_SUM_M1 = mx.fast.metal_kernel(
+    name="bitloom_ngram_embed_sum_m1",
+    input_names=["tok", "hist", "table", "sizes"],
+    output_names=["out"],
+    header=_NGRAM_HEADER,
+    source=r"""
+    uint d = thread_position_in_grid.x;
+    uint b = thread_position_in_grid.y;
+    if (d >= D) return;
+    ulong running = 0ULL;
+    ulong power = 1ULL;
+    bool all_real = true;
+    uint slot = 0;
+    T acc = T(0);
+    for (uint lag = 0; lag < M; ++lag) {
+        int v = (lag == 0) ? tok[b] : ((lag <= H) ? hist[b * H + (H - lag)] : -1);
+        bool ok = v >= 0;
+        all_real = all_real && ok;
+        if (ok) {
+            running = mod_mersenne31(running + ulong(uint(v)) * power);
+        }
+        power = mod_mersenne31(power * 1000003ULL);
+        if (slot < S && (lag + 1) == uint(sizes[slot])) {
+            if (all_real) {
+                ulong idx = ulong(slot) * ulong(V) + (running % ulong(V));
+                acc = acc + table[idx * ulong(D) + ulong(d)];
+            }
+            ++slot;
+        }
+    }
+    out[b * D + d] = acc;
+    """,
+)
+
+_CORE_ENGRAM_MEM_M1 = mx.fast.metal_kernel(
+    name="bitloom_core_engram_mem_m1",
+    input_names=["tok", "hist", "table", "sizes", "prev_sum"],
+    output_names=["out_sum"],
+    header=_NGRAM_HEADER,
+    source=r"""
+    uint idx_out = thread_position_in_grid.x;
+    uint b = thread_position_in_grid.y;
+    constexpr uint MEM_DIM = S * D;
+    if (idx_out >= MEM_DIM) return;
+    uint target_slot = idx_out / D;
+    uint d = idx_out % D;
+    uint target_size = uint(sizes[target_slot]);
+    ulong running = 0ULL;
+    ulong power = 1ULL;
+    bool all_real = true;
+    float val = 0.0f;
+    for (uint lag = 0; lag < M; ++lag) {
+        int v = (lag == 0) ? tok[b] : ((lag <= H) ? hist[b * H + (H - lag)] : -1);
+        bool ok = v >= 0;
+        all_real = all_real && ok;
+        if (ok) {
+            running = mod_mersenne31(running + ulong(uint(v)) * power);
+        }
+        power = mod_mersenne31(power * 1000003ULL);
+        if ((lag + 1) == target_size) {
+            if (all_real) {
+                ulong row = ulong(target_slot) * ulong(V) + (running % ulong(V));
+                val = float(table[row * ulong(D) + ulong(d)]);
+            }
+            break;
+        }
+    }
+    uint out_pos = b * MEM_DIM + idx_out;
+    out_sum[out_pos] = ADD_PREV ? (prev_sum[out_pos] + val) : val;
+    """,
+)
+
+
+from functools import lru_cache
+
+
+@lru_cache(maxsize=64)
+def _sizes_array(sizes: tuple[int, ...]) -> mx.array:
+    arr = mx.array(sizes, dtype=mx.int32)
+    mx.eval(arr)
+    return arr
+
+
+def ngram_embed_sum_m1(
+    tok: mx.array,
+    hist: mx.array,
+    table: mx.array,
+    sizes: tuple[int, ...],
+    *,
+    max_size: int,
+    vocab_size: int,
+) -> mx.array:
+    """Fused M=1 rolling byte n-gram hash + embedding sum -> ``[B, 1, D]``."""
+    batch = int(tok.shape[0])
+    hist_len = int(hist.shape[1])
+    num_sizes = len(sizes)
+    dim = int(table.shape[1])
+    tg = min(256, max(32, ((dim + 31) // 32) * 32))
+    grid_x = ((dim + tg - 1) // tg) * tg
+    out = _NGRAM_EMBED_SUM_M1(
+        inputs=[tok.reshape(-1).astype(mx.int32), hist.astype(mx.int32), table, _sizes_array(sizes)],
+        template=[
+            ("T", table.dtype),
+            ("H", hist_len),
+            ("S", num_sizes),
+            ("M", max_size),
+            ("V", vocab_size),
+            ("D", dim),
+        ],
+        grid=(grid_x, batch, 1),
+        threadgroup=(tg, 1, 1),
+        output_shapes=[(batch, 1, dim)],
+        output_dtypes=[table.dtype],
+    )[0]
+    return out
+
+
+def core_engram_step_mem_m1(
+    tok: mx.array,
+    hist: mx.array,
+    table: mx.array,
+    sizes: tuple[int, ...],
+    prev_sum: mx.array | None,
+    *,
+    vocab_size: int,
+) -> mx.array:
+    """Fused M=1 rolling byte n-gram lookup + optional FP32 sum accumulation -> ``[B, 1, S*D]``."""
+    batch = int(tok.shape[0])
+    hist_len = int(hist.shape[1])
+    num_sizes = len(sizes)
+    head_dim = int(table.shape[1])
+    mem_dim = num_sizes * head_dim
+    tg = min(256, max(32, ((mem_dim + 31) // 32) * 32))
+    grid_x = ((mem_dim + tg - 1) // tg) * tg
+    add_prev = prev_sum is not None
+    dummy_prev = (
+        prev_sum.astype(mx.float32)
+        if prev_sum is not None
+        else mx.zeros((batch, 1, mem_dim), dtype=mx.float32)
+    )
+    out = _CORE_ENGRAM_MEM_M1(
+        inputs=[tok.reshape(-1).astype(mx.int32), hist.astype(mx.int32), table, _sizes_array(sizes), dummy_prev],
+        template=[
+            ("T", table.dtype),
+            ("H", hist_len),
+            ("S", num_sizes),
+            ("M", max(sizes)),
+            ("V", vocab_size),
+            ("D", head_dim),
+            ("ADD_PREV", add_prev),
+        ],
+        grid=(grid_x, batch, 1),
+        threadgroup=(tg, 1, 1),
+        output_shapes=[(batch, 1, mem_dim)],
+        output_dtypes=[mx.float32],
+    )[0]
+    return out
+

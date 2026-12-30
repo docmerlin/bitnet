@@ -51,15 +51,17 @@ class HNetGenerationStats:
         return self.accepted_drafts / total
 
 
-def _draft_mtp_bytes(model: MLXTernaryHNetModel, dec_hidden_last: mx.array, k: int) -> list[int]:
+def _draft_mtp_bytes(
+    model: MLXTernaryHNetModel,
+    dec_hidden_last: mx.array,
+    first_token_id: int,
+    k: int,
+) -> list[int]:
     """Draft ``k`` greedy future byte IDs from the last decoder hidden state [1, 1, D]."""
-    draft_arrays = [
-        mx.argmax(model.mtp_logits(dec_hidden_last, idx)[:, -1], axis=-1)
-        for idx in range(k)
-    ]
-    stacked = mx.concatenate(draft_arrays, axis=0)
-    mx.eval(stacked)
-    return [int(v) for v in stacked.tolist()]
+    first_arr = mx.array([[first_token_id]], dtype=mx.int32)
+    drafts = model.draft_mtp_greedy(dec_hidden_last, first_arr, k)  # [1, 1, k]
+    mx.eval(drafts)
+    return [int(v) for v in drafts[0, 0].tolist()]
 
 
 def generate(
@@ -70,6 +72,7 @@ def generate(
     eos_id: int | None = None,
     pin_weights: bool = True,
     packed_outer: bool = False,
+    packed_inner: bool | None = None,
     compile_decode: bool = True,
     speculative: bool = True,
     loop_skip_threshold: float | None = None,
@@ -104,8 +107,12 @@ def generate(
         inner_main.last_skipped_loops = 0
     did_pin = False
     did_compile = False
-    if pin_weights:
-        model.pin_inference_weights(prefer_packed=packed_outer)
+    if pin_weights and not getattr(model, "_weights_pinned", False):
+        resolved_packed_inner = True if packed_inner is None else bool(packed_inner)
+        model.pin_inference_weights(
+            prefer_packed=packed_outer,
+            prefer_packed_inner=resolved_packed_inner,
+        )
         did_pin = True
     if compile_decode and not model._compiled_decode:
         model.enable_compiled_decode()
@@ -124,52 +131,67 @@ def generate(
             if not use_spec:
                 next_byte = next_byte_arr
                 for _ in range(1, max_new_bytes):
-                    logits, cache = model.step(next_byte, cache, step_counts=step_counts)
-                    next_byte = mx.argmax(logits[:, -1:], axis=-1).astype(input_ids.dtype)
-                    mx.eval(next_byte)
-                    tok_id = int(next_byte[0, 0].item())
+                    _, _, cache, tok_id = model.step_with_hidden(
+                        next_byte,
+                        cache,
+                        step_counts=step_counts,
+                        return_greedy_id=True,
+                    )
                     generated_ids.append(tok_id)
                     stats.bytes_generated += 1
                     if tok_id == eos_id:
                         break
+                    next_byte = mx.array([[tok_id]], dtype=input_ids.dtype)
             else:
                 mtp_depth = model.config.mtp_depth
                 pending_id = first_id
-                last_hidden = dec_hidden[:, -1:]
+                # Compute initial drafts once from prefill's dec_hidden; subsequent
+                # iterations get drafts fused inside extend_with_hidden (zero extra sync).
+                next_drafts = _draft_mtp_bytes(model, dec_hidden[:, -1:], first_id, mtp_depth)
                 while stats.bytes_generated < max_new_bytes:
                     remaining = max_new_bytes - stats.bytes_generated
                     k = min(mtp_depth, remaining - 1)
                     if k <= 0:
                         # Only 1 byte left: single compiled step is cheaper than drafting.
-                        logits, last_hidden, cache = model.step_with_hidden(
+                        _, _, cache, tok_id = model.step_with_hidden(
                             mx.array([[pending_id]], dtype=input_ids.dtype),
                             cache,
                             step_counts=step_counts,
+                            return_greedy_id=True,
                         )
-                        next_arr = mx.argmax(logits[:, -1:], axis=-1).astype(input_ids.dtype)
-                        mx.eval(next_arr)
-                        tok_id = int(next_arr[0, 0].item())
                         generated_ids.append(tok_id)
                         stats.bytes_generated += 1
                         break
 
-                    drafts = _draft_mtp_bytes(model, last_hidden, k)
+                    drafts = next_drafts[:k]
                     cand_ids = [pending_id, *drafts]
                     cand_arr = mx.array([cand_ids], dtype=input_ids.dtype)
-                    v_logits, v_hidden, cache_snaps = model.extend_with_hidden(
-                        cand_arr, cache, step_counts=step_counts
+                    v_logits, v_hidden, cache_snaps, ver_and_drafts = model.extend_with_hidden(
+                        cand_arr,
+                        cache,
+                        step_counts=step_counts,
+                        stop_before_draft_core=True,
+                        return_verify_and_drafts=True,
                     )
                     stats.verify_passes += 1
-                    verified_arr = mx.argmax(v_logits[0], axis=-1)
-                    mx.eval(verified_arr)
-                    verified = [int(v) for v in verified_arr.tolist()]
+                    actual_steps = len(cache_snaps)
+                    actual_k = actual_steps - 1
+                    if ver_and_drafts is not None:
+                        vd_rows = ver_and_drafts.tolist()
+                        verified = [int(row[0]) for row in vd_rows]
+                    else:
+                        verified_arr = mx.argmax(v_logits[0], axis=-1)
+                        mx.eval(verified_arr)
+                        verified = [int(v) for v in verified_arr.tolist()]
+                        vd_rows = None
 
-                    # Compare verified[0..k-1] against drafts[0..k-1]; verified[k] is bonus byte.
+                    # Compare verified[0..actual_k-1] against drafts[0..actual_k-1];
+                    # verified[actual_k] is the bonus byte.
                     matched = 0
-                    while matched < k and verified[matched] == drafts[matched]:
+                    while matched < actual_k and verified[matched] == drafts[matched]:
                         matched += 1
                     stats.accepted_drafts += matched
-                    if matched < k:
+                    if matched < actual_k:
                         stats.rejected_drafts += 1
 
                     # Commit matched draft bytes + the verified byte at position `matched`.
@@ -187,8 +209,13 @@ def generate(
                         break
 
                     cache = cache_snaps[matched]
-                    last_hidden = v_hidden[:, matched : matched + 1]
                     pending_id = verified[matched]
+                    if vd_rows is not None:
+                        next_drafts = [int(v) for v in vd_rows[matched][1:]]
+                    else:
+                        next_drafts = _draft_mtp_bytes(
+                            model, v_hidden[:, matched : matched + 1], pending_id, mtp_depth
+                        )
 
         stats.stage_boundary_steps = step_counts[:-1]
         stats.main_steps = step_counts[-1]

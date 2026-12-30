@@ -1944,9 +1944,6 @@ class MLXPaTHAttention(nn.Module):
         return (
             self.fused_decode
             and _path_decode_mode.get() != "recompute"
-            and not _path_pointwise_mode.get()
-            and _path_token_gate.get() is None
-            and cache.key_gate is None
             and not self.cache_path_products
             and self.memory_dim == self.head_dim
             and self.head_dim in (32, 64, 128, 256)
@@ -1969,6 +1966,25 @@ class MLXPaTHAttention(nn.Module):
         if self._can_fuse_decode(cache, chunk_width):
             # One kernel builds the token's q/k/v/w/beta/forget from the raw
             # projections, appends them to the open chunk and attends with it.
+            pointwise = _path_pointwise_mode.get()
+            step_gate = _path_token_gate.get()
+            if step_gate is not None:
+                if starting:
+                    key_gate_all = step_gate.astype(mx.float32)
+                else:
+                    prev_g = (
+                        cache.key_gate
+                        if cache.key_gate is not None
+                        else mx.ones((batch, cache.open_len), dtype=mx.float32)
+                    )
+                    key_gate_all = mx.concatenate((prev_g, step_gate.astype(mx.float32)), axis=1)
+            elif not starting and cache.key_gate is not None:
+                key_gate_all = mx.concatenate(
+                    (cache.key_gate, mx.ones((batch, 1), dtype=mx.float32)), axis=1
+                )
+            else:
+                key_gate_all = None
+
             history = cache.path_projected
             (
                 local,
@@ -1983,7 +1999,7 @@ class MLXPaTHAttention(nn.Module):
             ) = path_decode_step_m1(
                 qkv,
                 projected,
-                None if history is None or history.shape[1] == 0 else history,
+                None if (pointwise or history is None or history.shape[1] == 0) else history,
                 x,
                 None if starting else (cache.q, cache.k, cache.v, cache.w, cache.beta, cache.log_forget),
                 None if starting else cache.t_inverse,
@@ -1993,7 +2009,10 @@ class MLXPaTHAttention(nn.Module):
                 norm_eps=self.q_norm.eps,
                 chunk_width=chunk_width,
                 favor=self.config.infini_feature_map == "favor",
+                pointwise=pointwise,
+                key_gate=key_gate_all,
             )
+            cache.key_gate = key_gate_all
             cache.open_len = 1 if starting else cache.open_len + 1
             cache.wk = None
         else:

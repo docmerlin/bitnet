@@ -181,3 +181,34 @@ def test_depth_attn_mix_m1_grouped_matches_per_layer() -> None:
     single = [depth_attn_mix_m1(completed[g], partial[g], norm_weight[g], proj_weight[g], 1e-5) for g in range(groups)]
     assert grouped.shape == partial.shape
     assert mx.array_equal(grouped, mx.stack(single)).item()
+
+
+def test_path_decode_step_m1_gated_and_pointwise_matches_reference() -> None:
+    """Fused path_decode_step_m1 with pointwise conv + step_gate/key_gate matches op-by-op reference."""
+    from mlx.utils import tree_flatten
+
+    from mlx_model import MLXPaTHAttention, _path_pointwise_mode, _path_token_gate
+
+    config = MLXBitNetConfig(hidden_size=128, num_attention_heads=4, path_window_size=64, use_engram=False)
+    mx.random.seed(19)
+    fused = MLXPaTHAttention(config)
+    fused.memory_gate = mx.random.normal((4,))
+    reference = MLXPaTHAttention(config)
+    reference.load_weights(list(tree_flatten(fused.parameters())))
+    reference.fused_decode = False
+
+    fused_cache, ref_cache = fused.new_inference_cache(1), reference.new_inference_cache(1)
+    for step, gval in enumerate((1.0, 0.73, 0.0, 0.45, 0.92, 0.0, 0.61)):
+        x = mx.random.normal((1, 1, 128))
+        pw_tok = _path_pointwise_mode.set(True)
+        tg_tok = _path_token_gate.set(mx.array([[gval]], dtype=mx.float32))
+        try:
+            actual = fused.incremental(x, fused_cache, False)
+            expected = reference.incremental(x, ref_cache, False)
+        finally:
+            _path_pointwise_mode.reset(pw_tok)
+            _path_token_gate.reset(tg_tok)
+        mx.eval(actual, expected, fused_cache.t_inverse, ref_cache.t_inverse)
+        assert float(mx.max(mx.abs(actual - expected)).item()) < 1e-5, (step, gval)
+        assert float(mx.max(mx.abs(fused_cache.t_inverse - ref_cache.t_inverse)).item()) < 1e-5, (step, gval)
+        assert mx.array_equal(fused_cache.key_gate, ref_cache.key_gate).item()

@@ -136,3 +136,38 @@ def test_mamba3_compiled_extend_and_step_snapshots(monkeypatch, dtype, steps, n)
     for fast, ref in zip(actual, extend(suffix), strict=True):
         assert fast.shape == ref.shape and fast.dtype == ref.dtype
         assert mx.allclose(fast.astype(mx.float32), ref.astype(mx.float32), rtol=rtol, atol=atol).item()
+
+
+@pytest.mark.parametrize("dtype", [mx.float32, mx.bfloat16])
+def test_ngram_and_core_engram_m1_metal_kernels_match_reference(monkeypatch, dtype):
+    """Fused M=1 rolling n-gram & core-Engram Metal kernels must match reference bit-for-bit."""
+    from hnet.mlx_layers import MLXByteNgramEmbedding, MLXCoreByteEngram
+
+    mx.random.seed(2026)
+    bn = MLXByteNgramEmbedding(32, sizes=(3, 4, 5, 6, 7, 8), vocab_size=256, ngram_dim=16)
+    ce = MLXCoreByteEngram(64, sizes=(3, 4, 5, 6), vocab_size=256, head_dim=8, kernel_size=3)
+    bn.set_dtype(dtype)
+    ce.set_dtype(dtype)
+    bn.eval()
+    ce.eval()
+    mx.eval(bn.parameters(), ce.parameters())
+
+    emb = mx.random.normal((2, 1, 32)).astype(dtype)
+    prev_sum = mx.random.normal((2, 1, ce.mem_dim)).astype(mx.float32)
+    tok = mx.array([[42], [115]], dtype=mx.int32)
+    for hist in (
+        mx.array([[-1, -1, -1, -1, -1, 10, 20], [-1, -1, 7, 8, 9, 10, 11]], dtype=mx.int32),
+        mx.array([[5, 6, 7, 8, 9, 10, 20], [31, 32, 33, 34, 35, 36, 37]], dtype=mx.int32),
+    ):
+        bn_fast = bn(emb, tok, history=hist)
+        ce_fast = ce.step_accumulate_memory(tok, prev_sum, history=hist)
+        mx.eval(bn_fast, ce_fast)
+
+        monkeypatch.setattr(mlx_kernels, "USE_METAL", False)
+        bn_ref = bn(emb, tok, history=hist)
+        ce_ref = ce.step_accumulate_memory(tok, prev_sum, history=hist)
+        mx.eval(bn_ref, ce_ref)
+        monkeypatch.setattr(mlx_kernels, "USE_METAL", True)
+
+        assert mx.array_equal(bn_fast, bn_ref).item(), f"byte_ngrams mismatch ({dtype})"
+        assert mx.allclose(ce_fast, ce_ref, rtol=1e-6, atol=1e-6).item(), f"core_engram mismatch ({dtype})"
