@@ -16,7 +16,7 @@ from mlx.utils import tree_flatten
 from mlx_model import MLXBitNet, MLXBitNetConfig
 from mlx_train import scheduled_value, config_from_saved
 from tokenizer.hierarchical_tokenizer import HierarchicalTokenizer
-from training.schedules import loop_count_for_progress
+from training.token_progress import loop_count_for_progress
 
 
 Proposal = Callable[[list[int]], list[int]]

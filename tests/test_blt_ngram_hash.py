@@ -4,15 +4,12 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-import torch
 
 mx = pytest.importorskip("mlx.core")
 
 from blt.config import TernaryBLTConfig
-from blt.layers.ngram import HashNgramEmbedding
 from blt.mlx_layers import MLXHashNgramEmbedding
 from blt.mlx_model import MLXTernaryBLTModel
-from blt.model import TernaryBLTModel
 from blt.ngram_hash import reference_ngram_hashes
 
 
@@ -29,25 +26,19 @@ def _config(**overrides) -> TernaryBLTConfig:
 
 
 def _numpy(value):
-    return value.detach().numpy() if isinstance(value, torch.Tensor) else np.asarray(value)
+    return np.asarray(value)
 
 
 def _tokens(batch=3, length=24, seed=0):
     return np.random.default_rng(seed).integers(4, 260, size=(batch, length), dtype=np.int64)
 
 
-def test_both_stacks_match_the_reference_hash() -> None:
-    # The two stacks index the same tables, so a divergence here would be a
-    # silent correctness bug rather than a crash.
+def test_mlx_stack_matches_the_reference_hash() -> None:
     config = _config()
     ids = _tokens()
     expected_idx, expected_valid = reference_ngram_hashes(
         ids, config.ngram_sizes, config.ngram_vocab_size
     )
-
-    torch_idx, torch_valid = HashNgramEmbedding(config).hashes(torch.from_numpy(ids))
-    assert np.array_equal(torch_idx.numpy(), expected_idx)
-    assert np.array_equal(torch_valid.numpy(), expected_valid)
 
     mlx_idx, mlx_valid = MLXHashNgramEmbedding(config).hashes(mx.array(ids))
     mx.eval(mlx_idx, mlx_valid)
@@ -95,16 +86,13 @@ def test_embedding_changes_the_byte_embedding_and_respects_the_mask() -> None:
 
 def test_models_route_generation_and_training_through_embed_bytes() -> None:
     # A path that called byte_embeddings directly would silently skip n-grams.
-    for config, model_cls, wrap in (
-        (_config(), TernaryBLTModel, lambda a: torch.from_numpy(a)),
-        (_config(), MLXTernaryBLTModel, lambda a: mx.array(a)),
-    ):
-        model = model_cls(config)
-        assert model.ngram_embeddings is not None
-        ids = wrap(_tokens(batch=1, length=16))
-        plain = _numpy(model.byte_embeddings(ids))
-        embedded = _numpy(model.embed_bytes(ids))
-        assert float(np.abs(plain - embedded).max()) > 1e-6
+    config = _config()
+    model = MLXTernaryBLTModel(config)
+    assert model.ngram_embeddings is not None
+    ids = mx.array(_tokens(batch=1, length=16))
+    plain = _numpy(model.byte_embeddings(ids))
+    embedded = _numpy(model.embed_bytes(ids))
+    assert float(np.abs(plain - embedded).max()) > 1e-6
 
 
 def test_disabling_the_flag_removes_the_module_and_the_normaliser() -> None:

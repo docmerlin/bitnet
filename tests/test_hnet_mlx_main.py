@@ -2930,11 +2930,10 @@ def test_mamba3_default_and_bf16_prefill_immutability(
     tmp_path, monkeypatch
 ) -> None:
     """Verify Mamba-3 is default, mamba2 is rejected, retired mamba_d_conv is dropped on load,
-    PyTorch rejects mamba3 explicitly, and BF16 short-prompt prefill never mutates params."""
+    and BF16 short-prompt prefill never mutates params."""
     import json
     from hnet import mlx_kernels
     from hnet.mlx_train import _build_cli_parser
-    from hnet.model import TernaryHNetModel
 
     assert TernaryHNetConfig().mixer == "mamba3"
     assert bitloom_config().mixer == "mamba3"
@@ -2942,19 +2941,6 @@ def test_mamba3_default_and_bf16_prefill_immutability(
 
     with pytest.raises(ValueError, match="unsupported mixer"):
         TernaryHNetConfig(mixer="mamba2")
-
-    with pytest.raises(NotImplementedError, match="mamba3"):
-        TernaryHNetModel(
-            TernaryHNetConfig(
-                stage_dims=(32, 64),
-                encoder_layers=(1,),
-                decoder_layers=(1,),
-                target_ratios=(2.0,),
-                stage_heads=(2,),
-                n_layers_main=1,
-                n_heads_main=4,
-            )
-        )
 
     # Saved Mamba-3 checkpoints with retired `mamba_d_conv` or omitted `mixer` reload cleanly.
     m3_cfg = bitloom_config(

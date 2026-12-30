@@ -7,10 +7,8 @@ paper's head_dim so existing checkpoints and configs are untouched.
 
 import mlx.core as mx
 import pytest
-import torch
 
 from config import TernaryConfig
-from layers.infini_attention import InfiniAttention
 from mlx_model import MLXBitNetConfig, MLXPaTHAttention
 
 
@@ -66,50 +64,15 @@ def test_expanded_memory_round_trips_and_stays_trainable():
     assert float(mx.abs(grads["memory_proj"]["weight"]).mean()) > 0.0
 
 
-def test_torch_memory_dim_matches_mlx():
+def test_mlx_memory_dim_matches_config():
     for expand, want in ((0, HEAD_DIM), (128, 128)):
-        config = TernaryConfig(
-            hidden_size=HIDDEN,
-            num_attention_heads=HEADS,
-            vocab_size=256,
-            block_size=4,
-            path_window_size=1024,
-            infini_memory_expand=expand,
-        )
-        torch_attention = InfiniAttention(config)
         mlx_attention = MLXPaTHAttention(_mlx(expand))
-        assert torch_attention.memory_dim == mlx_attention.memory_dim == want
-        torch_attention._ensure_memory_batch(2)
+        assert mlx_attention.memory_dim == want
         mlx_attention.reset_memory(2)
-        assert tuple(torch_attention.memory_m.shape) == tuple(mlx_attention.memory_m.shape)
-        assert tuple(torch_attention.memory_z.shape) == tuple(mlx_attention.memory_z.shape)
-        assert tuple(torch_attention.memory_m.shape) == (2, HEADS, want, HEAD_DIM)
+        assert tuple(mlx_attention.memory_m.shape) == (2, HEADS, want, HEAD_DIM)
+        assert tuple(mlx_attention.memory_z.shape) == (2, HEADS, want)
 
 
 def test_negative_expand_is_rejected():
     with pytest.raises(ValueError, match="infini_memory_expand"):
         TernaryConfig(hidden_size=HIDDEN, num_attention_heads=HEADS, infini_memory_expand=-1)
-
-
-def test_torch_expanded_memory_is_trainable():
-    config = TernaryConfig(
-        hidden_size=HIDDEN,
-        num_attention_heads=HEADS,
-        vocab_size=256,
-        block_size=4,
-        path_window_size=1024,
-        infini_memory_expand=128,
-    )
-    attention = InfiniAttention(config)
-    keys = torch.randn(1, HEADS, 32, HEAD_DIM, requires_grad=True)
-    values = torch.randn(1, HEADS, 32, HEAD_DIM)
-    queries = torch.randn(1, HEADS, 32, HEAD_DIM)
-    memory_m, memory_z = attention._update_memory_state(
-        keys,
-        values,
-        torch.zeros(1, HEADS, 128, HEAD_DIM),
-        torch.zeros(1, HEADS, 128),
-    )
-    assert memory_m.shape == (1, HEADS, 128, HEAD_DIM)
-    attention._retrieve_memory(queries, memory_m, memory_z).pow(2).mean().backward()
-    assert keys.grad.abs().mean() > 0.0

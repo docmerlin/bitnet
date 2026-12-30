@@ -1,20 +1,16 @@
-"""The MLX distillation loss must agree with the torch one where they overlap.
+"""Numerical and property tests for MLX BLT distillation losses.
 
-The torch loss takes full teacher logits; this one takes a cached top-k. With
-``top_k == vocab_size`` the truncation vanishes and the two must agree to
-floating-point noise -- that is the test that pins the temperature handling, the
-T^2 factor and the masking. With a real top-k the KL is an approximation, so the
-remaining tests assert the properties the approximation must still have.
+With ``top_k == vocab_size`` the truncation vanishes and ``blt_distillation_loss``
+must match an exact float64 NumPy reference (pinning temperature handling, the
+``T^2`` factor, and masking). With a real top-k the KL is an approximation, so
+the remaining tests assert the properties the approximation must still have.
 """
 
 import mlx.core as mx
 import numpy as np
 import pytest
-import torch
 
-from blt.losses import DistillationLossWeights, compute_blt_distillation_loss
 from blt.mlx_losses import MLXDistillationLossWeights, blt_distillation_loss, truncated_kl
-from blt.model import TernaryBLTOutput
 from blt.teacher_cache import TeacherCache, TeacherCacheWriter
 
 VOCAB, BATCH, SEQ = 64, 2, 12
@@ -48,43 +44,32 @@ def _cache(tmp_path, teacher, top_k):
     return TeacherCache(tmp_path).batch(np.arange(BATCH))
 
 
-def _torch_loss(student, teacher, labels, mask, temperature):
-    def output(logits):
-        zeros = torch.zeros(BATCH, 3)
-        return TernaryBLTOutput(
-            logits=torch.from_numpy(logits),
-            patch_lengths=torch.full((BATCH, 3), 4),
-            patch_ids=torch.zeros(BATCH, SEQ, dtype=torch.long),
-            encoder_hidden=zeros,
-            encoder_patches=zeros,
-            global_hidden=zeros,
-            decoder_hidden=zeros,
-        )
+def _numpy_log_softmax(x: np.ndarray) -> np.ndarray:
+    x64 = x.astype(np.float64)
+    shifted = x64 - x64.max(axis=-1, keepdims=True)
+    return shifted - np.log(np.exp(shifted).sum(axis=-1, keepdims=True))
 
-    weights = DistillationLossWeights(
-        hard_ce=1.0,
-        logits_kl=1.0,
-        encoder_patch_mse=0.0,
-        global_patch_mse=0.0,
-        decoder_hidden_mse=0.0,
-    )
-    loss, metrics = compute_blt_distillation_loss(
-        output(student),
-        output(teacher),
-        labels=torch.from_numpy(labels),
-        attention_mask=torch.from_numpy(mask),
-        weights=weights,
-        temperature=temperature,
-    )
-    return float(loss), metrics
+
+def _reference_loss(student, teacher, labels, mask, temperature):
+    s_logp = _numpy_log_softmax(student)
+    ce_per_tok = -np.take_along_axis(s_logp, labels[..., None], axis=-1)[..., 0]
+    hard_ce = float(ce_per_tok[mask].mean())
+
+    s_logp_t = _numpy_log_softmax(student / temperature)
+    t_logp_t = _numpy_log_softmax(teacher / temperature)
+    t_prob_t = np.exp(t_logp_t)
+    kl_per_tok = (t_prob_t * (t_logp_t - s_logp_t)).sum(axis=-1) * (temperature ** 2)
+    logits_kl = float(kl_per_tok[mask].mean())
+
+    return hard_ce + logits_kl, {"hard_ce": hard_ce, "logits_kl": logits_kl}
 
 
 @pytest.mark.parametrize("temperature", [0.5, 1.0, 2.0])
-def test_matches_torch_when_nothing_is_truncated(tmp_path, temperature):
+def test_matches_reference_when_nothing_is_truncated(tmp_path, temperature):
     student, teacher, labels, mask = _fixtures()
     batch = _cache(tmp_path, teacher, top_k=VOCAB)
 
-    expected, expected_metrics = _torch_loss(student, teacher, labels, mask, temperature)
+    expected, expected_metrics = _reference_loss(student, teacher, labels, mask, temperature)
     actual, metrics = blt_distillation_loss(
         mx.array(student),
         labels=mx.array(labels.astype(np.int32)),

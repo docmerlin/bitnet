@@ -30,12 +30,12 @@ import mlx.core as mx
 from blt.mlx_entropy_model import MLXByteEntropyModel, EntropyGenerationCache
 from blt.mlx_model import MLXTernaryBLTModel
 from blt.mlx_patching import (
+    UniformPatcher,
     build_uniform_patch_lengths,
     normalize_patch_lengths,
     patch_ids_from_lengths,
     patch_presence_mask,
 )
-from blt.patching.teacher_patcher import UniformPatcher
 
 
 @dataclass

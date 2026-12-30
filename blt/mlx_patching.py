@@ -21,7 +21,17 @@ Two rewrites carry that:
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import mlx.core as mx
+
+
+@dataclass(slots=True)
+class UniformPatcher:
+    patch_size: int
+
+    def patch(self, tokens: mx.array) -> mx.array:
+        return build_uniform_patch_lengths(tokens.shape[0], tokens.shape[1], self.patch_size)
 
 
 def build_uniform_patch_lengths(batch_size: int, seq_len: int, patch_size: int) -> mx.array:

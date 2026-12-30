@@ -127,3 +127,30 @@ def momentum_warmup(
     if step < warmup_steps:
         return start + (peak - start) * float(step + 1) / float(warmup_steps)
     return peak
+
+
+def loop_count_for_progress(
+    token_progress: float,
+    *,
+    min_loops: int,
+    max_loops: int,
+    curriculum_ratio: float,
+    curriculum_start_ratio: float = 0.0,
+) -> int:
+    """Ramp recurrent loop count from ``min_loops`` to ``max_loops``.
+
+    Hold ``min_loops`` through ``curriculum_start_ratio``, ramp linearly until
+    ``curriculum_ratio``, then hold ``max_loops``. ``curriculum_ratio <= 0``
+    means always ``max_loops`` (no ramp).
+    """
+    min_loops = max(1, int(min_loops))
+    max_loops = max(min_loops, int(max_loops))
+    if curriculum_ratio <= 0.0 or min_loops == max_loops:
+        return max_loops
+    progress = min(max(float(token_progress), 0.0), 1.0)
+    if progress >= curriculum_ratio:
+        return max_loops
+    start = min(max(float(curriculum_start_ratio), 0.0), curriculum_ratio)
+    frac = min(max((progress - start) / max(curriculum_ratio - start, 1e-8), 0.0), 1.0)
+    value = min_loops + frac * (max_loops - min_loops)
+    return int(round(value))

@@ -1,8 +1,7 @@
-"""Parity checks for MLX C-MUD/C-Lion."""
+"""Parity and correctness checks for MLX C-MUD/C-Lion."""
 
 import numpy as np
 import pytest
-import torch
 
 mx = pytest.importorskip("mlx.core")
 
@@ -20,8 +19,46 @@ from mlx_optim import (
     mud_decorrelate,
     quantize_blockwise,
 )
-from optim import cautious_mask as torch_cautious_mask
-from optim import mud_decorrelate as torch_mud_decorrelate
+
+
+def _np_lower_solve(matrix: np.ndarray, rhs: np.ndarray, epsilon: float) -> np.ndarray:
+    """Reference lower-triangular forward substitution in float64."""
+    rows = matrix.shape[-1]
+    lower = np.tril(matrix.astype(np.float64))
+    lower[..., np.arange(rows), np.arange(rows)] += float(epsilon)
+    return np.linalg.solve(lower, rhs.astype(np.float64)).astype(np.float32)
+
+
+def _np_mud_decorrelate(update: np.ndarray, passes: int = 1, eps: float = 1e-8, block_size: int | None = None) -> np.ndarray:
+    """Reference pure-NumPy triangular whitening for 2D matrices."""
+    q = update.astype(np.float32)
+    transposed = q.shape[0] > q.shape[1]
+    if transposed:
+        q = q.T
+    rows = q.shape[0]
+    bs = rows if block_size is None else block_size
+
+    def _whiten_block(blk: np.ndarray) -> np.ndarray:
+        cur = blk.astype(np.float32)
+        for _ in range(passes):
+            cur = cur / np.maximum(np.linalg.norm(cur, axis=1, keepdims=True), eps)
+            gram = cur @ cur.T
+            cur = _np_lower_solve(gram, cur, eps)
+            cur = cur / np.maximum(np.linalg.norm(cur, axis=1, keepdims=True), eps)
+        return cur
+
+    if bs < rows:
+        chunks = [_whiten_block(q[s : s + bs]) for s in range(0, rows, bs)]
+        out = np.concatenate(chunks, axis=0)
+    else:
+        out = _whiten_block(q)
+    return out.T if transposed else out
+
+
+def _np_cautious_mask(update: np.ndarray, gradient: np.ndarray) -> np.ndarray:
+    mask = ((update * gradient) > 0).astype(np.float32)
+    scale = np.maximum(np.mean(mask), 1e-3)
+    return update * (mask / scale)
 
 
 @pytest.mark.parametrize("batch", [(), (3,)], ids=["single", "batched"])
@@ -33,7 +70,7 @@ from optim import mud_decorrelate as torch_mud_decorrelate
         (1024, 5), (1025, 13),
     ],
 )
-def test_mlx_lower_solve_matches_torch(batch, rows, columns):
+def test_mlx_lower_solve_matches_reference(batch, rows, columns):
     rng = np.random.default_rng(rows + columns)
     # Leave noise above the diagonal to catch accidental reads of that triangle.
     matrix = rng.normal(0, 0.01, (*batch, rows, rows)).astype(np.float32)
@@ -41,12 +78,10 @@ def test_mlx_lower_solve_matches_torch(batch, rows, columns):
     matrix[..., diagonal, diagonal] = rng.uniform(0.75, 1.25, (*batch, rows))
     rhs = rng.normal(size=(*batch, rows, columns)).astype(np.float32)
     epsilon = 0.125
-    expected = torch.linalg.solve_triangular(
-        torch.from_numpy(matrix) + epsilon * torch.eye(rows), torch.from_numpy(rhs), upper=False
-    )
+    expected = _np_lower_solve(matrix, rhs, epsilon)
     actual = mx.compile(lower_solve)(mx.array(matrix), mx.array(rhs), mx.array(epsilon))
     assert actual.dtype == mx.float32
-    np.testing.assert_allclose(np.array(actual), expected.numpy(), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.array(actual), expected, rtol=1e-5, atol=1e-5)
 
 
 def test_mlx_lower_solve_strided_bfloat16_and_zero_pivot():
@@ -62,35 +97,35 @@ def test_mlx_lower_solve_strided_bfloat16_and_zero_pivot():
 
 
 @pytest.mark.parametrize("shape", [(2, 32, 41), (2, 41, 31), (41, 31)])
-def test_mlx_compiled_mud_blocks_match_torch(shape):
+def test_mlx_compiled_mud_blocks_match_reference(shape):
     values = np.random.default_rng(42).normal(size=shape).astype(np.float32)
     # A zero row after orientation needs the epsilon on the Gram diagonal.
     if shape[-2] > shape[-1]:
         values[..., 9] = 0
     else:
         values[..., 9, :] = 0
-    expected = torch.stack([
-        torch_mud_decorrelate(x, passes=2, block_size=16)
-        for x in torch.from_numpy(values).reshape(-1, *shape[-2:])
+    expected = np.stack([
+        _np_mud_decorrelate(x, passes=2, block_size=16)
+        for x in values.reshape(-1, *shape[-2:])
     ]).reshape(shape)
     whiten = mx.compile(lambda x: mud_decorrelate(x, passes=2, block_size=16))
     actual = whiten(mx.array(values))
     assert mx.all(mx.isfinite(actual)).item()
-    np.testing.assert_allclose(np.array(actual), expected.numpy(), rtol=2e-4, atol=2e-5)
+    np.testing.assert_allclose(np.array(actual), expected, rtol=2e-4, atol=2e-5)
 
 
-def test_mlx_mud_and_cautious_mask_match_pytorch() -> None:
+def test_mlx_mud_and_cautious_mask_match_reference() -> None:
     values = np.random.default_rng(4).normal(size=(12, 8)).astype(np.float32)
     mlx_update = mud_decorrelate(mx.array(values), passes=2)
-    torch_update = torch_mud_decorrelate(torch.from_numpy(values), passes=2)
+    ref_update = _np_mud_decorrelate(values, passes=2)
     mx.eval(mlx_update)
-    assert np.allclose(np.array(mlx_update), torch_update.numpy(), rtol=2e-4, atol=2e-4)
+    assert np.allclose(np.array(mlx_update), ref_update, rtol=2e-4, atol=2e-4)
 
     gradient = np.random.default_rng(5).normal(size=(12, 8)).astype(np.float32)
     mlx_masked = cautious_mask(mx.array(values), mx.array(gradient))
-    torch_masked = torch_cautious_mask(torch.from_numpy(values), torch.from_numpy(gradient))
+    ref_masked = _np_cautious_mask(values, gradient)
     mx.eval(mlx_masked)
-    assert np.allclose(np.array(mlx_masked), torch_masked.numpy(), rtol=1e-6, atol=1e-6)
+    assert np.allclose(np.array(mlx_masked), ref_masked, rtol=1e-6, atol=1e-6)
 
 
 def test_mlx_mud_blocking_matches_independent_blocks() -> None:

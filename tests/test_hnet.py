@@ -7,7 +7,6 @@ import mlx.nn as nn
 from mlx.utils import tree_flatten
 import numpy as np
 import pytest
-import torch
 
 from blt.mlx_data import ByteCorpus, write_byte_corpus
 from hnet.config import TernaryHNetConfig
@@ -23,7 +22,6 @@ from hnet.mlx_layers import (
 )
 from hnet.mlx_model import MLXTernaryHNetModel
 from hnet.mlx_train import HNetCMUD, HNetTrainingConfig, MLXHNetTrainer, load_hnet_model
-from hnet.model import TernaryHNetModel
 
 
 def _tiny_cfg(**overrides) -> TernaryHNetConfig:
@@ -288,47 +286,6 @@ def test_hnet_streaming_generate_matches_naive_autoregressive(mixer: str, stages
         f"stream={stream_toks[0].tolist()} vs ref={ref[0].tolist()}"
     )
     assert stats.bytes_generated == n_new
-
-
-@pytest.mark.parametrize("mixer", ["transformer"])
-@pytest.mark.parametrize("stages", [1, 2])
-def test_hnet_mlx_torch_numerical_parity(mixer: str, stages: int) -> None:
-    """Exact 1:1 parameter transfer between PyTorch and MLX H-Net matches to < 2e-4."""
-    torch.manual_seed(123)
-    if stages == 1:
-        cfg = _tiny_cfg(mixer=mixer, capacity_factor=1.5)
-    else:
-        cfg = _tiny_cfg(
-            mixer=mixer,
-            stage_dims=(32, 48, 64),
-            encoder_layers=(1, 1),
-            decoder_layers=(1, 1),
-            target_ratios=(2.0, 2.0),
-            stage_heads=(2, 2),
-            capacity_factor=1.5,
-        )
-
-    pt_model = TernaryHNetModel(cfg).eval()
-    mx_model = MLXTernaryHNetModel(cfg)
-
-    pt_state = {k: v.detach().cpu().numpy() for k, v in pt_model.state_dict().items()}
-    mx_keys = {k for k, _ in tree_flatten(mx_model.parameters())}
-    assert set(pt_state.keys()) == mx_keys, (
-        f"Param name mismatch: pt_only={set(pt_state) - mx_keys}, mx_only={mx_keys - set(pt_state)}"
-    )
-    mx_model.load_weights([(k, mx.array(v)) for k, v in pt_state.items()], strict=True)
-    mx.eval(mx_model.parameters())
-
-    tokens_np = np.random.default_rng(123).integers(4, 260, size=(2, 24), dtype=np.int32)
-    with torch.no_grad():
-        pt_out = pt_model(torch.from_numpy(tokens_np).long(), use_static_capacity=True)
-    mx_out = mx_model(mx.array(tokens_np, dtype=mx.int32), use_static_capacity=True)
-    mx.eval(mx_out.logits, mx_out.total_ratio_loss)
-
-    logit_diff = float(np.max(np.abs(pt_out.logits.numpy() - np.asarray(mx_out.logits))))
-    ratio_diff = abs(float(pt_out.total_ratio_loss.item()) - float(mx_out.total_ratio_loss.item()))
-    assert logit_diff < 2e-4, f"MLX vs PyTorch logit diff ({mixer}, stages={stages}): {logit_diff}"
-    assert ratio_diff < 1e-5, f"MLX vs PyTorch ratio_loss diff: {ratio_diff}"
 
 
 def test_hnet_mlx_trainer_compiled_learns_and_checkpoints(tmp_path) -> None:

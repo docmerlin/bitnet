@@ -2,7 +2,6 @@
 
 from config import TernaryConfig
 from blt.config import TernaryBLTConfig
-from train import build_arg_parser
 
 
 def test_head_dimensions_are_validated() -> bool:
@@ -97,28 +96,6 @@ def test_blt_decoder_cross_attention_dimension_is_validated() -> None:
         assert "decoder cross-attention head_dim" in str(exc)
     else:
         raise AssertionError("BLT config should reject odd decoder cross-attention head dimensions")
-
-
-def test_train_sequence_length_must_match_path_window() -> None:
-    from train import _validate_sequence_path_window
-
-    parser = build_arg_parser()
-    defaults = parser.parse_args([])
-    assert defaults.sequence_length == 1024
-    assert defaults.path_window_size == 1024
-    assert defaults.mud_block_size == 32
-
-    bad = parser.parse_args(["--sequence-length", "512", "--path-window-size", "1024"])
-    try:
-        _validate_sequence_path_window(bad)
-    except SystemExit:
-        pass
-    else:
-        raise AssertionError("train CLI should reject seq not divisible by path_window")
-
-    ok = parser.parse_args(["--sequence-length", "2048", "--path-window-size", "1024"])
-    _validate_sequence_path_window(ok)
-    assert ok.sequence_length == 2048
 
 
 if __name__ == "__main__":

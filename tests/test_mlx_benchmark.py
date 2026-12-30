@@ -249,19 +249,6 @@ def test_mlx_training_step_is_finite() -> None:
     assert accumulated_metrics["loss"] > 0
     assert accumulated_metrics["tokens_per_second"] > 0
     args.mtp_depth = 0
-    args.backend = "torch"
-    args.optimizer = "adamw"
-    with pytest.raises(ValueError, match="Gradient accumulation benchmark is only available with MLX"):
-        validate_args(args)
-    args.backend = "mlx"
-    args.optimizer = "cmud"
-    args.grad_accumulation_steps = 1
-    args.backend = "torch"
-    args.mtp_depth = 1
-    with pytest.raises(ValueError, match="MTP benchmark is only available with MLX"):
-        validate_args(args)
-    args.backend = "mlx"
-    args.mtp_depth = 0
     args.grad_accumulation_steps = 0
     with pytest.raises(ValueError, match="grad-accumulation-steps must be positive"):
         validate_args(args)

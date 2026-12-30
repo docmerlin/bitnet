@@ -32,7 +32,16 @@ from training.token_progress import (
     scheduled_value,
     wall_clock_shapes,
 )
-from utils import replace_with_symlink
+
+
+def replace_with_symlink(source: str | Path, dest: str | Path) -> None:
+    """Atomically publish a relative symlink, including when dest already exists."""
+    source, dest = Path(source), Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=f".{dest.name}.", dir=dest.parent) as staging:
+        link = Path(staging) / "link"
+        link.symlink_to(os.path.relpath(source, dest.parent))
+        os.replace(link, dest)
 
 
 _MEMORY_STATE_NAMES = (".memory_m", ".memory_z", ".memory_initialized")
@@ -784,7 +793,7 @@ def accumulate_gradients(accumulated, gradients):
 
 def convert_batch(batch) -> tuple[mx.array, mx.array, mx.array, mx.array]:
     return tuple(
-        mx.array(batch[key].numpy())
+        mx.array(batch[key])
         for key in ("input_ids", "labels", "segment_ids", "label_segment_ids")
     )
 

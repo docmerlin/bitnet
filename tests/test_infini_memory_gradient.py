@@ -2,10 +2,8 @@
 
 import mlx.core as mx
 import pytest
-import torch
 
-from config import TernaryConfig, effective_path_window
-from layers.infini_attention import InfiniAttention
+from config import effective_path_window
 from mlx_model import MLXBitNetConfig, MLXPaTHAttention
 
 
@@ -57,28 +55,3 @@ def test_mlx_memory_write_path_is_differentiable(delta_rule):
     # memory into a fixed content-free blur.
     assert float(mx.abs(key_grad).mean()) > 0.0
     assert float(mx.abs(value_grad).mean()) > 0.0
-
-
-def test_torch_memory_write_path_matches_mlx():
-    config = TernaryConfig(
-        hidden_size=128,
-        num_attention_heads=HEADS,
-        vocab_size=256,
-        block_size=4,
-        path_window_size=1024,
-    )
-    attention = InfiniAttention(config)
-    keys = torch.randn(BATCH, HEADS, CHUNK, HEAD_DIM, requires_grad=True)
-    values = torch.randn(BATCH, HEADS, CHUNK, HEAD_DIM, requires_grad=True)
-    queries = torch.randn(BATCH, HEADS, CHUNK, HEAD_DIM)
-
-    memory_m, memory_z = attention._update_memory_state(
-        keys,
-        values,
-        torch.zeros(BATCH, HEADS, HEAD_DIM, HEAD_DIM),
-        torch.zeros(BATCH, HEADS, HEAD_DIM),
-    )
-    attention._retrieve_memory(queries, memory_m, memory_z).pow(2).mean().backward()
-
-    assert keys.grad.abs().mean() > 0.0
-    assert values.grad.abs().mean() > 0.0

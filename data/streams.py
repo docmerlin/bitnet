@@ -9,7 +9,7 @@ import sys
 import threading
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
-import torch
+import numpy as np
 
 from data.presets import COMMON_TEXT_FIELDS, DatasetSource
 
@@ -125,15 +125,6 @@ class PrefetchStream:
         self._exhausted = False
 
     def _maybe_pin(self, item: Any) -> Any:
-        if not self.pin_memory:
-            return item
-        if isinstance(item, dict):
-            return {
-                key: value.pin_memory() if torch.is_tensor(value) else value
-                for key, value in item.items()
-            }
-        if torch.is_tensor(item):
-            return item.pin_memory()
         return item
 
     def _worker(self) -> None:
@@ -408,7 +399,7 @@ class PackedSequenceStream:
     def __iter__(self) -> "PackedSequenceStream":
         return self
 
-    def __next__(self) -> Dict[str, torch.Tensor]:
+    def __next__(self) -> Dict[str, np.ndarray]:
         while len(self.buffer) < self.sequence_length + 1:
             text = next(self.text_stream)
             token_ids = self.tokenizer.encode(
@@ -428,10 +419,10 @@ class PackedSequenceStream:
         del self.segment_buffer[: self.sequence_length]
 
         base_id = segment_window[0]
-        input_ids = torch.tensor(window[:-1], dtype=torch.long)
-        labels = torch.tensor(window[1:], dtype=torch.long)
-        segment_ids = torch.tensor([s - base_id for s in segment_window[:-1]], dtype=torch.long)
-        label_segment_ids = torch.tensor([s - base_id for s in segment_window[1:]], dtype=torch.long)
+        input_ids = np.asarray(window[:-1], dtype=np.int64)
+        labels = np.asarray(window[1:], dtype=np.int64)
+        segment_ids = np.asarray([s - base_id for s in segment_window[:-1]], dtype=np.int64)
+        label_segment_ids = np.asarray([s - base_id for s in segment_window[1:]], dtype=np.int64)
         return {
             "input_ids": input_ids,
             "labels": labels,
@@ -480,10 +471,10 @@ class BatchStream:
     def __iter__(self) -> "BatchStream":
         return self
 
-    def __next__(self) -> Dict[str, torch.Tensor]:
+    def __next__(self) -> Dict[str, np.ndarray]:
         batch = [next(self.sequence_stream) for _ in range(self.micro_batch_size)]
         return {
-            key: torch.stack([sample[key] for sample in batch], dim=0)
+            key: np.stack([sample[key] for sample in batch], axis=0)
             for key in ("input_ids", "labels", "segment_ids", "label_segment_ids")
         }
 

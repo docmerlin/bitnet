@@ -6,11 +6,9 @@ checkpoint (branch_gates was (num_heads, 3), topk_blocks=4, topk_block_size=64).
 """
 
 import mlx.core as mx
+import numpy as np
 import pytest
-import torch
 
-from config import TernaryConfig
-from layers.infini_attention import InfiniAttention
 from mlx_model import MLXBitNetConfig, MLXPaTHAttention
 
 
@@ -65,36 +63,25 @@ def test_topk_retrieval_ignores_the_future():
     assert mx.allclose(before, after).item()
 
 
-@pytest.mark.parametrize("backend", ["torch", "mlx"])
 @pytest.mark.parametrize("prefix_length", [1, 2])
-def test_topk_selection_ignores_later_queries(backend, prefix_length):
+def test_topk_selection_ignores_later_queries(prefix_length):
     config = _mlx_config(topk_blocks=1)
-    if backend == "torch":
-        attention = InfiniAttention(TernaryConfig(
-            hidden_size=HIDDEN, num_attention_heads=HEADS,
-            use_topk_blocks=True, topk_blocks=1, topk_block_size=32,
-        ))
-    else:
-        attention = MLXPaTHAttention(config)
+    attention = MLXPaTHAttention(config)
     shape = (1, HEADS, 32, attention.head_dim)
-    keys = torch.cat([torch.ones(shape), -torch.ones(shape)], dim=2)
-    values = torch.cat([torch.ones(shape), torch.full(shape, 2.0)], dim=2)
-    queries = torch.ones((1, HEADS, 4, attention.head_dim))
-    changed = queries.clone()
-    changed[:, :, prefix_length:] = -10.0  # Would flip mean-query block selection.
-    if backend == "mlx":
-        keys, values, queries, changed = [mx.array(t.numpy()) for t in (keys, values, queries, changed)]
+    keys = mx.concatenate([mx.ones(shape), -mx.ones(shape)], axis=2)
+    values = mx.concatenate([mx.ones(shape), mx.full(shape, 2.0)], axis=2)
+    queries_np = np.ones((1, HEADS, 4, attention.head_dim), dtype=np.float32)
+    changed_np = queries_np.copy()
+    changed_np[:, :, prefix_length:] = -10.0  # Would flip mean-query block selection.
+    queries = mx.array(queries_np)
+    changed = mx.array(changed_np)
 
     prefix = attention._topk_context(queries[:, :, :prefix_length], keys, values, 64)
     full = attention._topk_context(queries, keys, values, 64)
     tainted = attention._topk_context(changed, keys, values, 64)
-    if backend == "mlx":
-        mx.eval(prefix, full, tainted)
-        assert mx.allclose(prefix, full[:, :, :prefix_length]).item()
-        assert mx.allclose(prefix, tainted[:, :, :prefix_length]).item()
-    else:
-        assert torch.allclose(prefix, full[:, :, :prefix_length])
-        assert torch.allclose(prefix, tainted[:, :, :prefix_length])
+    mx.eval(prefix, full, tainted)
+    assert mx.allclose(prefix, full[:, :, :prefix_length]).item()
+    assert mx.allclose(prefix, tainted[:, :, :prefix_length]).item()
 
 
 def test_topk_branch_changes_the_output_and_is_off_by_default():
@@ -130,34 +117,3 @@ def test_decode_refuses_topk_rather_than_silently_dropping_it():
     attention = MLXPaTHAttention(_mlx_config())
     with pytest.raises(NotImplementedError, match="training-only"):
         attention.new_inference_cache(1)
-
-
-def test_torch_topk_matches_mlx_selection():
-    config = TernaryConfig(
-        hidden_size=HIDDEN,
-        num_attention_heads=HEADS,
-        vocab_size=256,
-        block_size=4,
-        path_window_size=1024,
-        use_topk_blocks=True,
-        topk_blocks=2,
-        topk_block_size=32,
-    )
-    torch_attention = InfiniAttention(config)
-    mlx_attention = MLXPaTHAttention(_mlx_config())
-    dim = torch_attention.head_dim
-    start = 128
-
-    keys = torch.randn(1, HEADS, SEQ, dim)
-    values = torch.randn(1, HEADS, SEQ, dim)
-    queries = torch.randn(1, HEADS, 32, dim)
-    expected = torch_attention._topk_context(queries, keys, values, start)
-
-    to_mlx = lambda t: mx.array(t.detach().numpy())
-    actual = mlx_attention._topk_context(
-        to_mlx(queries), to_mlx(keys), to_mlx(values), start
-    )
-    mx.eval(actual)
-    assert torch.allclose(
-        expected, torch.tensor(actual.tolist()), atol=1e-4
-    ), "backends disagree on retrieved context"

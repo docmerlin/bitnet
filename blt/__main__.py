@@ -1,6 +1,6 @@
-"""Command line entrypoint for the separate BLT package."""
+"""Command line entrypoint for the MLX BLT package."""
 
-from blt.train_distill import main
+from blt.mlx_train import main
 
 
 if __name__ == "__main__":

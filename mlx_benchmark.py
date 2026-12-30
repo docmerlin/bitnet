@@ -1,4 +1,4 @@
-"""Compare representative BitNet training steps on MLX and PyTorch MPS."""
+"""Benchmark representative BitNet training steps on Apple Silicon MLX."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import time
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--backend", choices=("mlx", "torch"), required=True)
+    parser.add_argument("--backend", choices=("mlx",), default="mlx")
     parser.add_argument("--optimizer", choices=("adamw", "cmud"), default="adamw")
     parser.add_argument("--steps", type=int, default=100)
     parser.add_argument("--warmup-steps", type=int, default=10)
@@ -64,15 +64,7 @@ def validate_args(args: argparse.Namespace) -> None:
         raise ValueError("sequence-length must be divisible by path-window-size")
     if args.mud_block_size < 1:
         raise ValueError("mud-block-size must be positive")
-    if args.backend != "mlx" and args.mtp_depth > 0:
-        raise ValueError("MTP benchmark is only available with MLX")
-    if args.backend != "mlx" and args.optimizer != "adamw":
-        raise ValueError("CMUD benchmark is only available with MLX")
-    if args.backend != "mlx" and args.gradient_checkpoint_scope != "none":
-        raise ValueError("Activation checkpoint benchmark is only available with MLX")
-    if args.backend != "mlx" and args.grad_accumulation_steps != 1:
-        raise ValueError("Gradient accumulation benchmark is only available with MLX")
-    if args.profile_phases and (args.backend != "mlx" or args.optimizer != "cmud"):
+    if args.profile_phases and args.optimizer != "cmud":
         raise ValueError("Phase profiling requires MLX CMUD")
     if args.profile_phases and args.grad_accumulation_steps != 1:
         raise ValueError("Phase profiling requires one gradient accumulation step")
@@ -323,100 +315,10 @@ def run_mlx(args: argparse.Namespace) -> dict[str, float]:
     return metrics
 
 
-def run_torch(args: argparse.Namespace) -> dict[str, float]:
-    import torch
-    import torch.nn as nn
-    import torch.nn.functional as F
-
-    from config import TernaryConfig
-    from layers.attn_res import AttnResStream, DepthAttnMix
-    from layers.hybrid_block import HybridTransformerBlock
-
-    if not torch.backends.mps.is_available():
-        raise RuntimeError("PyTorch MPS is unavailable")
-    device = torch.device("mps")
-    config = TernaryConfig(
-        vocab_size=args.vocab_size,
-        hidden_size=args.hidden_size,
-        num_hidden_layers=args.num_layers,
-        num_attention_heads=args.num_heads,
-        head_dim=args.hidden_size // args.num_heads,
-        intermediate_size=args.intermediate_size,
-        block_size=1,
-        path_window_size=args.path_window_size,
-        use_engram=False,
-        use_rfmoe=False,
-        num_loops=1,
-    )
-
-    class Model(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.embedding = nn.Embedding(args.vocab_size, args.hidden_size)
-            self.blocks = nn.ModuleList(HybridTransformerBlock(config, index) for index in range(args.num_layers))
-            self.norm = nn.RMSNorm(args.hidden_size)
-
-        def forward(self, tokens: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-            x = self.embedding(tokens)
-            stream = AttnResStream.start(
-                x,
-                group_size=int(config.attn_res_group_size),
-                attn_mix=self.blocks[0].attn_res_mix,
-                mlp_mix=self.blocks[0].mlp_res_mix,
-            )
-            for _ in range(args.active_loops or args.num_loops):
-                for block in self.blocks:
-                    stream = block(stream, mask, input_ids=tokens, update_memory=False)
-            return F.linear(self.norm(stream.hidden()), self.embedding.weight)
-
-    torch.manual_seed(1337)
-    model = Model().to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate, weight_decay=0.01)
-    tokens = torch.randint(
-        args.vocab_size,
-        (args.batch_size, args.sequence_length + 1),
-        device=device,
-    )
-    inputs, targets = tokens[:, :-1], tokens[:, 1:]
-    mask = torch.ones(
-        args.batch_size,
-        args.sequence_length,
-        args.sequence_length,
-        dtype=torch.bool,
-        device=device,
-    )
-
-    def train_step() -> torch.Tensor:
-        optimizer.zero_grad(set_to_none=True)
-        logits = model(inputs, mask)
-        loss = F.cross_entropy(logits.reshape(-1, args.vocab_size), targets.reshape(-1))
-        loss.backward()
-        optimizer.step()
-        return loss
-
-    for _ in range(args.warmup_steps):
-        train_step()
-    torch.mps.synchronize()
-    start = time.perf_counter()
-    loss = None
-    for _ in range(args.steps):
-        loss = train_step()
-    torch.mps.synchronize()
-    elapsed = time.perf_counter() - start
-    parameters = sum(parameter.numel() for parameter in model.parameters())
-    return {
-        "elapsed_sec": elapsed,
-        "loss": float(loss.detach()),
-        "parameters": float(parameters),
-        "steps_per_second": args.steps / elapsed,
-        "tokens_per_second": args.steps * args.batch_size * args.sequence_length / elapsed,
-    }
-
-
 def main() -> None:
     args = build_parser().parse_args()
     validate_args(args)
-    metrics = run_mlx(args) if args.backend == "mlx" else run_torch(args)
+    metrics = run_mlx(args)
     values = " | ".join(f"{key}={value:.4f}" for key, value in metrics.items())
     print(f"backend={args.backend} | {values}")
 

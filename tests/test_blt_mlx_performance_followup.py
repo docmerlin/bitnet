@@ -8,8 +8,7 @@ from blt.mlx_entropy_model import MLXByteEntropyModel, EntropyGenerationCache
 from blt.mlx_generate import GenerationStats, _DraftCache, _Patching, _run_global, _ensure_draft_prefill, generate
 from blt.mlx_layers import MLXHBitLinear
 from blt.mlx_model import MLXTernaryBLTModel
-from blt.mlx_patching import build_uniform_patch_lengths, pool_patch_representations
-from blt.patching.teacher_patcher import UniformPatcher
+from blt.mlx_patching import UniformPatcher, build_uniform_patch_lengths, pool_patch_representations
 from test_blt_mlx_generate import _config
 
 

@@ -37,17 +37,3 @@ def test_cosine_still_decays_from_the_first_post_warmup_step() -> None:
 
 def test_wsd_holds_the_floor_past_the_end() -> None:
     assert _wsd(TOTAL * 2) == pytest.approx(0.1)
-
-
-def test_the_two_implementations_agree() -> None:
-    # mlx_convert reconstructs a PyTorch run's LR from training.schedules and
-    # refuses the checkpoint on a mismatch, so a schedule that exists on only one
-    # side is a conversion failure waiting to happen. WSD was added to the MLX
-    # copy first and this is what keeps the pair honest.
-    from training.schedules import lr_schedule_multiplier
-
-    for schedule in ("cosine", "wsd"):
-        for step in range(0, TOTAL + 1, 7):
-            mine = lr_multiplier(step, TOTAL, WARMUP, COOLDOWN, 0.1, schedule)
-            shared = lr_schedule_multiplier(step, TOTAL, WARMUP, COOLDOWN, 0.1, schedule)
-            assert abs(mine - shared) < 1e-9, (schedule, step, mine, shared)
