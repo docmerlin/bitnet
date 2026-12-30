@@ -229,7 +229,8 @@ class MLXHNetTrainer:
             if hasattr(inner_main, "main_config")
             else None
         )
-        has_ckpt = bool(getattr(inner_main, "checkpoint_activations", False))
+        ckpt_val = getattr(inner_main, "checkpoint_activations", False)
+        has_ckpt = bool(ckpt_val) and ckpt_val != "none"
         use_step_ste = (
             bool(self.config.step_ste_weight_cache)
             if self.config.step_ste_weight_cache is not None
@@ -393,20 +394,39 @@ class MLXHNetTrainer:
         self._raw_loss_and_grad = nn.value_and_grad(self.model, loss_fn)
         self._compiled_steps: dict[tuple[int | None, int | None, float | None], object] = {}
 
+        def _scale_and_clip(gradients, inv_accum: mx.array):
+            """Fuse gradient averaging (1/accum) with global-norm clipping in one pass."""
+            flat = tree_flatten(gradients)
+            sq_norms = [mx.sum(g.astype(mx.float32) ** 2) for _, g in flat]
+            raw_norm = mx.sqrt(mx.sum(mx.stack(sq_norms)))
+            grad_norm = raw_norm * inv_accum
+            if self.config.grad_clip <= 0.0:
+                eff_scale = inv_accum
+            else:
+                clip_scale = mx.minimum(
+                    mx.array(self.config.grad_clip, dtype=mx.float32) / mx.maximum(grad_norm, 1e-6),
+                    mx.array(1.0, dtype=mx.float32),
+                )
+                eff_scale = inv_accum * clip_scale
+            scaled = tree_unflatten([(name, (g * eff_scale).astype(g.dtype)) for name, g in flat])
+            return scaled, grad_norm
+
+        self._scale_and_clip = _scale_and_clip
+
         if self.config.compile_step:
             state = [self.model.state, self.optimizer.state]
 
-            def apply_fn(gradients, lr_scale, mud_mom):
+            def apply_fn(gradients, lr_scale, mud_mom, inv_accum):
                 self.optimizer.set_lr_multiplier(lr_scale)
                 self.optimizer.set_mud_momentum(mud_mom)
-                clipped, grad_norm = clip_gradients(gradients, self.config.grad_clip)
+                clipped, grad_norm = _scale_and_clip(gradients, inv_accum)
                 self.optimizer.update(self.model, clipped)
                 return grad_norm
 
-            def apply_mud_only_fn(gradients, lr_scale, mud_mom):
+            def apply_mud_only_fn(gradients, lr_scale, mud_mom, inv_accum):
                 self.optimizer.set_lr_multiplier(lr_scale)
                 self.optimizer.set_mud_momentum(mud_mom)
-                clipped, grad_norm = clip_gradients(gradients, self.config.grad_clip)
+                clipped, grad_norm = _scale_and_clip(gradients, inv_accum)
                 self.optimizer.update_mud_only(self.model, clipped)
                 return grad_norm
 
@@ -416,9 +436,15 @@ class MLXHNetTrainer:
                 if self.config.clion_interval > 1
                 else None
             )
+            self._compiled_grad_add = (
+                mx.compile(lambda a, b: tree_map(lambda x, y: x + y, a, b))
+                if self.config.grad_accumulation_steps > 1
+                else None
+            )
         else:
             self._apply_step = None
             self._apply_mud_only_step = None
+            self._compiled_grad_add = None
 
     def active_loops_at(self, step_index: int) -> int | None:
         if self._max_loops is None or self._max_loops <= 1:
@@ -753,8 +779,11 @@ class MLXHNetTrainer:
                 ) = aux
                 if total_grad is None:
                     total_grad = grads
+                elif self._compiled_grad_add is not None:
+                    total_grad = self._compiled_grad_add(total_grad, grads)
                 else:
                     total_grad = tree_map(lambda a, b: a + b, total_grad, grads)
+                del grads
                 loss_acc = loss_acc + loss
                 ce_acc = ce_acc + ce_loss
                 ratio_acc = ratio_acc + ratio_loss
@@ -814,9 +843,8 @@ class MLXHNetTrainer:
 
                 _rfmoe_defer_ema.reset(defer_tok)
 
+        inv_accum = 1.0 / accum if accum > 1 else 1.0
         if accum > 1:
-            inv_accum = 1.0 / accum
-            total_grad = tree_map(lambda g: g * inv_accum, total_grad)
             loss_acc = loss_acc * inv_accum
             ce_acc = ce_acc * inv_accum
             ratio_acc = ratio_acc * inv_accum
@@ -838,21 +866,24 @@ class MLXHNetTrainer:
         lr_scale = lr / max(self.config.learning_rate, 1e-12)
         mud_mom = self.optimizer.momentum_at(step_index, self.config.mud_momentum_warmup)
         full_update = self.optimizer.should_update_clion(step_index)
+        inv_accum_arr = mx.array(inv_accum, dtype=mx.float32)
         if self._apply_step is not None:
             lr_arr = mx.array(lr_scale, dtype=mx.float32)
             mom_arr = mx.array(mud_mom, dtype=mx.float32)
             if full_update or self._apply_mud_only_step is None:
-                grad_norm = self._apply_step(total_grad, lr_arr, mom_arr)
+                grad_norm = self._apply_step(total_grad, lr_arr, mom_arr, inv_accum_arr)
             else:
-                grad_norm = self._apply_mud_only_step(total_grad, lr_arr, mom_arr)
+                grad_norm = self._apply_mud_only_step(total_grad, lr_arr, mom_arr, inv_accum_arr)
         else:
             self.optimizer.set_lr_multiplier(lr_scale)
             self.optimizer.set_mud_momentum(mud_mom)
-            clipped, grad_norm = clip_gradients(total_grad, self.config.grad_clip)
+            clipped, grad_norm = self._scale_and_clip(total_grad, inv_accum_arr)
             if full_update:
                 self.optimizer.update(self.model, clipped)
             else:
                 self.optimizer.update_mud_only(self.model, clipped)
+            del clipped
+        del total_grad
 
         eval_items = [
             self.model.state,
@@ -1343,6 +1374,24 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--per-tensor-weight-scale", action="store_true")
     parser.add_argument("--mud-max-row-rms", type=float, default=None)
     parser.add_argument("--bitnet-checkpoint-recurrent", action="store_true")
+    parser.add_argument(
+        "--bitnet-checkpoint",
+        type=str,
+        default=None,
+        choices=[
+            "none",
+            "recurrent",
+            "all",
+            "attn",
+            "moe",
+            "mlp",
+            "every2",
+            "recurrent_attn",
+            "recurrent_moe",
+            "recurrent_every2",
+        ],
+        help="Selective activation checkpointing scope for the inner BitNet/RFMoE core.",
+    )
     parser.add_argument("--bitnet-recurrent-quantized-matmul", action="store_true")
     parser.add_argument("--no-span-conditioning", action="store_true")
     parser.add_argument("--no-adaptive-looping", action="store_true")
@@ -1557,10 +1606,15 @@ def main() -> None:
             ffn_subln=bitloom_opts["ffn_subln"],
             per_tensor_weight_scale=args.per_tensor_weight_scale,
         )
+        ckpt_mode = (
+            args.bitnet_checkpoint
+            if args.bitnet_checkpoint is not None
+            else ("recurrent" if args.bitnet_checkpoint_recurrent else False)
+        )
         main_network = MLXBitNetMainNetwork(
             cfg,
             main_cfg,
-            checkpoint_activations="recurrent" if args.bitnet_checkpoint_recurrent else False,
+            checkpoint_activations=ckpt_mode,
             recurrent_quantized_matmul=args.bitnet_recurrent_quantized_matmul,
             span_conditioning=not args.no_span_conditioning,
             adaptive_looping=not args.no_adaptive_looping,

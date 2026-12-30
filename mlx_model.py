@@ -2792,6 +2792,19 @@ class MLXPaTHInferenceCache:
         ]
 
 
+def _resolve_block_checkpoint(checkpoint_activations: bool | str) -> tuple[bool, bool]:
+    """Map block checkpoint mode to ``(checkpoint_attn_and_engram, checkpoint_mlp)``."""
+    if checkpoint_activations is False or checkpoint_activations == "none":
+        return False, False
+    if checkpoint_activations is True or checkpoint_activations == "all":
+        return True, True
+    if checkpoint_activations == "attn":
+        return True, False
+    if checkpoint_activations in ("moe", "mlp"):
+        return False, True
+    raise ValueError(f"unsupported block checkpoint mode: {checkpoint_activations!r}")
+
+
 class MLXHybridBlock(nn.Module):
     def __init__(self, config: MLXBitNetConfig, layer_id: int):
         super().__init__()
@@ -2975,26 +2988,27 @@ class MLXHybridBlock(nn.Module):
         input_ids: mx.array,
         segment_ids: mx.array | None = None,
         update_memory: bool = True,
-        checkpoint_activations: bool = False,
+        checkpoint_activations: bool | str = False,
         cond: mx.array | None = None,
         *,
         persist_memory: bool = False,
     ) -> mx.array:
+        ckpt_attn, ckpt_mlp = _resolve_block_checkpoint(checkpoint_activations)
         if self.engram is not None:
-            run_engram = activation_checkpoint(self.engram) if checkpoint_activations else self.engram
+            run_engram = activation_checkpoint(self.engram) if ckpt_attn else self.engram
             x = x + run_engram(x, input_ids, segment_ids)
         if not self.skip_attn:
             attention = self._mixer(
                 self._attn_norm(x, cond),
                 segment_ids,
                 update_memory,
-                checkpoint_activations,
+                ckpt_attn,
                 persist_memory=persist_memory,
             )
             x = self.attn_post(x + self.attn_scale * mx.sigmoid(self.attn_gate) * attention)
         if self.skip_mlp:
             return x
-        output = self._norm_mlp(x, cond, checkpoint_activations)
+        output = self._norm_mlp(x, cond, ckpt_mlp)
         return self.mlp_post(x + self.mlp_scale * output)
 
     def forward_kimi(
@@ -3003,7 +3017,7 @@ class MLXHybridBlock(nn.Module):
         input_ids: mx.array,
         segment_ids: mx.array | None = None,
         update_memory: bool = True,
-        checkpoint_activations: bool = False,
+        checkpoint_activations: bool | str = False,
         *,
         attn_runner=None,
         engram_runner=None,
@@ -3011,6 +3025,7 @@ class MLXHybridBlock(nn.Module):
         persist_memory: bool = False,
     ) -> MLXAttnResStream:
         """Kimi Block AttnRes step. ``attn_runner`` overrides train attn for decode paths."""
+        ckpt_attn, ckpt_mlp = _resolve_block_checkpoint(checkpoint_activations)
         stream.attn_mix = self.attn_res_mix
         stream.mlp_mix = self.mlp_res_mix
 
@@ -3020,7 +3035,7 @@ class MLXHybridBlock(nn.Module):
                 if engram_runner is not None:
                     engram_delta = engram_runner(h)
                 else:
-                    run_engram = activation_checkpoint(self.engram) if checkpoint_activations else self.engram
+                    run_engram = activation_checkpoint(self.engram) if ckpt_attn else self.engram
                     engram_delta = run_engram(h, input_ids, segment_ids)
                 stream.add_sublayer(engram_delta)
                 h = h + engram_delta
@@ -3032,7 +3047,7 @@ class MLXHybridBlock(nn.Module):
                     self._attn_norm(h, cond),
                     segment_ids,
                     update_memory,
-                    checkpoint_activations,
+                    ckpt_attn,
                     persist_memory=persist_memory,
                 )
             stream.add_sublayer(mx.sigmoid(self.attn_gate) * attention)
@@ -3042,13 +3057,13 @@ class MLXHybridBlock(nn.Module):
             if engram_runner is not None:
                 delta = engram_runner(h)
             else:
-                run_engram = activation_checkpoint(self.engram) if checkpoint_activations else self.engram
+                run_engram = activation_checkpoint(self.engram) if ckpt_attn else self.engram
                 delta = run_engram(h, input_ids, segment_ids)
             stream.add_sublayer(delta)
 
         if not self.skip_mlp:
             h = stream.mix_mlp()
-            stream.add_sublayer(self._norm_mlp(h, cond, checkpoint_activations))
+            stream.add_sublayer(self._norm_mlp(h, cond, ckpt_mlp))
         stream.close_layer()
         return stream
 
@@ -4409,7 +4424,7 @@ class MLXBitNet(nn.Module):
         tokens: mx.array,
         segment_ids: mx.array | None,
         update_memory: bool,
-        checkpoint: bool,
+        checkpoint: bool | str,
         cond: mx.array | None = None,
         *,
         persist_memory: bool = False,
@@ -4419,12 +4434,14 @@ class MLXBitNet(nn.Module):
             return seed
         if not self._kimi_mode:
             x = seed
-            for block in blocks:
-                x = block(x, tokens, segment_ids, update_memory, checkpoint, cond, persist_memory=persist_memory)
+            for idx, block in enumerate(blocks):
+                blk_ckpt = (idx % 2 == 0) if checkpoint == "every2" else checkpoint
+                x = block(x, tokens, segment_ids, update_memory, blk_ckpt, cond, persist_memory=persist_memory)
             return x
         stream = self._new_attn_stream(seed)
-        for block in blocks:
-            stream = block(stream, tokens, segment_ids, update_memory, checkpoint, cond, persist_memory=persist_memory)
+        for idx, block in enumerate(blocks):
+            blk_ckpt = (idx % 2 == 0) if checkpoint == "every2" else checkpoint
+            stream = block(stream, tokens, segment_ids, update_memory, blk_ckpt, cond, persist_memory=persist_memory)
         return stream.hidden()
 
     def _run_decode_stack(
@@ -4505,8 +4522,39 @@ class MLXBitNet(nn.Module):
         if loops < 1:
             raise ValueError("num_loops must be positive")
         checkpoint_scope = "all" if checkpoint_activations is True else checkpoint_activations or "none"
-        if checkpoint_scope not in ("none", "recurrent", "all"):
-            raise ValueError("checkpoint_activations must be none, recurrent, or all")
+        _valid_ckpt_scopes = (
+            "none",
+            "recurrent",
+            "all",
+            "attn",
+            "moe",
+            "mlp",
+            "every2",
+            "recurrent_attn",
+            "recurrent_moe",
+            "recurrent_every2",
+        )
+        if checkpoint_scope not in _valid_ckpt_scopes:
+            raise ValueError(
+                f"checkpoint_activations must be one of {_valid_ckpt_scopes}, got {checkpoint_scope!r}"
+            )
+        outer_ckpt: bool | str = (
+            False
+            if checkpoint_scope in ("none", "recurrent", "recurrent_attn", "recurrent_moe", "recurrent_every2")
+            else (True if checkpoint_scope == "all" else checkpoint_scope)
+        )
+        rec_ckpt: bool | str = {
+            "none": False,
+            "all": True,
+            "recurrent": True,
+            "attn": "attn",
+            "moe": "moe",
+            "mlp": "mlp",
+            "every2": "every2",
+            "recurrent_attn": "attn",
+            "recurrent_moe": "moe",
+            "recurrent_every2": "every2",
+        }[checkpoint_scope]
 
         if (
             mod_loop_capacity is not None
@@ -4536,7 +4584,7 @@ class MLXBitNet(nn.Module):
                 tokens,
                 segment_ids,
                 True,
-                checkpoint_scope in ("recurrent", "all"),
+                rec_ckpt,
                 cond,
                 persist_memory=persist_memory,
             )
@@ -4560,7 +4608,7 @@ class MLXBitNet(nn.Module):
                 tokens,
                 segment_ids,
                 True,
-                checkpoint_scope == "all",
+                outer_ckpt,
                 cond,
                 persist_memory=persist_memory,
             )
@@ -4690,7 +4738,7 @@ class MLXBitNet(nn.Module):
                                     sub_tokens,
                                     sub_seg,
                                     loop_index == loops - 1,
-                                    checkpoint_scope in ("recurrent", "all"),
+                                    rec_ckpt,
                                     cond,
                                     persist_memory=persist_memory,
                                 )
@@ -4723,7 +4771,7 @@ class MLXBitNet(nn.Module):
                                 tokens,
                                 segment_ids,
                                 loop_index == loops - 1,
-                                checkpoint_scope in ("recurrent", "all"),
+                                rec_ckpt,
                                 cond,
                                 persist_memory=persist_memory,
                             )
@@ -4763,7 +4811,7 @@ class MLXBitNet(nn.Module):
                 tokens,
                 segment_ids,
                 True,
-                checkpoint_scope == "all",
+                outer_ckpt,
                 cond,
                 persist_memory=persist_memory,
             )

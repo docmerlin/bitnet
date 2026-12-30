@@ -3659,3 +3659,75 @@ def test_step_ste_weight_cache_parity(tmp_path, ckpt: bool) -> None:
         assert diff < 2e-3, f"param {k} diverged: {diff}"
 
 
+def test_selective_checkpointing_and_fused_accum_parity(tmp_path) -> None:
+    """Selective Attn/MoE/every2 checkpointing & fused 1/accum scale-clip must match baseline."""
+    small_cfg = bitloom_config(
+        num_stages=2,
+        stage_dims=(32, 48, 64),
+        encoder_layers=(1, 1),
+        decoder_layers=(1, 1),
+        target_ratios=(2.0, 2.0),
+        stage_capacity_factors=(1.25, 1.05),
+        capacity_align=8,
+        mamba_d_state=8,
+        mamba_head_dim=16,
+        mamba_chunk_size=16,
+        n_layers_main=4,
+        n_heads_main=4,
+        ffn_multiplier_main=2.0,
+        byte_ngram_embeddings=False,
+        core_engram=False,
+    )
+    raw = b"Selective checkpointing splits PaTH attention and RFMoE recomputation cleanly.\n" * 64
+    cpath = write_byte_corpus(tmp_path / "sel_ckpt.txt", raw)
+    corpus = ByteCorpus([cpath], seq_len=64, offset=small_cfg.offset)
+
+    ref_loss = None
+    ref_gn = None
+    for mode in ("none", "attn", "moe", "every2", "recurrent_attn", "recurrent_moe", "recurrent_every2", "all"):
+        mx.random.seed(515)
+        mcfg = main_config_for(
+            small_cfg,
+            num_loops=2,
+            path_window_size=64,
+            use_rfmoe=True,
+            rfmoe_backend="metal",
+            rfmoe_num_experts=4,
+            rfmoe_expert_dim=32,
+            rfmoe_rank=16,
+        )
+        model = build_bitloom(
+            small_cfg,
+            mcfg,
+            checkpoint_activations=mode,
+            adaptive_looping=True,
+            mod_loop_capacity=None,
+            hidden_loop_gate=False,
+        )
+        model.set_dtype(mx.bfloat16)
+        mx.eval(model.parameters())
+        tr = MLXHNetTrainer(
+            model,
+            corpus,
+            HNetTrainingConfig(
+                steps=1,
+                batch_size=2,
+                grad_accumulation_steps=3,
+                learning_rate=1e-3,
+                fallback_learning_rate=3e-4,
+                mud_eight_bit=True,
+                compile_step=True,
+                log_every=10,
+                seed=11,
+            ),
+        )
+        hist = tr.train(log_fn=lambda _: None)
+        if ref_loss is None:
+            ref_loss = hist[0]["loss"]
+            ref_gn = hist[0]["grad_norm"]
+        else:
+            assert abs(hist[0]["loss"] - ref_loss) < 1e-4, (mode, hist[0]["loss"], ref_loss)
+            assert abs(hist[0]["grad_norm"] - ref_gn) < 2e-3, (mode, hist[0]["grad_norm"], ref_gn)
+
+
+
