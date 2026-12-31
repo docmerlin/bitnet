@@ -1431,6 +1431,7 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dechunk-offset-conditioning", action="store_true", default=None)
     parser.add_argument("--no-dechunk-offset-conditioning", action="store_true")
     parser.add_argument("--mtp-depth", type=int, default=None)
+    parser.add_argument("--mtp-mode", type=str, choices=["sequential", "parallel"], default=None)
     parser.add_argument("--mtp-loss-coef", type=float, default=0.3)
     parser.add_argument("--byte-ngram-embeddings", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--byte-ngram-vocab-size", type=int, default=None)
@@ -1548,6 +1549,7 @@ def _resolve_cli_configs(args: argparse.Namespace) -> tuple[TernaryHNetConfig, i
             )
         ),
         mtp_depth=int(args.mtp_depth) if args.mtp_depth is not None else base_cfg.mtp_depth,
+        mtp_mode=str(args.mtp_mode) if args.mtp_mode is not None else base_cfg.mtp_mode,
         byte_ngram_embeddings=(
             base_cfg.byte_ngram_embeddings
             if args.byte_ngram_embeddings is None

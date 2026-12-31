@@ -89,11 +89,11 @@ class TernaryHNetConfig:
     mid_fixed_scale: float | None = None
 
     # Optional byte-level Multi-Token Prediction / EAGLE-3 sequential drafter.
-    # - "parallel": independent Medusa-style linear heads (`mtp_transforms`)
-    # - "sequential": 1-layer recurrent hidden-state drafter (`mtp_drafter`)
+    # - "sequential" (default): 1-layer recurrent hidden-state drafter (`mtp_drafter`)
     #   conditioning step k+1 on [h_k, byte_embed(draft_k)] (DeepSeek-V3 / EAGLE-3).
+    # - "parallel" (legacy): independent Medusa-style linear heads (`mtp_transforms`).
     mtp_depth: int = 0
-    mtp_mode: str = "parallel"
+    mtp_mode: str = "sequential"
     mtp_drafter_ffn_mult: float = 2.0
 
     # Optional #1: Stage-0 byte-level hash n-gram embeddings (BLT Eq. 3).

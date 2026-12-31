@@ -3320,7 +3320,7 @@ def test_reasoning_sft_high_cap_and_uncapped_mod_loop_and_warm_start(tmp_path) -
     assert len(loaded_keys) > 0
     assert any("loop_gate_proj" in k for k in newly_init)
     assert any("loop_hidden_gate" in k for k in newly_init)
-    assert any(k.startswith("mtp_transforms.") for k in newly_init)
+    assert any(k.startswith("mtp_drafter.") for k in newly_init)
     assert mx.array_equal(sft_model.byte_embeddings.weight, base_model.byte_embeddings.weight).item()
 
     # 3. Un-capped MoD-Loop (cap=1.0): 0% overflow, 0.0 ratio loss, compiled training, exact parity & R=6 eval.
