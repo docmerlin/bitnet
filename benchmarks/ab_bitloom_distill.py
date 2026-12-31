@@ -262,6 +262,13 @@ def run_arm(
 def main() -> None:
     parser = argparse.ArgumentParser(description="A/B: Pure CE vs Byte-Trie KL distillation on BitLoom-3S.")
     parser.add_argument("--shard", type=str, default="runs/bitloom_distill_ab/teacher_shard.npz")
+    parser.add_argument(
+        "--arm",
+        type=str,
+        action="append",
+        default=None,
+        help="Optional arm spec NAME=SHARD_PATH[:ALPHA[:TEMP]] (repeatable; overrides default 3-arm sweep)",
+    )
     parser.add_argument("--corpus-dir", type=str, default="runs/corpora/bitloom_mix_v1")
     parser.add_argument("--out-dir", type=str, default="runs/bitloom_distill_ab")
     parser.add_argument("--steps", type=int, default=160)
@@ -275,22 +282,35 @@ def main() -> None:
 
     manifest = json.loads((Path(args.corpus_dir) / "manifest.json").read_text(encoding="utf-8"))
     val_slices = _load_val_slices(manifest, seq_len=1024, seqs_per_domain=24)
-    corpus = DistillByteCorpus(args.shard, seq_len=args.seq_len, offset=4)
 
-    arms = [
-        ("pure_ce", 0.0, 1.0),
-        ("distill_a08_T1", 0.8, 1.0),
-        ("distill_a09_T15", 0.9, 1.5),
-    ]
+    arm_specs: list[tuple[str, str, float, float]] = []
+    if args.arm:
+        for spec in args.arm:
+            name, rest = spec.split("=", 1)
+            parts = rest.split(":")
+            shard_p = parts[0]
+            alpha = float(parts[1]) if len(parts) > 1 else 0.8
+            temp = float(parts[2]) if len(parts) > 2 else 1.0
+            arm_specs.append((name, shard_p, alpha, temp))
+    else:
+        arm_specs = [
+            ("pure_ce", args.shard, 0.0, 1.0),
+            ("distill_a08_T1", args.shard, 0.8, 1.0),
+            ("distill_a09_T15", args.shard, 0.9, 1.5),
+        ]
+
+    corpus_cache: dict[str, DistillByteCorpus] = {}
     results = []
-    for name, alpha, temp in arms:
+    for name, shard_p, alpha, temp in arm_specs:
+        if shard_p not in corpus_cache:
+            corpus_cache[shard_p] = DistillByteCorpus(shard_p, seq_len=args.seq_len, offset=4)
         results.append(
             run_arm(
                 name,
                 alpha=alpha,
                 temperature=temp,
                 lr=args.lr,
-                corpus=corpus,
+                corpus=corpus_cache[shard_p],
                 val_slices=val_slices,
                 steps=args.steps,
                 batch_size=args.batch_size,
@@ -306,9 +326,11 @@ def main() -> None:
     print("\n=== SUMMARY ===", flush=True)
     base = results[0]["best_val_bpb"]
     for r in results:
+        best_pt = min(r["val_curve"], key=lambda p: p["val_bpb"])
         print(
-            f"  {r['name']:14s} (alpha={r['alpha']:.1f}) | best_val={r['best_val_bpb']:.3f} "
-            f"({r['best_val_bpb'] - base:+.3f}) @ step {r['best_step']:3d} | "
+            f"  {r['name']:16s} (alpha={r['alpha']:.1f}) | best_val={r['best_val_bpb']:.3f} "
+            f"({r['best_val_bpb'] - base:+.3f}) @ step {r['best_step']:4d} "
+            f"[T={best_pt['text_bpb']:.3f} M={best_pt['math_bpb']:.3f} C={best_pt['code_bpb']:.3f}] | "
             f"final={r['final_val_bpb']:.3f} | {r['steady_bps']/1e3:.1f} KB/s | {r['peak_gib']:.2f} GiB",
             flush=True,
         )

@@ -12,6 +12,7 @@ from hnet.distill import (
     build_byte_vocab,
     merge_distill_shards,
     project_bpe_topk_to_bytes,
+    save_distill_mmap,
     save_distill_shard,
     slice_utf8_windows,
     soft_byte_kl_loss,
@@ -215,7 +216,7 @@ def test_mlx_hnet_trainer_compiled_distill_step_and_cli(tmp_path) -> None:
     args = parser.parse_args(
         ["--distill-shard", str(shard), "--distill-alpha", "0.75", "--distill-temperature", "1.2"]
     )
-    assert args.distill_shard == str(shard)
+    assert args.distill_shard == [str(shard)]
     assert args.distill_alpha == pytest.approx(0.75)
     assert args.distill_temperature == pytest.approx(1.2)
 
@@ -383,3 +384,58 @@ def test_slice_utf8_windows_and_heterogeneous_alignment_merge(tmp_path) -> None:
     assert (np.sum(m_probs, axis=-1) > 0.9).all()
     d5 = {int(m_data["target_ids"][5, k]): float(m_probs[5, k]) for k in range(4) if m_probs[5, k] > 0}
     assert ord("r") in d5 and ord("x") in d5
+
+
+def test_multishard_and_mmap_distill_byte_corpus(tmp_path) -> None:
+    """Verify multi-.npz directory LRU rotation and zero-copy mmap shard directory support."""
+    shard_dir = tmp_path / "shards"
+    shard_dir.mkdir()
+
+    # Shard 0: bytes 40..87 (48 bytes), Shard 1: bytes 100..163 (64 bytes), Shard 2 (mmap): bytes 170..225 (56 bytes)
+    specs = [
+        ("00_s0.npz", np.arange(40, 88, dtype=np.uint8), False),
+        ("01_s1.npz", np.arange(100, 164, dtype=np.uint8), False),
+        ("02_s2_mmap", np.arange(170, 226, dtype=np.uint8), True),
+    ]
+    for name, raw, is_mmap in specs:
+        ids = np.zeros((len(raw), 2), dtype=np.uint8)
+        ids[:, 0] = raw
+        probs = np.zeros((len(raw), 2), dtype=np.float32)
+        probs[:, 0] = 1.0
+        if is_mmap:
+            save_distill_mmap(shard_dir / name, raw, ids, probs, quantize_uint8=True)
+        else:
+            save_distill_shard(shard_dir / name, raw, ids, probs, quantize_uint8=True)
+
+    L = 16
+    corpus = DistillByteCorpus(shard_dir, seq_len=L, offset=4, max_loaded_shards=1)
+    assert corpus.num_shards == 3
+    assert corpus.total_bytes == 48 + 64 + 56
+    # Valid window counts never cross shard boundaries: (48-16) + (64-16) + (56-16) = 32 + 48 + 40 = 120
+    assert len(corpus) == (48 - L) + (64 - L) + (56 - L)
+
+    # Pull indices hitting all 3 shards including boundary starts and last valid starts.
+    idxs = np.array([0, 31, 32, 79, 80, 119], dtype=np.int64)
+    b = corpus.batch(idxs)
+    assert b["tokens"].shape == (6, L)
+    # Every window's next-byte teacher_id[:, :-1, 0] must exactly match tokens[:, 1:] (no cross-shard stitching!)
+    assert np.array_equal(b["teacher_ids"][:, :-1, 0], b["tokens"][:, 1:])
+    assert int(b["tokens"][0, 0]) == 40 + 4
+    assert int(b["tokens"][2, 0]) == 100 + 4
+    assert int(b["tokens"][4, 0]) == 170 + 4
+    # LRU cache respected max_loaded_shards=1 for .npz shards while mmap stays zero-copy
+    assert len(corpus._npz_cache) <= 1
+
+    sb = corpus.sample_batch(8, np.random.default_rng(42))
+    assert mx.array_equal(sb["teacher_ids"][:, :, 0], sb["tokens"][:, 1:]).item()
+
+    # Also verify merge_distill_shards(..., mmap_out=True) roundtrips into DistillByteCorpus
+    merged_mmap = merge_distill_shards(
+        [shard_dir / "00_s0.npz", shard_dir / "00_s0.npz"],
+        tmp_path / "merged_mmap",
+        mmap_out=True,
+    )
+    mc = DistillByteCorpus(merged_mmap, seq_len=L, offset=4)
+    assert mc.total_bytes == 48
+    assert mc.num_shards == 1
+    assert np.array_equal(mc.raw_bytes, np.arange(40, 88, dtype=np.uint8))

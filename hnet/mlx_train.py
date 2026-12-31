@@ -1488,7 +1488,13 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--clion-interval", type=int, default=1)
     parser.add_argument("--mud-master-dtype", choices=("float32", "float16", "bfloat16"), default="float16")
     parser.add_argument("--lr", type=float, default=2e-3)
-    parser.add_argument("--distill-shard", type=str, default=None, help="Optional Byte-Trie KL .npz shard for soft teacher distillation")
+    parser.add_argument(
+        "--distill-shard",
+        type=str,
+        nargs="+",
+        default=None,
+        help="Optional Byte-Trie KL .npz shard(s), mmap shard dir(s), or directory of shards",
+    )
     parser.add_argument("--distill-alpha", type=float, default=0.8, help="Soft Byte-Trie KL blend weight when --distill-shard is set (default: 0.8)")
     parser.add_argument("--distill-temperature", type=float, default=1.0, help="Distillation temperature (default: 1.0)")
     parser.add_argument("--save-dir", type=str, default=None)

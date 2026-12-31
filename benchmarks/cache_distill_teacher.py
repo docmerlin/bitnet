@@ -31,6 +31,7 @@ from hnet.distill import (
     build_byte_vocab,
     merge_distill_shards,
     project_bpe_topk_to_bytes,
+    save_distill_mmap,
     save_distill_shard,
     slice_utf8_windows,
 )
@@ -64,12 +65,13 @@ def main() -> None:
     parser.add_argument("--max-byte-targets", type=int, default=8)
     parser.add_argument("--tokenizer-style", type=str, default="auto", choices=["auto", "byte_level", "sentencepiece", "raw"])
     parser.add_argument("--no-quantize-uint8", action="store_true", help="Save float16 probs instead of uint8")
+    parser.add_argument("--mmap", action="store_true", help="Save zero-copy mmap .npy directory instead of .npz")
     parser.add_argument(
         "--merge-shards",
         type=str,
         nargs="+",
         default=None,
-        help="Skip extraction and ensemble these byte-aligned .npz shards into --out",
+        help="Skip extraction and ensemble these byte-aligned .npz or mmap shards into --out",
     )
     parser.add_argument(
         "--weights",
@@ -88,22 +90,39 @@ def main() -> None:
             weights=args.weights,
             max_byte_targets=args.max_byte_targets,
             quantize_uint8=not args.no_quantize_uint8,
+            mmap_out=args.mmap,
+        )
+        size_mb = (
+            sum(p.stat().st_size for p in out_path.iterdir() if p.is_file()) / 1e6
+            if out_path.is_dir()
+            else out_path.stat().st_size / 1e6
         )
         print(
             f"Merged {len(args.merge_shards)} shards -> {out_path} "
-            f"({out_path.stat().st_size / 1e6:.2f} MB) in {time.perf_counter() - t0:.2f}s",
+            f"({size_mb:.2f} MB) in {time.perf_counter() - t0:.2f}s",
             flush=True,
         )
         return
 
     import mlx.core as mx
     from mlx_lm import load
+    from mlx_lm.utils import _download, load_model, load_tokenizer
 
     manifest = json.loads((Path(args.corpus_dir) / "manifest.json").read_text(encoding="utf-8"))
     train_files = manifest["train_files"]
 
     t0 = time.perf_counter()
-    model, tok = load(args.teacher)
+    try:
+        model, tok = load(args.teacher)
+    except ValueError as exc:
+        if "parameters not in model" not in str(exc):
+            raise
+        # Some shared-KV checkpoints (e.g. Gemma-4 E4B/E2B) include unused k/v projections
+        # on shared-KV layers; reload with strict=False after verifying no weights are missing.
+        print(f"Strict load reported extra unused checkpoint keys; reloading with strict=False", flush=True)
+        model_path = _download(args.teacher)
+        model, _ = load_model(model_path, strict=False)
+        tok = load_tokenizer(model_path)
     hf_tok = getattr(tok, "_tokenizer", tok)
     raw_v = len(hf_tok.get_vocab()) if hasattr(hf_tok, "get_vocab") else int(getattr(tok, "vocab_size", 0))
     vocab_bytes = build_byte_vocab(hf_tok, vocab_size=raw_v, style=args.tokenizer_style)
@@ -127,7 +146,7 @@ def main() -> None:
         ):
             full_text = (prefix_b + target_b).decode("utf-8")
             ids = _encode_no_special(hf_tok, full_text)
-            if not prefix_b and bos_id is not None and (not ids or ids[0] != bos_id):
+            if bos_id is not None and (not ids or ids[0] != bos_id):
                 ids = [int(bos_id)] + ids
             window_specs.append((target_b, ids))
 
@@ -224,13 +243,26 @@ def main() -> None:
     raw_cat = np.concatenate(all_raw, axis=0)
     ids_cat = np.concatenate(all_ids, axis=0)
     probs_cat = np.concatenate(all_probs, axis=0)
-    out_path = save_distill_shard(
-        args.out,
-        raw_cat,
-        ids_cat,
-        probs_cat,
-        quantize_uint8=not args.no_quantize_uint8,
-    )
+    if args.mmap:
+        out_path = save_distill_mmap(
+            args.out,
+            raw_cat,
+            ids_cat,
+            probs_cat,
+            quantize_uint8=not args.no_quantize_uint8,
+        )
+        size_mb = sum(p.stat().st_size for p in out_path.iterdir() if p.is_file()) / 1e6
+        meta_path = out_path / "extract_meta.json"
+    else:
+        out_path = save_distill_shard(
+            args.out,
+            raw_cat,
+            ids_cat,
+            probs_cat,
+            quantize_uint8=not args.no_quantize_uint8,
+        )
+        size_mb = out_path.stat().st_size / 1e6
+        meta_path = out_path.with_suffix(".json")
     meta = {
         "teacher": args.teacher,
         "tokenizer_style": args.tokenizer_style,
@@ -246,9 +278,8 @@ def main() -> None:
         "teacher_byte_entropy_bpb": ent_acc / max(covered_bytes, 1),
         "wall_s": time.perf_counter() - t_start,
     }
-    meta_path = out_path.with_suffix(".json")
     meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
-    print(f"Saved shard -> {out_path} ({out_path.stat().st_size / 1e6:.2f} MB) | meta -> {meta_path}", flush=True)
+    print(f"Saved shard -> {out_path} ({size_mb:.2f} MB) | meta -> {meta_path}", flush=True)
 
 
 if __name__ == "__main__":

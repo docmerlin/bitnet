@@ -17,12 +17,14 @@ BitLoom's raw byte-level output head without vocabulary mismatch:
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass
 import difflib
 import json
 from pathlib import Path
 import re
 from typing import Sequence
+import zipfile
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -472,6 +474,115 @@ def save_distill_shard(
     return out
 
 
+def save_distill_mmap(
+    dir_path: str | Path,
+    raw_bytes: np.ndarray,
+    byte_target_ids: np.ndarray,
+    byte_target_probs: np.ndarray,
+    *,
+    quantize_uint8: bool = True,
+) -> Path:
+    """Save projected byte-level targets as zero-copy ``mmap``-able ``.npy`` files in ``dir_path``.
+
+    Unlike compressed ``.npz``, an ``mmap`` directory lets :class:`DistillByteCorpus`
+    random-access tens of gigabytes of teacher targets with near-zero resident RAM.
+    """
+    out = Path(dir_path)
+    out.mkdir(parents=True, exist_ok=True)
+    raw = np.asarray(raw_bytes, dtype=np.uint8)
+    ids = np.asarray(byte_target_ids, dtype=np.uint8)
+    probs = np.asarray(byte_target_probs, dtype=np.float32)
+    np.save(out / "raw_bytes.npy", raw)
+    np.save(out / "target_ids.npy", ids)
+    if quantize_uint8:
+        probs_u8 = np.clip(np.rint(probs * 255.0), 0.0, 255.0).astype(np.uint8)
+        np.save(out / "target_probs_u8.npy", probs_u8)
+        stale = out / "target_probs.npy"
+        if stale.exists():
+            stale.unlink()
+    else:
+        np.save(out / "target_probs.npy", probs.astype(np.float16))
+        stale = out / "target_probs_u8.npy"
+        if stale.exists():
+            stale.unlink()
+    meta = {
+        "total_bytes": int(raw.shape[0]),
+        "k_bytes": int(ids.shape[1]),
+        "quantize_uint8": bool(quantize_uint8),
+    }
+    (out / "meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    return out
+
+
+def _is_mmap_shard_dir(path: Path) -> bool:
+    return path.is_dir() and (path / "raw_bytes.npy").is_file() and (path / "target_ids.npy").is_file()
+
+
+def _read_npy_shape_from_npz(path: Path, member: str) -> tuple[int, ...]:
+    """Read an array's shape from a ``.npz`` member header without decompressing its payload."""
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            with zf.open(member) as fp:
+                version = np.lib.format.read_magic(fp)
+                if version == (1, 0):
+                    shape, _, _ = np.lib.format.read_array_header_1_0(fp)
+                elif version == (2, 0):
+                    shape, _, _ = np.lib.format.read_array_header_2_0(fp)
+                else:
+                    shape, _, _ = np.lib.format._read_array_header(fp, version)
+                return tuple(int(x) for x in shape)
+    except Exception:
+        with np.load(str(path)) as data:
+            key = member[:-4] if member.endswith(".npy") else member
+            return tuple(int(x) for x in data[key].shape)
+
+
+def _load_shard_arrays(path: Path, *, mmap_mode: str | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
+    """Load ``(raw_bytes, target_ids, target_probs_raw, is_u8)`` from a ``.npz`` or mmap dir."""
+    if _is_mmap_shard_dir(path):
+        mode = "r" if mmap_mode is None else mmap_mode
+        raw = np.load(str(path / "raw_bytes.npy"), mmap_mode=mode)
+        ids = np.load(str(path / "target_ids.npy"), mmap_mode=mode)
+        u8_path = path / "target_probs_u8.npy"
+        if u8_path.is_file():
+            return raw, ids, np.load(str(u8_path), mmap_mode=mode), True
+        return raw, ids, np.load(str(path / "target_probs.npy"), mmap_mode=mode), False
+    with np.load(str(path)) as data:
+        raw = np.asarray(data["raw_bytes"], dtype=np.uint8)
+        ids = np.asarray(data["target_ids"], dtype=np.uint8)
+        if "target_probs_u8" in data:
+            return raw, ids, np.asarray(data["target_probs_u8"], dtype=np.uint8), True
+        return raw, ids, np.asarray(data["target_probs"], dtype=np.float16), False
+
+
+def _resolve_shard_paths(shard_paths: str | Path | Sequence[str | Path]) -> list[Path]:
+    """Expand a single file, mmap dir, directory of shards, or sequence of shard paths."""
+    if isinstance(shard_paths, (str, Path)):
+        raw_items: list[Path] = [Path(shard_paths)]
+    else:
+        raw_items = [Path(p) for p in shard_paths]
+    if not raw_items:
+        raise ValueError("DistillByteCorpus requires at least one shard path")
+
+    resolved: list[Path] = []
+    for item in raw_items:
+        if _is_mmap_shard_dir(item):
+            resolved.append(item)
+        elif item.is_dir():
+            children = sorted(
+                p for p in item.iterdir()
+                if (p.is_file() and p.suffix == ".npz") or _is_mmap_shard_dir(p)
+            )
+            if not children:
+                raise ValueError(f"No .npz or mmap distill shards found in directory: {item}")
+            resolved.extend(children)
+        elif item.is_file():
+            resolved.append(item)
+        else:
+            raise FileNotFoundError(f"Distill shard path does not exist: {item}")
+    return resolved
+
+
 def merge_distill_shards(
     shard_paths: Sequence[str | Path],
     out_path: str | Path,
@@ -480,10 +591,11 @@ def merge_distill_shards(
     max_byte_targets: int = 8,
     quantize_uint8: bool = True,
     compressed: bool = True,
+    mmap_out: bool = False,
 ) -> Path:
     """Ensemble multiple Byte-Trie teacher shards over identical ``raw_bytes``.
 
-    Teachers may use completely different BPE tokenizers (e.g. Qwen3.5 + OLMo-3):
+    Teachers may use completely different BPE/SentencePiece/Tekken tokenizers:
     because each shard lives in the universal 256-byte space, weighted probability
     averaging fills each teacher's mid-token entropy blind spots with the others'
     fresh token-boundary distributions. If a teacher has zero coverage on byte ``i``,
@@ -491,22 +603,20 @@ def merge_distill_shards(
     """
     if not shard_paths:
         raise ValueError("merge_distill_shards requires at least one shard")
-    shards = [np.load(str(p)) for p in shard_paths]
-    raw_ref = np.asarray(shards[0]["raw_bytes"], dtype=np.uint8)
-    for idx, sh in enumerate(shards[1:], start=1):
-        rb = np.asarray(sh["raw_bytes"], dtype=np.uint8)
+    loaded = [_load_shard_arrays(Path(p)) for p in shard_paths]
+    raw_ref = np.asarray(loaded[0][0], dtype=np.uint8)
+    for idx, (rb_raw, _, _, _) in enumerate(loaded[1:], start=1):
+        rb = np.asarray(rb_raw, dtype=np.uint8)
         if rb.shape != raw_ref.shape or not np.array_equal(rb, raw_ref):
             raise ValueError(f"Shard {idx} raw_bytes do not match shard 0")
-    w = [1.0 / len(shards)] * len(shards) if weights is None else [float(x) for x in weights]
-    if len(w) != len(shards) or any(x < 0.0 for x in w) or sum(w) <= 0.0:
+    w = [1.0 / len(loaded)] * len(loaded) if weights is None else [float(x) for x in weights]
+    if len(w) != len(loaded) or any(x < 0.0 for x in w) or sum(w) <= 0.0:
         raise ValueError("weights must match shard_paths with positive sum")
 
-    id_arrs = [np.asarray(sh["target_ids"], dtype=np.uint8) for sh in shards]
+    id_arrs = [np.asarray(ids, dtype=np.uint8) for _, ids, _, _ in loaded]
     prob_arrs = [
-        (np.asarray(sh["target_probs_u8"], dtype=np.float32) / 255.0)
-        if "target_probs_u8" in sh
-        else np.asarray(sh["target_probs"], dtype=np.float32)
-        for sh in shards
+        (np.asarray(p, dtype=np.float32) / 255.0) if is_u8 else np.asarray(p, dtype=np.float32)
+        for _, _, p, is_u8 in loaded
     ]
     n_bytes = int(raw_ref.shape[0])
     out_ids = np.zeros((n_bytes, max_byte_targets), dtype=np.uint8)
@@ -515,7 +625,7 @@ def merge_distill_shards(
     for pos in range(n_bytes):
         buckets: dict[int, float] = {}
         w_sum = 0.0
-        for s_idx in range(len(shards)):
+        for s_idx in range(len(loaded)):
             row_p = prob_arrs[s_idx][pos]
             row_sum = float(np.sum(row_p))
             if row_sum <= 1e-6:
@@ -537,6 +647,14 @@ def merge_distill_shards(
                     out_ids[pos, slot] = b_val
                     out_probs[pos, slot] = p * inv
 
+    if mmap_out:
+        return save_distill_mmap(
+            out_path,
+            raw_ref,
+            out_ids,
+            out_probs,
+            quantize_uint8=quantize_uint8,
+        )
     return save_distill_shard(
         out_path,
         raw_ref,
@@ -550,31 +668,117 @@ def merge_distill_shards(
 class DistillByteCorpus:
     """Windowed byte corpus paired with pre-projected sparse teacher byte distributions.
 
-    Supports both standalone ``sample_batch(batch_size, rng)`` (seq_len + 1 layout)
-    and ``ByteCorpus``-compatible ``batch(indices)`` (seq_len layout aligned with
+    Accepts a single ``.npz`` shard, a zero-copy ``mmap`` shard directory
+    (:func:`save_distill_mmap`), a directory containing multiple ``.npz`` / ``mmap``
+    shards, or an explicit list of shard paths. Supports bounded LRU caching for
+    multi-GB ``.npz`` folders and zero-copy random access for ``mmap`` shards.
+
+    Supports both standalone ``sample_batch(batch_size, rng)`` (``seq_len + 1`` layout)
+    and ``ByteCorpus``-compatible ``batch(indices)`` (``seq_len`` layout aligned with
     ``shifted_labels`` in :class:`hnet.mlx_train.MLXHNetTrainer`).
     """
 
-    def __init__(self, shard_path: str | Path, *, seq_len: int, offset: int = 4) -> None:
-        data = np.load(str(shard_path))
-        self.raw_bytes = np.asarray(data["raw_bytes"], dtype=np.uint8)
-        self.target_ids = np.asarray(data["target_ids"], dtype=np.uint8)
-        if "target_probs_u8" in data:
-            self.target_probs = (np.asarray(data["target_probs_u8"], dtype=np.float32) / 255.0).astype(np.float16)
-        else:
-            self.target_probs = np.asarray(data["target_probs"], dtype=np.float16)
+    def __init__(
+        self,
+        shard_path: str | Path | Sequence[str | Path],
+        *,
+        seq_len: int,
+        offset: int = 4,
+        max_loaded_shards: int = 4,
+    ) -> None:
         self.seq_len = int(seq_len)
         self.offset = int(offset)
-        self.k_bytes = int(self.target_ids.shape[1])
-        self.total_bytes = int(self.raw_bytes.shape[0])
-        if self.total_bytes < self.seq_len + 1:
-            raise ValueError(
-                f"Distill shard has only {self.total_bytes} bytes, need at least {self.seq_len + 1}"
-            )
-        self._max_start = self.total_bytes - (self.seq_len + 1)
+        self.max_loaded_shards = max(1, int(max_loaded_shards))
+        self.shard_paths = _resolve_shard_paths(shard_path)
+
+        self._shard_is_mmap: list[bool] = []
+        self._shard_bytes: list[int] = []
+        self._mmap_handles: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, bool]] = {}
+        self._npz_cache: OrderedDict[int, tuple[np.ndarray, np.ndarray, np.ndarray, bool]] = OrderedDict()
+
+        k_ref: int | None = None
+        valid_counts: list[int] = []
+        for idx, p in enumerate(self.shard_paths):
+            is_mmap = _is_mmap_shard_dir(p)
+            self._shard_is_mmap.append(is_mmap)
+            if is_mmap:
+                arrs = _load_shard_arrays(p, mmap_mode="r")
+                self._mmap_handles[idx] = arrs
+                n_bytes = int(arrs[0].shape[0])
+                k_cur = int(arrs[1].shape[1])
+            else:
+                raw_shape = _read_npy_shape_from_npz(p, "raw_bytes.npy")
+                ids_shape = _read_npy_shape_from_npz(p, "target_ids.npy")
+                n_bytes = int(raw_shape[0])
+                k_cur = int(ids_shape[1])
+            if k_ref is None:
+                k_ref = k_cur
+            elif k_cur != k_ref:
+                raise ValueError(f"Shard {p} has k_bytes={k_cur}, expected {k_ref}")
+            if n_bytes < self.seq_len + 1:
+                raise ValueError(
+                    f"Distill shard {p} has only {n_bytes} bytes, need at least {self.seq_len + 1}"
+                )
+            self._shard_bytes.append(n_bytes)
+            valid_counts.append(n_bytes - self.seq_len)
+
+        assert k_ref is not None
+        self.k_bytes = int(k_ref)
+        self.total_bytes = int(sum(self._shard_bytes))
+        self._valid_counts = np.asarray(valid_counts, dtype=np.int64)
+        self._cum_valid = np.cumsum(self._valid_counts, dtype=np.int64)
+        self._total_valid = int(self._cum_valid[-1])
+        self._max_start = self._total_valid - 1
+
+    @property
+    def num_shards(self) -> int:
+        return len(self.shard_paths)
+
+    def _get_shard(self, shard_idx: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
+        if self._shard_is_mmap[shard_idx]:
+            return self._mmap_handles[shard_idx]
+        cached = self._npz_cache.get(shard_idx)
+        if cached is not None:
+            self._npz_cache.move_to_end(shard_idx)
+            return cached
+        arrs = _load_shard_arrays(self.shard_paths[shard_idx])
+        self._npz_cache[shard_idx] = arrs
+        if len(self._npz_cache) > self.max_loaded_shards:
+            self._npz_cache.popitem(last=False)
+        return arrs
+
+    def _locate(self, global_idx: int) -> tuple[int, int]:
+        g = int(global_idx)
+        if g < 0 or g >= self._total_valid:
+            raise IndexError(f"Window index {g} out of range [0, {self._total_valid})")
+        shard_idx = int(np.searchsorted(self._cum_valid, g, side="right"))
+        base = int(self._cum_valid[shard_idx - 1]) if shard_idx > 0 else 0
+        return shard_idx, g - base
+
+    @property
+    def raw_bytes(self) -> np.ndarray:
+        """Direct access to single-shard ``raw_bytes`` (backwards-compatible)."""
+        if len(self.shard_paths) != 1:
+            raise AttributeError("raw_bytes property is only defined for single-shard DistillByteCorpus")
+        return self._get_shard(0)[0]
+
+    @property
+    def target_ids(self) -> np.ndarray:
+        """Direct access to single-shard ``target_ids`` (backwards-compatible)."""
+        if len(self.shard_paths) != 1:
+            raise AttributeError("target_ids property is only defined for single-shard DistillByteCorpus")
+        return self._get_shard(0)[1]
+
+    @property
+    def target_probs(self) -> np.ndarray:
+        """Direct access to single-shard ``target_probs`` as float16 (backwards-compatible)."""
+        if len(self.shard_paths) != 1:
+            raise AttributeError("target_probs property is only defined for single-shard DistillByteCorpus")
+        _, _, probs, is_u8 = self._get_shard(0)
+        return (np.asarray(probs, dtype=np.float32) / 255.0).astype(np.float16) if is_u8 else probs
 
     def __len__(self) -> int:
-        return self._max_start + 1
+        return self._total_valid
 
     def batch(self, indices: np.ndarray | Sequence[int]) -> dict[str, np.ndarray]:
         """ByteCorpus-compatible batch aligned with ``shifted_labels(tokens, mask)``."""
@@ -585,11 +789,13 @@ class DistillByteCorpus:
         t_ids = np.full((bsz, L, self.k_bytes), self.offset, dtype=np.int32)
         t_probs = np.zeros((bsz, L, self.k_bytes), dtype=np.float32)
         for b, s in enumerate(starts):
-            s_i = int(s)
-            toks[b] = self.raw_bytes[s_i : s_i + L].astype(np.int32) + self.offset
-            # Logit at position t predicts tokens[:, t + 1] == raw_bytes[s_i + t + 1].
-            t_ids[b, :-1] = self.target_ids[s_i + 1 : s_i + L].astype(np.int32) + self.offset
-            t_probs[b, :-1] = self.target_probs[s_i + 1 : s_i + L].astype(np.float32)
+            sh_idx, s_i = self._locate(int(s))
+            raw, ids, probs, is_u8 = self._get_shard(sh_idx)
+            toks[b] = np.asarray(raw[s_i : s_i + L], dtype=np.int32) + self.offset
+            # Logit at position t predicts tokens[:, t + 1] == raw[s_i + t + 1].
+            t_ids[b, :-1] = np.asarray(ids[s_i + 1 : s_i + L], dtype=np.int32) + self.offset
+            p_slice = np.asarray(probs[s_i + 1 : s_i + L], dtype=np.float32)
+            t_probs[b, :-1] = (p_slice * (1.0 / 255.0)) if is_u8 else p_slice
         mask = np.ones((bsz, L), dtype=np.bool_)
         return {
             "tokens": toks,
@@ -599,16 +805,19 @@ class DistillByteCorpus:
         }
 
     def sample_batch(self, batch_size: int, rng: np.random.Generator) -> dict[str, mx.array]:
-        starts = rng.integers(0, self._max_start + 1, size=batch_size)
+        starts = rng.integers(0, self._total_valid, size=batch_size)
         L = self.seq_len
         toks = np.empty((batch_size, L + 1), dtype=np.int32)
         t_ids = np.empty((batch_size, L, self.k_bytes), dtype=np.int32)
         t_probs = np.empty((batch_size, L, self.k_bytes), dtype=np.float32)
         for b, s in enumerate(starts):
-            toks[b] = self.raw_bytes[s : s + L + 1].astype(np.int32) + self.offset
-            # Predicting byte at index s + 1 + t uses teacher target at index s + 1 + t.
-            t_ids[b] = self.target_ids[s + 1 : s + L + 1].astype(np.int32) + self.offset
-            t_probs[b] = self.target_probs[s + 1 : s + L + 1].astype(np.float32)
+            sh_idx, s_i = self._locate(int(s))
+            raw, ids, probs, is_u8 = self._get_shard(sh_idx)
+            toks[b] = np.asarray(raw[s_i : s_i + L + 1], dtype=np.int32) + self.offset
+            # Predicting byte at index s_i + 1 + t uses teacher target at index s_i + 1 + t.
+            t_ids[b] = np.asarray(ids[s_i + 1 : s_i + L + 1], dtype=np.int32) + self.offset
+            p_slice = np.asarray(probs[s_i + 1 : s_i + L + 1], dtype=np.float32)
+            t_probs[b] = (p_slice * (1.0 / 255.0)) if is_u8 else p_slice
         mask = np.ones((batch_size, L + 1), dtype=np.bool_)
         return {
             "tokens": mx.array(toks, dtype=mx.int32),
