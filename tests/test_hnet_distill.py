@@ -8,9 +8,12 @@ import pytest
 
 from hnet.distill import (
     DistillByteCorpus,
+    align_projected_bytes_to_target,
+    build_byte_vocab,
     merge_distill_shards,
     project_bpe_topk_to_bytes,
     save_distill_shard,
+    slice_utf8_windows,
     soft_byte_kl_loss,
 )
 from hnet.config import TernaryHNetConfig
@@ -215,3 +218,168 @@ def test_mlx_hnet_trainer_compiled_distill_step_and_cli(tmp_path) -> None:
     assert args.distill_shard == str(shard)
     assert args.distill_alpha == pytest.approx(0.75)
     assert args.distill_temperature == pytest.approx(1.2)
+
+
+def test_build_byte_vocab_heterogeneous_tokenizers() -> None:
+    """build_byte_vocab must accurately decode ByteLevel BPE, SentencePiece <0xHH>/▁, and raw tokenizers."""
+    import json
+
+    class _MockBackend:
+        def __init__(self, spec: dict) -> None:
+            self._spec = spec
+
+        def to_str(self) -> str:
+            return json.dumps(self._spec)
+
+    class _MockTok:
+        def __init__(self, vocab: dict[str, int], *, special_ids=(), backend=None, decode_map=None) -> None:
+            self._vocab = vocab
+            self.all_special_ids = list(special_ids)
+            self.backend_tokenizer = backend
+            self._decode_map = decode_map or {}
+
+        def get_vocab(self) -> dict[str, int]:
+            return self._vocab
+
+        def decode(self, ids, skip_special_tokens=True, clean_up_tokenization_spaces=False) -> str:
+            return "".join(self._decode_map.get(i, "") for i in ids if not (skip_special_tokens and i in self.all_special_ids))
+
+    # 1. GPT-2 / Qwen / OLMo ByteLevel BPE
+    bpe_tok = _MockTok(
+        {"<bos>": 0, "\u0120hello": 1, "\u010a": 2, "world": 3},
+        special_ids=[0],
+        backend=_MockBackend({"decoder": {"type": "ByteLevel"}}),
+    )
+    bpe_vb = build_byte_vocab(bpe_tok)
+    assert bpe_vb == [b"", b" hello", b"\n", b"world"]
+
+    # 2. Gemma 4 / GLM SentencePiece with Metaspace '▁' and <0xHH> byte fallback
+    # Crucially, '<0x0A>' must map to b'\n' and '<0xE2>' to b'\xe2', NOT literal ASCII bytes.
+    sp_tok = _MockTok(
+        {"<bos>": 0, "\u2581the": 1, "<0x0A>": 2, "<0xE2>": 3, "<0x80>": 4, "<0x99>": 5, "cat": 6},
+        special_ids=[0],
+        backend=_MockBackend(
+            {
+                "decoder": {
+                    "type": "Sequence",
+                    "decoders": [
+                        {"type": "Replace", "pattern": {"String": "\u2581"}, "content": " "},
+                        {"type": "ByteFallback"},
+                        {"type": "Fuse"},
+                    ],
+                }
+            }
+        ),
+    )
+    sp_vb = build_byte_vocab(sp_tok)
+    assert sp_vb[0] == b""
+    assert sp_vb[1] == b" the"
+    assert sp_vb[2] == b"\n"
+    assert sp_vb[3] + sp_vb[4] + sp_vb[5] == "\u2019".encode("utf-8")
+    assert sp_vb[6] == b"cat"
+
+    # Also verify heuristic auto-detection when backend_tokenizer is absent (slow SentencePiece tokenizer)
+    sp_slow = _MockTok(sp_tok._vocab, special_ids=[0], backend=None)
+    assert build_byte_vocab(sp_slow) == sp_vb
+
+    # 3. Raw / Tekken fallback tokenizer preserving leading spaces
+    raw_tok = _MockTok(
+        {"<bos>": 0, " leading": 1, "abc": 2},
+        special_ids=[0],
+        decode_map={1: " leading", 2: "abc"},
+    )
+    assert build_byte_vocab(raw_tok) == [b"", b" leading", b"abc"]
+
+
+def test_slice_utf8_windows_and_heterogeneous_alignment_merge(tmp_path) -> None:
+    """Verify UTF-8 boundary preservation, SentencePiece dummy-prefix/NFKC alignment, and cross-dict merge."""
+    text = "Hello café world — testing naïve multi-byte UTF-8 alignment across dictionaries!\n"
+    raw = text.encode("utf-8")
+    wins = slice_utf8_windows(raw, window_bytes=16, context_bytes=8)
+    # Every window & prefix must be valid UTF-8 and targets must reconstruct raw byte-for-byte.
+    for prefix, target in wins:
+        prefix.decode("utf-8")
+        target.decode("utf-8")
+    assert b"".join(t for _, t in wins) == raw
+    assert wins[0][0] == b""
+    assert wins[1][0] != b""
+
+    # Case 1 & 2: SentencePiece add_dummy_prefix adds leading space before prefix+target;
+    # exact suffix match recovers exact target_bytes with full coverage.
+    target = b"cat dog"
+    proj_raw = np.frombuffer(b" prefix cat dog", dtype=np.uint8)
+    proj_ids = np.zeros((len(proj_raw), 2), dtype=np.uint8)
+    proj_ids[:, 0] = proj_raw
+    proj_probs = np.zeros((len(proj_raw), 2), dtype=np.float16)
+    proj_probs[:, 0] = 1.0
+    rb, ids, probs, cov = align_projected_bytes_to_target(target, proj_raw, proj_ids, proj_probs)
+    assert rb.tobytes() == target
+    assert cov == len(target)
+    assert ids[:, 0].tobytes() == target
+
+    # Case 3: First window without BOS where token 0 ate b"cat" -> left-pad uncovered prefix cleanly.
+    proj_short = np.frombuffer(b" dog", dtype=np.uint8)
+    short_ids = np.zeros((len(proj_short), 2), dtype=np.uint8)
+    short_ids[:, 0] = proj_short
+    short_probs = np.zeros((len(proj_short), 2), dtype=np.float16)
+    short_probs[:, 0] = 1.0
+    rb_s, ids_s, probs_s, cov_s = align_projected_bytes_to_target(target, proj_short, short_ids, short_probs)
+    assert rb_s.tobytes() == target
+    assert cov_s == 4
+    assert float(np.sum(probs_s[:3])) == 0.0
+    assert ids_s[3:, 0].tobytes() == b" dog"
+
+    # Case 4: NFKC normalization mismatch ('ﬁ' -> 'fi') keeps surrounding bytes aligned without shifting.
+    target_nfkc = "a \ufb01le ok".encode("utf-8")
+    proj_nfkc = np.frombuffer(b"a file ok", dtype=np.uint8)
+    nfkc_ids = np.zeros((len(proj_nfkc), 2), dtype=np.uint8)
+    nfkc_ids[:, 0] = proj_nfkc
+    nfkc_probs = np.zeros((len(proj_nfkc), 2), dtype=np.float16)
+    nfkc_probs[:, 0] = 1.0
+    rb_n, ids_n, probs_n, cov_n = align_projected_bytes_to_target(target_nfkc, proj_nfkc, nfkc_ids, nfkc_probs)
+    assert rb_n.tobytes() == target_nfkc
+    # 'a ' (2 bytes) + 'le ok' (5 bytes) = 7 exact matching bytes aligned; ligature bytes stay 0.0
+    assert cov_n == 7
+    assert ids_n[:2, 0].tobytes() == b"a "
+    assert float(np.sum(probs_n[2:5])) == 0.0
+    assert ids_n[5:, 0].tobytes() == b"le ok"
+
+    # End-to-end heterogeneous 2-teacher shard merge with staggered token boundaries:
+    # Teacher A tokenizes "foobar" as ["foo", "bar"] (uncovered on "bar" mid-bytes if gt misses top-K)
+    # Teacher B tokenizes "foobar" as ["fo", "ob", "ar"] (SentencePiece dummy prefix " fo" + "ob" + "ar")
+    target_ens = b"foobar"
+    vb_a = [b"", b"foo", b"bar", b"bux"]
+    raw_a, ids_a, probs_a, _ = project_bpe_topk_to_bytes(
+        [1, 2],
+        np.array([[1, 3], [3, 1]], dtype=np.int32),  # misses "bar" at token 1 -> 'r' uncovered!
+        np.array([[0.0, -2.0], [0.0, -2.0]], dtype=np.float64),
+        np.array([np.log(1 + np.exp(-2.0))] * 2, dtype=np.float64),
+        vb_a,
+        max_byte_targets=4,
+    )
+    rb_a, tids_a, tprobs_a, cov_a = align_projected_bytes_to_target(target_ens, raw_a, ids_a, probs_a)
+    assert cov_a == 5  # byte 5 ('r') uncovered because no top-K token matches prefix 'ba'
+
+    vb_b = [b"", b" fo", b"ob", b"ar", b"ax"]
+    raw_b, ids_b, probs_b, _ = project_bpe_topk_to_bytes(
+        [1, 2, 3],
+        np.array([[1, 2], [2, 3], [3, 4]], dtype=np.int32),  # fresh boundary at "ar" covers 'r'!
+        np.array([[0.0, -2.0], [0.0, -2.0], [0.0, -1.0]], dtype=np.float64),
+        np.array([np.log(1 + np.exp(-2.0)), np.log(1 + np.exp(-2.0)), np.log(1 + np.exp(-1.0))], dtype=np.float64),
+        vb_b,
+        max_byte_targets=4,
+    )
+    rb_b, tids_b, tprobs_b, cov_b = align_projected_bytes_to_target(target_ens, raw_b, ids_b, probs_b)
+    assert rb_a.tobytes() == rb_b.tobytes() == target_ens
+    assert cov_b == 6
+
+    p_a = save_distill_shard(tmp_path / "a.npz", rb_a, tids_a, tprobs_a, quantize_uint8=True)
+    p_b = save_distill_shard(tmp_path / "b.npz", rb_b, tids_b, tprobs_b, quantize_uint8=True)
+    merged = merge_distill_shards([p_a, p_b], tmp_path / "ab.npz", weights=[0.5, 0.5], max_byte_targets=4)
+    m_data = np.load(str(merged))
+    assert m_data["raw_bytes"].tobytes() == target_ens
+    # Byte 5 ('r' vs 'x') is filled cleanly by Teacher B's fresh boundary!
+    m_probs = m_data["target_probs_u8"].astype(np.float32) / 255.0
+    assert (np.sum(m_probs, axis=-1) > 0.9).all()
+    d5 = {int(m_data["target_ids"][5, k]): float(m_probs[5, k]) for k in range(4) if m_probs[5, k] > 0}
+    assert ord("r") in d5 and ord("x") in d5

@@ -18,7 +18,10 @@ BitLoom's raw byte-level output head without vocabulary mismatch:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import difflib
+import json
 from pathlib import Path
+import re
 from typing import Sequence
 
 import mlx.core as mx
@@ -43,13 +46,68 @@ def _gpt2_unicode_to_bytes() -> dict[str, int]:
     return {chr(c): b for b, c in zip(bs, cs)}
 
 
-def build_byte_vocab(tokenizer, vocab_size: int | None = None) -> list[bytes]:
-    """Return a list mapping each BPE token id ``0..V-1`` to its exact raw UTF-8 ``bytes``.
+_SP_BYTE_RE = re.compile(r"^<0x([0-9A-Fa-f]{2})>$")
 
-    Supports HuggingFace / mlx-lm byte-level BPE tokenizers (Qwen2/3, Llama-3,
-    GPT-2/4, DeepSeek) cleanly via the GPT-2 unicode-to-byte map, falling back
-    to UTF-8 encoding of ``tokenizer.decode([i])`` for other tokenizers.
+
+def _inspect_decoder_config(tokenizer) -> tuple[bool, bool, str | None]:
+    """Inspect a HuggingFace fast tokenizer's decoder pipeline if available.
+
+    Returns ``(is_byte_level, has_byte_fallback, metaspace_char)``.
     """
+    backend = getattr(tokenizer, "backend_tokenizer", None)
+    if backend is None or not hasattr(backend, "to_str"):
+        return False, False, None
+    try:
+        spec = json.loads(backend.to_str())
+    except Exception:
+        return False, False, None
+
+    is_byte_level = False
+    has_byte_fallback = False
+    metaspace_char: str | None = None
+
+    def _walk(node) -> None:
+        nonlocal is_byte_level, has_byte_fallback, metaspace_char
+        if not isinstance(node, dict):
+            return
+        kind = node.get("type")
+        if kind == "ByteLevel":
+            is_byte_level = True
+        elif kind == "ByteFallback":
+            has_byte_fallback = True
+        elif kind == "Metaspace":
+            rep = node.get("replacement")
+            metaspace_char = rep if isinstance(rep, str) and len(rep) == 1 else "\u2581"
+        elif kind == "Replace":
+            pat = node.get("pattern")
+            content = node.get("content")
+            if isinstance(pat, dict) and pat.get("String") == "\u2581" and content == " ":
+                metaspace_char = "\u2581"
+        for child in node.get("decoders", ()) or ():
+            _walk(child)
+
+    _walk(spec.get("decoder"))
+    return is_byte_level, has_byte_fallback, metaspace_char
+
+
+def build_byte_vocab(
+    tokenizer,
+    vocab_size: int | None = None,
+    *,
+    style: str = "auto",
+) -> list[bytes]:
+    """Return a list mapping each token id ``0..V-1`` to its exact raw UTF-8 ``bytes``.
+
+    Supports heterogeneous tokenizer families cleanly:
+    - Byte-level BPE (GPT-2/4, Qwen3/3.5, OLMo-3, DeepSeek-V3, Llama-3, Marin,
+      Granite-4, Ling-2.0, Nemotron-3, StarCoder2, Mistral Tekken HF-fast).
+    - SentencePiece / Metaspace + ``<0xHH>`` byte fallback (Gemma 3/4, GLM-4.5,
+      Mixtral/Mistral v1–v3).
+    - Raw UTF-8 / tiktoken fallback decoders.
+    """
+    if style not in ("auto", "byte_level", "sentencepiece", "raw"):
+        raise ValueError(f"Unknown tokenizer style: {style!r}")
+
     u2b = _gpt2_unicode_to_bytes()
     raw_vocab: dict[str, int] = tokenizer.get_vocab()
     max_id = max(raw_vocab.values()) if raw_vocab else 0
@@ -59,22 +117,155 @@ def build_byte_vocab(tokenizer, vocab_size: int | None = None) -> list[bytes]:
         if 0 <= tid < size:
             id_to_tok[tid] = tok_str
 
+    if style == "byte_level":
+        is_byte_level, has_byte_fallback, metaspace_char = True, False, None
+    elif style == "sentencepiece":
+        is_byte_level, has_byte_fallback, metaspace_char = False, True, "\u2581"
+    elif style == "raw":
+        is_byte_level, has_byte_fallback, metaspace_char = False, False, None
+    else:
+        is_byte_level, has_byte_fallback, metaspace_char = _inspect_decoder_config(tokenizer)
+        if not (is_byte_level or has_byte_fallback or metaspace_char):
+            # Heuristic detection for slow/custom/mock tokenizers without backend_tokenizer.
+            has_byte_fallback = "<0x0A>" in raw_vocab or "<0x00>" in raw_vocab or any(
+                _SP_BYTE_RE.fullmatch(s) for s in raw_vocab if len(s) == 6 and s.startswith("<0x")
+            )
+            if any("\u2581" in s for s in raw_vocab):
+                metaspace_char = "\u2581"
+            if not has_byte_fallback and metaspace_char is None:
+                # GPT-2 byte-level BPE maps space 0x20 -> 'Ġ' (U+0120) and '\n' -> 'Ċ' (U+010A).
+                if any(("\u0120" in s or "\u010a" in s) for s in raw_vocab):
+                    is_byte_level = True
+
     special_ids = set(getattr(tokenizer, "all_special_ids", ()) or ())
     out: list[bytes] = [b""] * size
     for tid, tok_str in enumerate(id_to_tok):
         if tok_str is None or tid in special_ids:
             out[tid] = b""
             continue
-        # Fast exact GPT-2 byte-level BPE decode when every char is in u2b.
-        if all(ch in u2b for ch in tok_str):
+        # 1. SentencePiece <0xHH> single-byte fallback tokens MUST be handled before
+        #    GPT-2 u2b lookup because '<', '0', 'x', hex digits, '>' are all ASCII in u2b.
+        if has_byte_fallback and len(tok_str) == 6 and tok_str.startswith("<0x"):
+            m = _SP_BYTE_RE.fullmatch(tok_str)
+            if m is not None:
+                out[tid] = bytes([int(m.group(1), 16)])
+                continue
+        # 2. Byte-level BPE (GPT-2 unicode-to-byte map).
+        if is_byte_level and all(ch in u2b for ch in tok_str):
             out[tid] = bytes(u2b[ch] for ch in tok_str)
-        else:
-            # SentencePiece / fallback tokenizers
+            continue
+        # 3. SentencePiece Metaspace ('▁' -> ' ' without HF single-token space stripping).
+        if metaspace_char is not None:
+            out[tid] = tok_str.replace(metaspace_char, " ").encode("utf-8")
+            continue
+        # 4. Raw / Tekken / custom fallback.
+        try:
+            decoded = tokenizer.decode(
+                [tid],
+                skip_special_tokens=True,
+                clean_up_tokenization_spaces=False,
+            )
+            out[tid] = decoded.encode("utf-8")
+        except TypeError:
             try:
                 out[tid] = tokenizer.decode([tid], skip_special_tokens=True).encode("utf-8")
             except Exception:
                 out[tid] = tok_str.encode("utf-8", errors="ignore")
+        except Exception:
+            out[tid] = tok_str.encode("utf-8", errors="ignore")
     return out
+
+
+def slice_utf8_windows(
+    raw_data: bytes,
+    *,
+    window_bytes: int,
+    context_bytes: int = 0,
+) -> list[tuple[bytes, bytes]]:
+    """Split raw bytes into canonical UTF-8 ``(prefix_bytes, target_bytes)`` windows.
+
+    Every teacher encoding the same corpus produces identical concatenated
+    ``target_bytes`` regardless of tokenizer vocabulary or merge rules, making
+    heterogeneous shards directly compatible with :func:`merge_distill_shards`.
+    """
+    if window_bytes < 1:
+        raise ValueError(f"window_bytes must be >= 1, got {window_bytes}")
+    if context_bytes < 0:
+        raise ValueError(f"context_bytes must be >= 0, got {context_bytes}")
+
+    canonical = raw_data.decode("utf-8", errors="ignore").encode("utf-8")
+    n = len(canonical)
+    windows: list[tuple[bytes, bytes]] = []
+    start = 0
+    while start < n:
+        end = min(start + window_bytes, n)
+        if end < n:
+            # Never split a multi-byte UTF-8 codepoint across windows.
+            orig_end = end
+            while end > start and (canonical[end] & 0xC0) == 0x80:
+                end -= 1
+            if end == start:
+                # Single codepoint wider than window_bytes: advance to end of codepoint.
+                end = orig_end
+                while end < n and (canonical[end] & 0xC0) == 0x80:
+                    end += 1
+        ctx_start = max(0, start - context_bytes)
+        while ctx_start < start and (canonical[ctx_start] & 0xC0) == 0x80:
+            ctx_start += 1
+        windows.append((canonical[ctx_start:start], canonical[start:end]))
+        start = end
+    return windows
+
+
+def align_projected_bytes_to_target(
+    target_bytes: bytes,
+    proj_raw: np.ndarray,
+    proj_ids: np.ndarray,
+    proj_probs: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
+    """Align a teacher's projected byte targets onto an exact canonical ``target_bytes`` span.
+
+    Handles:
+    - Left-context prefix stripping (``proj_raw`` ends with ``target_bytes``).
+    - SentencePiece ``add_dummy_prefix=True`` leading spaces (also ends with ``target_bytes``).
+    - First-window cases where token 0 consumed leading bytes of ``target_bytes``.
+    - Rare Unicode normalization differences (e.g. SentencePiece NFKC) via exact
+      matching-block copy, falling back to zero-prob hard CE only on modified bytes.
+
+    Returns ``(raw_u8, aligned_ids, aligned_probs, covered_bytes)`` where ``raw_u8``
+    always matches ``target_bytes`` byte-for-byte.
+    """
+    m = len(target_bytes)
+    k_bytes = int(proj_ids.shape[1]) if proj_ids.ndim == 2 else 1
+    raw_u8 = np.frombuffer(target_bytes, dtype=np.uint8).copy()
+    out_ids = np.zeros((m, k_bytes), dtype=np.uint8)
+    out_probs = np.zeros((m, k_bytes), dtype=np.float16)
+    if m == 0 or proj_raw.size == 0:
+        return raw_u8, out_ids, out_probs, 0
+
+    proj_b = np.asarray(proj_raw, dtype=np.uint8).tobytes()
+    n_proj = len(proj_b)
+    if n_proj >= m and proj_b.endswith(target_bytes):
+        off = n_proj - m
+        out_ids[:] = proj_ids[off:]
+        out_probs[:] = proj_probs[off:]
+    elif n_proj < m and target_bytes.endswith(proj_b):
+        off = m - n_proj
+        out_ids[off:] = proj_ids
+        out_probs[off:] = proj_probs
+    else:
+        # Rare tokenizer normalization difference: match on tail window to avoid
+        # aligning against repeated prefix text.
+        tail_off = max(0, n_proj - m - 32)
+        matcher = difflib.SequenceMatcher(None, target_bytes, proj_b[tail_off:], autojunk=False)
+        for i_tgt, i_src, size in matcher.get_matching_blocks():
+            if size > 0:
+                src = tail_off + i_src
+                out_ids[i_tgt : i_tgt + size] = proj_ids[src : src + size]
+                out_probs[i_tgt : i_tgt + size] = proj_probs[src : src + size]
+
+    covered = int(np.sum(np.sum(out_probs.astype(np.float32), axis=-1) > 0.5))
+    return raw_u8, out_ids, out_probs, covered
 
 
 @dataclass
