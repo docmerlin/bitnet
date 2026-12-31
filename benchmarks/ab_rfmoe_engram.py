@@ -33,8 +33,8 @@ import mlx.nn as nn
 from mlx.utils import tree_flatten
 import numpy as np
 
-from blt.mlx_data import ByteCorpus
-from blt.ngram_hash import hash_bases
+from hnet.data import ByteCorpus
+from hnet.ngram_hash import hash_bases
 from benchmarks.exp_bitloom_phase4_extensible import _load_french_val_slices
 from benchmarks.long_horizon_2v3 import evaluate_domains_detailed
 from benchmarks.train_multidomain_curve import _load_val_slices

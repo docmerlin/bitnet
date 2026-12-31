@@ -4,9 +4,8 @@ Implements the multi-stage recursive H-Net architecture from:
   "Dynamic Chunking for End-to-End Hierarchical Sequence Modeling"
   (Hwang, Wang, Gu — arXiv:2507.07955, July 2025; ICLR 2026).
 
-Vocabulary layout matches :class:`blt.config.TernaryBLTConfig` (offset=4,
-256 raw bytes + BOE/BOS/EOS/BPE) so :class:`blt.mlx_data.ByteCorpus` and raw
-byte pipelines work as drop-in data sources.
+Vocabulary layout uses ``offset=4`` (256 raw bytes + BOE/BOS/EOS/BPE) matching
+:class:`hnet.data.ByteCorpus` and raw byte pipelines.
 """
 
 from __future__ import annotations
@@ -28,7 +27,7 @@ class TernaryHNetConfig:
       downsampling factor ``N_s > 1`` for the auxiliary ratio loss.
     """
 
-    # Byte vocabulary layout (matches BLT so ByteCorpus is drop-in compatible).
+    # Byte vocabulary layout (offset=4 + 256 raw bytes, matching ByteCorpus).
     byte_vocab_size: int = 256
     offset: int = 4
     boe_id: int = 0

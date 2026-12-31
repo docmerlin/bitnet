@@ -31,7 +31,7 @@ import mlx.core as mx
 from mlx.utils import tree_flatten
 import numpy as np
 
-from blt.mlx_data import ByteCorpus
+from hnet.data import ByteCorpus
 from benchmarks.ab_bitloom_rfmoe import _bench_decode, _rfmoe_usage_profile
 from benchmarks.long_horizon_2v3 import evaluate_domains_detailed
 from benchmarks.train_multidomain_curve import DualCanvas, _draw_panel, _load_val_slices

@@ -24,7 +24,7 @@ import mlx.nn as nn
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from blt.mlx_data import ByteCorpus
+from hnet.data import ByteCorpus
 from hnet.config import TernaryHNetConfig
 from hnet.mlx_main import build_bitloom, main_config_for
 from hnet.mlx_train import HNetTrainingConfig, MLXHNetTrainer

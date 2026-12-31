@@ -1,9 +1,4 @@
-"""Raw byte corpora for from-scratch BLT training.
-
-The distillation path reads a :class:`blt.teacher_cache.TeacherCache`; this reads
-the bytes themselves. Same access shape -- ``len()`` and ``batch(indices)`` -- so
-the trainer takes either, and the only difference is that a corpus carries no
-teacher fields, which forces the KL term off.
+"""Raw byte corpora for from-scratch H-Net / BitLoom training.
 
 Files are memory-mapped and chunked on the fly rather than loaded, so a corpus
 larger than RAM costs nothing extra. Sequences never straddle a file boundary:
@@ -22,7 +17,7 @@ import numpy as np
 class ByteCorpus:
     """Fixed-length byte sequences drawn from one or more files.
 
-    Bytes map to token ids by adding ``offset`` (4 in the BLT vocabulary, which
+    Bytes map to token ids by adding ``offset`` (4 in the byte vocabulary, which
     reserves 0-3 for BOE/BOS/EOS/BPE). Special tokens are the caller's business:
     a corpus is raw content, and wrapping documents is a decision about the data,
     not about the loader.
@@ -79,7 +74,7 @@ class ByteCorpus:
         return int(sum(data.size for data in self._files))
 
     def batch(self, indices: np.ndarray | list[int]) -> dict[str, np.ndarray]:
-        """Materialise one batch. Keys match the teacher cache's, minus the teacher."""
+        """Materialise one batch of byte token ids and valid masks."""
         indices = np.asarray(indices, dtype=np.int64)
         tokens = np.empty((indices.size, self.seq_len), dtype=np.int32)
         if indices.size == 0:

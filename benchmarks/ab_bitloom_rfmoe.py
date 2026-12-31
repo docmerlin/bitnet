@@ -29,7 +29,7 @@ import mlx.core as mx
 from mlx.utils import tree_flatten
 import numpy as np
 
-from blt.mlx_data import ByteCorpus
+from hnet.data import ByteCorpus
 from benchmarks.long_horizon_2v3 import evaluate_domains_detailed
 from benchmarks.train_multidomain_curve import DualCanvas, _draw_panel, _ema, _load_val_slices
 from hnet.mlx_main import bitloom_config, build_bitloom, main_config_for

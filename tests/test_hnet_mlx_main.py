@@ -6,7 +6,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
-from blt.mlx_data import ByteCorpus, write_byte_corpus
+from hnet.data import ByteCorpus, write_byte_corpus
 from hnet.config import TernaryHNetConfig
 from hnet.mlx_generate import generate
 from hnet.mlx_main import MLXBitNetMainNetwork, bitloom_config, build_bitloom, build_hnet_bitnet, main_config_for
@@ -655,7 +655,7 @@ def test_capacity_buckets_select_tightest_safe_bucket(tmp_path) -> None:
 
 
 def test_packed_ternary_outer_mamba3_pinning_parity_and_memory() -> None:
-    from blt.mlx_layers import MLXHBitLinear
+    from hnet.mlx_blocks import MLXHBitLinear
 
     cfg = _hnet_cfg(stage_dims=(64, 128), mamba_head_dim=32, n_heads_main=4)
     mx.random.seed(71)
@@ -3718,7 +3718,7 @@ def test_selective_checkpointing_and_fused_accum_parity(tmp_path) -> None:
 
 def test_split_packing_and_mtp3_stop_before_draft_core_parity() -> None:
     """Split packing packs inner core while keeping outer FP; MTP-3 matches vanilla bit-for-bit."""
-    from blt.mlx_layers import MLXHBitLinear as OuterHBitLinear
+    from hnet.mlx_blocks import MLXHBitLinear as OuterHBitLinear
     from mlx_model import MLXHBitLinear as InnerHBitLinear
 
     cfg = bitloom_config(

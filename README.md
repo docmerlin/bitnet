@@ -1,10 +1,9 @@
 # bitnet
 
-Experimental Apple Silicon / Metal (MLX) repo with three research tracks:
+Experimental Apple Silicon / Metal (MLX) repo with two research tracks:
 
 - deep ternary BitNet-style LM around a hybrid PaTH-FoX + Infini-Attention + RFMoE block (`mlx_model.py`, `mlx_train.py`)
 - byte-level **BitLoom** H-Net + Mamba-3 + BitNet-main stack (`hnet/`)
-- separate ternary Byte Latent Transformer (`blt/`) stack for BLT training & cached-teacher distillation
 
 Early-stage research code. Interfaces, defaults, training behavior evolving fast.
 
@@ -27,7 +26,7 @@ into three groups.
 
 ## What Is In This Repo
 
-Three MLX/Metal model & training paths (pure Apple Silicon / Metal, no PyTorch or CUDA).
+Two MLX/Metal model & training paths (pure Apple Silicon / Metal, no PyTorch or CUDA).
 
 ### 1. BitNet-style Hybrid LM
 
@@ -42,7 +41,7 @@ Key properties:
 
 - ternary linear layers via `MLXHBitLinear` — STE from step 0 (no mix ramp)
 - activations: MLX BitNet uses native fp8 e4m3 (`mx.to_fp8` / `mx.from_fp8` + STE);
-  BLT and H-Net stay in the compute dtype. Absmax fake-quant and
+  H-Net outer stages stay in the compute dtype. Absmax fake-quant and
   `--final-activation-bits` are gone
 - MLX trains with **DiffusionBlocks** by default (`--train-mode dblock`, B=4): block-wise
   next-token denoiser, one block of layers trained per step. `--train-mode ar` is
@@ -88,18 +87,9 @@ Key properties:
 
 Byte-level hierarchical language model under `hnet/`:
 
-- `hnet/mlx_model.py` / `hnet/mlx_layers.py` / `hnet/mlx_kernels.py`: multi-stage Mamba-3 encoder/decoder + dynamic byte routing & dechunking
+- `hnet/mlx_model.py` / `hnet/mlx_layers.py` / `hnet/mlx_blocks.py` / `hnet/mlx_kernels.py`: multi-stage Mamba-3 encoder/decoder + dynamic byte routing, dechunking & EAGLE-3 byte drafter
 - `hnet/mlx_main.py`: BitLoom BitNet inner transformer with MoD looping, RFMoE, Engrams, PaTH-FoX + Infini-Attention
 - `hnet/mlx_train.py` / `hnet/mlx_generate.py`: compiled MLX trainer, Byte-Trie KL distillation, reasoning SFT, and streaming generation
-
-### 3. Separate Ternary BLT Stack
-
-Isolated MLX BLT path under `blt/`:
-
-- raw-byte input instead of hierarchical tokenizer
-- separate local encoder, global latent transformer, local decoder
-- cached-teacher distillation via `blt/teacher_cache.py`
-- separate CLI entrypoint via `python3 -m blt`
 
 ## Repository Layout
 
@@ -127,18 +117,10 @@ Isolated MLX BLT path under `blt/`:
 ### H-Net / BitLoom path
 
 - `hnet/config.py`: `TernaryHNetConfig`
-- `hnet/mlx_model.py`, `hnet/mlx_layers.py`, `hnet/mlx_kernels.py`: MLX H-Net + fused Mamba-3 Metal kernels
+- `hnet/mlx_model.py`, `hnet/mlx_layers.py`, `hnet/mlx_blocks.py`, `hnet/mlx_kernels.py`: MLX H-Net + fused Mamba-3 Metal kernels
+- `hnet/data.py`, `hnet/ngram_hash.py`: raw-byte corpus and rolling byte n-gram hash primitives
 - `hnet/mlx_main.py`: BitLoom inner BitNet + RFMoE + Engram + MoD loop wrapper
 - `hnet/mlx_train.py`, `hnet/mlx_generate.py`: CLI trainer and streaming generator
-
-### BLT path
-
-- `blt/config.py`: `TernaryBLTConfig`
-- `blt/mlx_model.py`, `blt/mlx_layers.py`, `blt/mlx_global.py`: MLX ternary BLT student
-- `blt/mlx_data.py`, `blt/mlx_patching.py`, `blt/mlx_entropy_model.py`, `blt/mlx_train_entropy.py`: raw-byte corpus and patching
-- `blt/mlx_losses.py`, `blt/mlx_train.py`, `blt/mlx_generate.py`: MLX trainer, distillation losses, and BLT-S generation
-- `blt/teacher_cache.py`: on-disk NumPy top-k teacher cache
-- `blt/README.md`: BLT-specific notes
 
 ### Tests
 
@@ -146,9 +128,8 @@ Repo uses pytest (`python3 -m pytest`).
 
 Examples:
 
-- `tests/test_hnet.py`, `tests/test_hnet_mlx_main.py`
+- `tests/test_hnet.py`, `tests/test_hnet_mlx_main.py`, `tests/test_hnet_corpus.py`, `tests/test_hnet_ngram_hash.py`
 - `tests/test_mlx_dblock.py`, `tests/test_mlx_fp8_activations.py`, `tests/test_mlx_optim.py`
-- `tests/test_blt_mlx_model.py`, `tests/test_blt_mlx_layers.py`, `tests/test_blt_mlx_train.py`
 - `tests/test_config_validation.py`, `tests/test_dblocks_schedule.py`
 
 ## Dependencies
@@ -208,7 +189,7 @@ ramp, and `--final-activation-bits` / `activation_bits` are gone.
   `prepare_input` uses an identity STE: `x + stop_gradient(q - x)`. Compute dtype is
   `--precision {bfloat16,float32}` (float16 is not a trainer option). Startup logs
   `activations=fp8-e4m3`.
-- **PyTorch BitNet and BLT:** activations stay in the compute dtype (Hadamard only).
+- **H-Net / BitLoom outer stages:** activations stay in the compute dtype (Hadamard only).
 
 Packed 2-bit *training* matmul (`--recurrent-quantized-matmul`) still requires
 sequence length ≥ 128.
@@ -382,4 +363,3 @@ python3 -m py_compile path/to/file.py
 
 - Use `mlx_train.py` / `run_mlx_1b.sh` for the BitNet MLX path.
 - Use `python3 -m hnet.mlx_train` for the BitLoom / H-Net path.
-- Use `python3 -m blt` for the BLT MLX path (see `blt/README.md`).

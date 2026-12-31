@@ -32,7 +32,7 @@ import mlx.nn as nn
 from mlx.utils import tree_flatten
 import numpy as np
 
-from blt.mlx_data import ByteCorpus
+from hnet.data import ByteCorpus
 from benchmarks.train_multidomain_curve import DualCanvas, _draw_panel, _load_val_slices
 from hnet.mlx_main import append_bitloom_rfmoe_experts
 from hnet.mlx_train import HNetTrainingConfig, MLXHNetTrainer, load_hnet_model

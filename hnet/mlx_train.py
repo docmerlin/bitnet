@@ -1,8 +1,7 @@
 """MLX end-to-end training for ternary H-Net from raw byte corpora.
 
-Drop-in replacement for :mod:`blt.mlx_train`:
-- Consumes :class:`blt.mlx_data.ByteCorpus` directly (no teacher cache or
-  separate entropy model required).
+- Consumes :class:`hnet.data.ByteCorpus` directly (no separate entropy model
+  required).
 - Compiles forward+backward and CMUD optimizer updates via ``mx.compile`` using
   static chunk capacities (zero GPU->CPU syncs in the hot loop).
 - Optimizes ``L_CE + ratio_loss_weight * sum_s L_ratio^(s)`` (arXiv:2507.07955
@@ -24,19 +23,58 @@ import mlx.nn as nn
 from mlx.utils import tree_flatten, tree_map, tree_unflatten
 import numpy as np
 
-from blt.mlx_data import ByteCorpus
-from blt.mlx_losses import masked_mean
-from blt.mlx_train import (
-    MUD_BLOCK_SIZE,
-    clip_gradients,
-    mtp_head_index,
-    shifted_labels,
-    shifted_mtp_labels,
-)
 from hnet.config import TernaryHNetConfig
+from hnet.data import ByteCorpus
 from hnet.mlx_model import MLXTernaryHNetModel
 from mlx_optim import CMUD
 from training.token_progress import scheduled_int
+
+MUD_BLOCK_SIZE = 64
+
+
+def masked_mean(values: mx.array, mask: mx.array) -> mx.array:
+    mask = mask.astype(values.dtype)
+    while mask.ndim < values.ndim:
+        mask = mask[..., None]
+    return mx.sum(values * mask) / mx.maximum(mx.sum(mask), 1.0)
+
+
+def clip_gradients(gradients, max_norm: float):
+    """Global-norm clip. Returns ``(gradients, norm)``; norm is pre-clip."""
+    flat = [g for _, g in tree_flatten(gradients)]
+    total = mx.sqrt(sum(mx.sum(g.astype(mx.float32) ** 2) for g in flat))
+    if max_norm <= 0.0:
+        return gradients, total
+    scale = mx.minimum(max_norm / mx.maximum(total, 1e-6), 1.0)
+    return tree_unflatten([(name, g * scale) for name, g in tree_flatten(gradients)]), total
+
+
+def shifted_labels(tokens: mx.array, mask: mx.array, pad_id: int) -> tuple[mx.array, mx.array]:
+    """Next-byte targets, with the final position dropped from the loss."""
+    labels = mx.concatenate([tokens[:, 1:], mx.full((tokens.shape[0], 1), pad_id, tokens.dtype)], axis=1)
+    loss_mask = mx.concatenate([mask[:, 1:], mx.zeros((mask.shape[0], 1), dtype=mx.bool_)], axis=1)
+    return labels.astype(mx.int32), loss_mask & mask
+
+
+def mtp_head_index(step_index: int, microbatch_index: int, accumulation_steps: int, depth: int) -> int:
+    return (step_index * accumulation_steps + microbatch_index) % depth
+
+
+def shifted_mtp_labels(
+    labels: mx.array,
+    loss_mask: mx.array,
+    index: int,
+) -> tuple[mx.array, mx.array]:
+    shift = index + 1
+    shifted = mx.concatenate(
+        [labels[:, shift:], mx.zeros_like(labels[:, :shift])],
+        axis=1,
+    )
+    valid = mx.concatenate(
+        [loss_mask[:, shift:], mx.zeros(loss_mask[:, :shift].shape, dtype=mx.bool_)],
+        axis=1,
+    )
+    return mx.where(valid, shifted, 0).astype(mx.int32), valid
 
 
 class HNetCMUD(CMUD):

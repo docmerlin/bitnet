@@ -2,7 +2,7 @@
 
 Streams non-gated HuggingFace Parquet datasets directly into raw UTF-8 files
 under ``runs/corpora/<name>/`` with strictly disjoint validation and training
-splits per domain, ready for :class:`blt.mlx_data.ByteCorpus` and
+splits per domain, ready for :class:`hnet.data.ByteCorpus` and
 ``hnet/mlx_train.py --corpus ...``.
 
 Example:

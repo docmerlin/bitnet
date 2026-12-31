@@ -42,7 +42,7 @@ import mlx.nn as nn
 from mlx.utils import tree_flatten
 import numpy as np
 
-from blt.mlx_train import clip_gradients
+from hnet.mlx_train import clip_gradients
 from mlx_model import MLXBitNet, MLXBitNetConfig
 from mlx_optim import CMUD
 

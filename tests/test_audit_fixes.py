@@ -10,15 +10,6 @@ import pytest
 mx = pytest.importorskip("mlx.core")
 import mlx.nn as mx_nn
 
-from blt.config import TernaryBLTConfig
-from blt.mlx_data import ByteCorpus
-from blt.mlx_entropy_model import MLXByteEntropyModel
-from blt.mlx_layers import MLXTernaryCrossAttention
-from blt.mlx_model import MLXTernaryBLTModel
-from blt.mlx_patching import patch_membership_mask
-from blt.mlx_train import BLTCMUD
-from blt.mlx_train_entropy import train_entropy_model
-from blt.teacher_cache import TeacherCacheWriter
 from data.presets import parse_mixture
 from mlx_model import (
     MLXAttnResStream,
@@ -150,60 +141,6 @@ def test_mlx_engram_kernel_size_1_cache_slice() -> None:
     out = engram.prefill(mx.random.normal((1, 4, 16)), mx.array([[1, 2, 3, 4]]), cache)
     mx.eval(out)
     assert cache.normalized is None
-
-
-def test_blt_audit_fixes(tmp_path) -> None:
-    # 1. local_window=0 rejected.
-    with pytest.raises(ValueError, match="local_window"):
-        TernaryBLTConfig(local_window=0)
-
-    # 2. ByteCorpus skips 0-byte files instead of raising ValueError on mmap.
-    empty_file = tmp_path / "empty.bin"
-    empty_file.write_bytes(b"")
-    valid_file = tmp_path / "valid.bin"
-    valid_file.write_bytes(b"abcdefghijkl")
-    corpus = ByteCorpus([empty_file, valid_file], seq_len=4)
-    assert len(corpus) == 3
-
-    # 3. train_entropy_model preserves frozen _threshold.
-    blt_cfg = TernaryBLTConfig(
-        local_dim=16, global_dim=16, decoder_dim=16,
-        n_heads_local_encoder=2, n_heads_global=2, n_heads_local_decoder=2, n_heads_cross=2,
-        use_hadamard=False,
-    )
-    ent = MLXByteEntropyModel(blt_cfg, dim=16, num_layers=1, num_heads=2, max_seq_len=16)
-    before_thresh = float(ent._threshold.item())
-    train_entropy_model(ent, corpus, steps=3, batch_size=2, learning_rate=1e-2, weight_decay=0.5, log_every=0)
-    assert float(ent._threshold.item()) == pytest.approx(before_thresh)
-
-    # 4. TeacherCacheWriter does not commit meta.json on exception.
-    aborted_dir = tmp_path / "aborted_cache"
-    with pytest.raises(RuntimeError):
-        with TeacherCacheWriter(
-            aborted_dir, num_sequences=4, seq_len=4, max_patches=2, top_k=4, vocab_size=16
-        ):
-            raise RuntimeError("abort")
-    assert not (aborted_dir / "meta.json").exists()
-
-    # 5. output_head excluded from MUD in MLX BLT.
-    assert not BLTCMUD._is_mud_parameter("output_head.weight", mx.zeros((260, 16)))
-    assert BLTCMUD._is_embedding_parameter("byte_embeddings.weight", mx.zeros((260, 16)))
-    assert BLTCMUD._is_embedding_parameter("output_head.weight", mx.zeros((260, 16)))
-
-    # 6. O(B*L*k) forward_patch_slots matches dense masked cross-attention in MLX.
-    rng = np.random.default_rng(0)
-    mx_cross = MLXTernaryCrossAttention(16, 16, hidden_dim=16, num_heads=4, config=blt_cfg)
-    mx_q = mx.array(rng.standard_normal((2, 8, 16)).astype(np.float32))
-    mx_kv = mx.array(rng.standard_normal((2, 6, 16)).astype(np.float32))  # P=3, k=2
-    pids_np = np.array([[0, 0, 1, 1, 2, 2, -1, -1], [0, 1, 1, 1, 2, 2, 2, -1]], dtype=np.int32)
-    mx_pids = mx.array(pids_np)
-    mx_valid = mx_pids >= 0
-    base_mask = patch_membership_mask(mx.maximum(mx_pids, 0), 3, patches_as_queries=False)
-    dense_mask = mx.repeat(base_mask, 2, axis=-1) & mx_valid[..., None]
-    mx_dense = mx_cross(mx_q, mx_kv, mask=dense_mask)
-    mx_fast = mx_cross.forward_patch_slots(mx_q, mx_kv, mx_pids, num_patches=3, k_slots=2, valid=mx_valid)
-    mx.eval(mx_dense, mx_fast)
-    assert np.allclose(np.array(mx_fast), np.array(mx_dense), atol=1e-5, rtol=1e-5)
 
 
 def test_dblock_sigma_data_scale_and_ce_weight() -> None:
@@ -462,86 +399,6 @@ def test_data_streams_defensive_state_dict_and_prefetch_close() -> None:
     ps.close()
     ps._thread.join(timeout=2.0)
     assert not ps._thread.is_alive()
-
-
-@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
-def test_blt_mlx_uniform_spans_zeroes_empty_patches_in_low_precision(dtype) -> None:
-    cfg = TernaryBLTConfig(
-        local_dim=16, global_dim=16, decoder_dim=16,
-        n_heads_local_encoder=2, n_heads_global=2, n_heads_local_decoder=2, n_heads_cross=2,
-        use_hadamard=False,
-    )
-    cross = MLXTernaryCrossAttention(16, 16, hidden_dim=16, num_heads=2, config=cfg)
-    cross.set_dtype(dtype)
-    q = mx.zeros((1, 2, 16), dtype=dtype)
-    kv = mx.random.normal((1, 8, 16)).astype(dtype)
-    # Second patch is empty (length 0): must produce exact 0, never NaN.
-    out = cross.forward_uniform_spans(q, kv, mx.array([[4, 0]], dtype=mx.int32), span_size=4)
-    mx.eval(out)
-    assert bool(mx.all(mx.isfinite(out)).item())
-    assert float(mx.max(mx.abs(out[:, 1])).item()) == 0.0
-
-
-def test_blt_mlx_trainer_rejects_bitnet_global_with_padded_patches(tmp_path) -> None:
-    from blt.mlx_global import MLXBitNetGlobalTransformer
-    from blt.mlx_train import MLXBLTTrainer, TrainingConfig
-    from blt.teacher_cache import TeacherCache
-
-    cfg = TernaryBLTConfig(
-        local_dim=16, global_dim=16, decoder_dim=16,
-        n_layers_local_encoder=1, n_layers_global=1, n_layers_local_decoder=1,
-        n_heads_local_encoder=2, n_heads_global=2, n_heads_local_decoder=2, n_heads_cross=2,
-        use_hadamard=False,
-    )
-    global_net = MLXBitNetGlobalTransformer(cfg)
-    model = MLXTernaryBLTModel(cfg, global_transformer=global_net)
-    corpus_file = tmp_path / "c.bin"
-    corpus_file.write_bytes(b"hello world " * 20)
-    corpus = ByteCorpus([corpus_file], seq_len=8)
-    patcher = MLXByteEntropyModel(cfg, dim=16, num_layers=1, num_heads=2, max_seq_len=16)
-
-    # Entropy patcher with patch_bucket=0 and batch_size > 1 still produces zero-padded patches.
-    with pytest.raises(ValueError, match="cannot take padded patches"):
-        MLXBLTTrainer(
-            model, corpus,
-            TrainingConfig(batch_size=2, patch_bucket=0, logits_kl=0.0, patches_per_sequence=None),
-            patcher=patcher,
-        )
-
-    # Padded TeacherCache must also be rejected unless patches_per_sequence is set.
-    cache_dir = tmp_path / "tcache"
-    with TeacherCacheWriter(
-        cache_dir, num_sequences=2, seq_len=8, max_patches=4, top_k=4, vocab_size=cfg.vocab_size
-    ) as writer:
-        writer.add(
-            tokens=np.ones((2, 8), dtype=np.int32) * 65,
-            mask=np.ones((2, 8), dtype=bool),
-            patch_lengths=np.array([[4, 4, 0, 0], [3, 5, 0, 0]], dtype=np.int32),
-            logits=np.zeros((2, 8, cfg.vocab_size), dtype=np.float32),
-        )
-    cache = TeacherCache(cache_dir)
-    with pytest.raises(ValueError, match="cannot take padded patches"):
-        MLXBLTTrainer(
-            model, cache,
-            TrainingConfig(batch_size=1, patch_bucket=0, patches_per_sequence=None),
-        )
-
-
-def test_blt_generate_lazy_extend_matches_ar() -> None:
-    from blt.mlx_generate import generate as mlx_blt_generate
-
-    mx.random.seed(0)
-    cfg = TernaryBLTConfig(
-        local_dim=16, global_dim=16, decoder_dim=16,
-        n_layers_local_encoder=1, n_layers_global=1, n_layers_local_decoder=1,
-        n_heads_local_encoder=2, n_heads_global=2, n_heads_local_decoder=2, n_heads_cross=2,
-        patch_size=3, use_hadamard=False,
-    )
-    mx_model = MLXTernaryBLTModel(cfg)
-    mx_prompt = mx.array([[cfg.bos_id, 65, 66, 67]], dtype=mx.int32)
-    mx_ar, _ = mlx_blt_generate(mx_model, mx_prompt, max_new_bytes=6, speculation_window=0)
-    mx_spec, _ = mlx_blt_generate(mx_model, mx_prompt, max_new_bytes=6, speculation_window=3)
-    assert mx.array_equal(mx_ar, mx_spec).item()
 
 
 def test_hierarchical_tokenizer_unbounded_encode_over_8192() -> None:

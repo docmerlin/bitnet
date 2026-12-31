@@ -2,9 +2,9 @@
 
 H-Net's innermost main network is a causal sequence model over dynamically
 chunked latents, which is exactly what :class:`mlx_model.MLXBitNet` is once
-driven via ``inputs_embeds`` instead of token ids. This adapter mirrors
-:mod:`blt.mlx_global` and exposes :class:`mlx_model.MLXBitNet` under the
-interface :class:`hnet.mlx_model.MLXHNetStage` expects:
+driven via ``inputs_embeds`` instead of token ids. This adapter exposes
+:class:`mlx_model.MLXBitNet` under the interface
+:class:`hnet.mlx_model.MLXHNetStage` expects:
 
 - ``__call__(chunk_states, attention_mask=..., chunk_probs=..., prev_spans=...)``
   for compiled training

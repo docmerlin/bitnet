@@ -8,7 +8,7 @@ from mlx.utils import tree_flatten
 import numpy as np
 import pytest
 
-from blt.mlx_data import ByteCorpus, write_byte_corpus
+from hnet.data import ByteCorpus, write_byte_corpus
 from hnet.config import TernaryHNetConfig
 from hnet.mlx_generate import generate
 from hnet.mlx_layers import (

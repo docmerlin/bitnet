@@ -1,7 +1,6 @@
 """Validation tests for model configuration edge cases."""
 
 from config import TernaryConfig
-from blt.config import TernaryBLTConfig
 
 
 def test_head_dimensions_are_validated() -> bool:
@@ -87,15 +86,6 @@ def test_loop_structure_validation() -> bool:
 
     print("Loop structure validation tests passed")
     return True
-
-
-def test_blt_decoder_cross_attention_dimension_is_validated() -> None:
-    try:
-        TernaryBLTConfig(decoder_dim=40, n_heads_cross=8)
-    except ValueError as exc:
-        assert "decoder cross-attention head_dim" in str(exc)
-    else:
-        raise AssertionError("BLT config should reject odd decoder cross-attention head dimensions")
 
 
 if __name__ == "__main__":

@@ -4521,8 +4521,9 @@ class MLXBitNet(nn.Module):
     ) -> mx.array:
         """Run the block stack, from token ids or from embeddings already computed.
 
-        ``inputs_embeds`` lets this stack serve as BLT's global transformer,
-        which operates on pooled patch latents rather than a token sequence.
+        ``inputs_embeds`` lets this stack serve as H-Net / BitLoom's inner main
+        transformer, which operates on dynamically chunked latents rather than
+        a token sequence.
         Nothing in the stack needs discrete ids except Engram, whose n-gram
         hashing is defined over a vocabulary -- everything else (PaTH, Infini,
         RFMoE) reads hidden states only. So ``tokens`` stays required

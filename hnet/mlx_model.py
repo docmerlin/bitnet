@@ -31,8 +31,7 @@ def _cached_offset_arr(val: int) -> mx.array:
 import mlx.core as mx
 import mlx.nn as nn
 
-from blt.mlx_layers import MLXHBitLinear, MLXTransformerBlock
-from blt.mlx_model import MLXBLTMTPTransform
+from hnet.mlx_blocks import MLXHBitLinear, MLXHNetMTPTransform, MLXTransformerBlock
 from hnet.config import TernaryHNetConfig
 from hnet.mlx_layers import (
     MLXByteNgramEmbedding,
@@ -1057,9 +1056,8 @@ class MLXHNetStage(nn.Module):
 class MLXTernaryHNetModel(nn.Module):
     """End-to-end byte-level ternary H-Net language model (arXiv:2507.07955).
 
-    Drop-in replacement for :class:`blt.mlx_model.MLXTernaryBLTModel` with
-    learned dynamic chunking, zero external entropy model, and O(1) streaming
-    byte generation.
+    End-to-end byte-level language model with learned dynamic chunking,
+    zero external entropy model, and O(1) streaming byte generation.
     """
 
     def __init__(
@@ -1105,7 +1103,7 @@ class MLXTernaryHNetModel(nn.Module):
             )
         else:
             self.mtp_transforms = [
-                MLXBLTMTPTransform(config.byte_dim) for _ in range(config.mtp_depth)
+                MLXHNetMTPTransform(config.byte_dim) for _ in range(config.mtp_depth)
             ]
             self.mtp_drafter = None
         self._compiled_top_enc_route = None

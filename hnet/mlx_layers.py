@@ -25,7 +25,7 @@ import math
 import mlx.core as mx
 import mlx.nn as nn
 
-from blt.mlx_layers import MLXHBitLinear
+from hnet.mlx_blocks import MLXHBitLinear
 from hnet import mlx_kernels
 from hnet.config import TernaryHNetConfig
 
@@ -821,7 +821,7 @@ def _rolling_byte_ngram_hashes(
     is ``input_ids.shape[1]``. Leading unfilled history slots use ``-1`` sentinel;
     invalid positions produce safe index ``0`` with ``valid == False``.
     """
-    from blt.ngram_hash import HASH_MODULUS
+    from hnet.ngram_hash import HASH_MODULUS
 
     batch, step_len = input_ids.shape
     cur_ids = input_ids.astype(mx.int64)
@@ -909,7 +909,7 @@ class MLXByteNgramEmbedding(nn.Module):
         ngram_dim: int | None = None,
     ) -> None:
         super().__init__()
-        from blt.ngram_hash import hash_bases
+        from hnet.ngram_hash import hash_bases
 
         raw_sizes = tuple(int(s) for s in sizes)
         if not raw_sizes or any(s < 2 for s in raw_sizes):
@@ -992,7 +992,7 @@ class MLXCoreByteEngram(nn.Module):
         kernel_size: int = 4,
     ) -> None:
         super().__init__()
-        from blt.ngram_hash import hash_bases
+        from hnet.ngram_hash import hash_bases
 
         raw_sizes = tuple(int(s) for s in sizes)
         if not raw_sizes or any(s < 2 for s in raw_sizes):
@@ -1220,7 +1220,7 @@ class MLXColdByteEngramAdapter(nn.Module):
         freeze_bias: bool = True,
     ) -> None:
         super().__init__()
-        from blt.ngram_hash import hash_bases
+        from hnet.ngram_hash import hash_bases
 
         raw_sizes = tuple(int(s) for s in sizes)
         if not raw_sizes or any(s < 2 for s in raw_sizes):
