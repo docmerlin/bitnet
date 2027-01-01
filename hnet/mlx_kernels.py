@@ -1350,11 +1350,13 @@ _MAMBA3_GATED_RMSNORM_FWD = mx.fast.metal_kernel(
     input_names=["y_in", "z_in", "weight", "eps_arr"],
     output_names=["out", "inv_rms_out"],
     source=r"""
-    constexpr uint D = DIM;
-    constexpr uint K = (D + 31) / 32;
+    constexpr uint G = GROUP_SIZE;
+    constexpr uint H = NUM_HEADS;
+    constexpr uint K = (G + 31) / 32;
     uint lane = thread_index_in_simdgroup;
-    uint row = threadgroup_position_in_grid.x;
-    ulong base = ulong(row) * D;
+    uint idx = threadgroup_position_in_grid.x;
+    uint w_off = (idx % H) * G;
+    ulong base = ulong(idx) * G;
     float eps = float(eps_arr[0]);
 
     if constexpr (K <= 32) {
@@ -1362,7 +1364,7 @@ _MAMBA3_GATED_RMSNORM_FWD = mx.fast.metal_kernel(
         float ss = 0.0f;
         for (uint k = 0; k < K; ++k) {
             uint d = k * 32 + lane;
-            if (d < D) {
+            if (d < G) {
                 float yf = float(y_in[base + d]);
                 float zf = float(z_in[base + d]);
                 float g = yf * (zf / (1.0f + exp(-zf)));
@@ -1371,30 +1373,30 @@ _MAMBA3_GATED_RMSNORM_FWD = mx.fast.metal_kernel(
             }
         }
         ss = simd_sum(ss);
-        float inv_rms = rsqrt(ss / float(D) + eps);
-        if (lane == 0) inv_rms_out[row] = inv_rms;
+        float inv_rms = rsqrt(ss / float(G) + eps);
+        if (lane == 0) inv_rms_out[idx] = inv_rms;
         for (uint k = 0; k < K; ++k) {
             uint d = k * 32 + lane;
-            if (d < D) {
-                out[base + d] = T(g_reg[k] * inv_rms * float(weight[d]));
+            if (d < G) {
+                out[base + d] = T(g_reg[k] * inv_rms * float(weight[w_off + d]));
             }
         }
     } else {
         float ss = 0.0f;
-        for (uint d = lane; d < D; d += 32) {
+        for (uint d = lane; d < G; d += 32) {
             float yf = float(y_in[base + d]);
             float zf = float(z_in[base + d]);
             float g = yf * (zf / (1.0f + exp(-zf)));
             ss += g * g;
         }
         ss = simd_sum(ss);
-        float inv_rms = rsqrt(ss / float(D) + eps);
-        if (lane == 0) inv_rms_out[row] = inv_rms;
-        for (uint d = lane; d < D; d += 32) {
+        float inv_rms = rsqrt(ss / float(G) + eps);
+        if (lane == 0) inv_rms_out[idx] = inv_rms;
+        for (uint d = lane; d < G; d += 32) {
             float yf = float(y_in[base + d]);
             float zf = float(z_in[base + d]);
             float g = yf * (zf / (1.0f + exp(-zf)));
-            out[base + d] = T(g * inv_rms * float(weight[d]));
+            out[base + d] = T(g * inv_rms * float(weight[w_off + d]));
         }
     }
     """,
@@ -1405,12 +1407,15 @@ _MAMBA3_GATED_RMSNORM_BWD = mx.fast.metal_kernel(
     input_names=["y_in", "z_in", "weight", "inv_rms_in", "dout"],
     output_names=["dy", "dz", "partial_dw"],
     source=r"""
-    constexpr uint D = DIM;
-    constexpr uint K = (D + 31) / 32;
+    constexpr uint G = GROUP_SIZE;
+    constexpr uint H = NUM_HEADS;
+    constexpr uint K = (G + 31) / 32;
     constexpr uint R = ROWS;
     constexpr uint NG = NUM_GROUPS;
     uint lane = thread_index_in_simdgroup;
-    uint grp = threadgroup_position_in_grid.x;
+    uint rg = threadgroup_position_in_grid.x;
+    uint h = threadgroup_position_in_grid.y;
+    uint w_off = h * G;
 
     float dw_acc[K <= 32 ? K : 1];
     float w_reg[K <= 32 ? K : 1];
@@ -1418,19 +1423,20 @@ _MAMBA3_GATED_RMSNORM_BWD = mx.fast.metal_kernel(
         for (uint k = 0; k < K; ++k) {
             dw_acc[k] = 0.0f;
             uint d = k * 32 + lane;
-            w_reg[k] = (d < D) ? float(weight[d]) : 0.0f;
+            w_reg[k] = (d < G) ? float(weight[w_off + d]) : 0.0f;
         }
     }
 
-    for (uint row = grp; row < R; row += NG) {
-        ulong base = ulong(row) * D;
-        float inv_rms = float(inv_rms_in[row]);
+    for (uint row = rg; row < R; row += NG) {
+        ulong gidx = ulong(row) * H + h;
+        ulong base = gidx * G;
+        float inv_rms = float(inv_rms_in[gidx]);
         if constexpr (K <= 32) {
             float y_r[K], z_r[K], sig_r[K], g_r[K], u_r[K];
             float dot = 0.0f;
             for (uint k = 0; k < K; ++k) {
                 uint d = k * 32 + lane;
-                if (d < D) {
+                if (d < G) {
                     float yf = float(y_in[base + d]);
                     float zf = float(z_in[base + d]);
                     float df = float(dout[base + d]);
@@ -1446,10 +1452,10 @@ _MAMBA3_GATED_RMSNORM_BWD = mx.fast.metal_kernel(
                     dw_acc[k] += df * g * inv_rms;
                 }
             }
-            dot = simd_sum(dot) * (inv_rms * inv_rms / float(D));
+            dot = simd_sum(dot) * (inv_rms * inv_rms / float(G));
             for (uint k = 0; k < K; ++k) {
                 uint d = k * 32 + lane;
-                if (d < D) {
+                if (d < G) {
                     float dg = inv_rms * (u_r[k] - g_r[k] * dot);
                     float sz = z_r[k] * sig_r[k];
                     dy[base + d] = T(dg * sz);
@@ -1458,22 +1464,22 @@ _MAMBA3_GATED_RMSNORM_BWD = mx.fast.metal_kernel(
             }
         } else {
             float dot = 0.0f;
-            for (uint d = lane; d < D; d += 32) {
+            for (uint d = lane; d < G; d += 32) {
                 float yf = float(y_in[base + d]);
                 float zf = float(z_in[base + d]);
                 float df = float(dout[base + d]);
                 float sig = 1.0f / (1.0f + exp(-zf));
                 float g = yf * zf * sig;
-                dot += (df * float(weight[d])) * g;
+                dot += (df * float(weight[w_off + d])) * g;
             }
-            dot = simd_sum(dot) * (inv_rms * inv_rms / float(D));
-            for (uint d = lane; d < D; d += 32) {
+            dot = simd_sum(dot) * (inv_rms * inv_rms / float(G));
+            for (uint d = lane; d < G; d += 32) {
                 float yf = float(y_in[base + d]);
                 float zf = float(z_in[base + d]);
                 float df = float(dout[base + d]);
                 float sig = 1.0f / (1.0f + exp(-zf));
                 float g = yf * zf * sig;
-                float u = df * float(weight[d]);
+                float u = df * float(weight[w_off + d]);
                 float dg = inv_rms * (u - g * dot);
                 dy[base + d] = T(dg * zf * sig);
                 dz[base + d] = T(dg * yf * sig * (1.0f + zf * (1.0f - sig)));
@@ -1482,11 +1488,11 @@ _MAMBA3_GATED_RMSNORM_BWD = mx.fast.metal_kernel(
     }
 
     if constexpr (K <= 32) {
-        ulong w_base = ulong(grp) * D;
+        ulong pw_base = (ulong(rg) * H + h) * G;
         for (uint k = 0; k < K; ++k) {
             uint d = k * 32 + lane;
-            if (d < D) {
-                partial_dw[w_base + d] = dw_acc[k];
+            if (d < G) {
+                partial_dw[pw_base + d] = dw_acc[k];
             }
         }
     }
@@ -1495,10 +1501,24 @@ _MAMBA3_GATED_RMSNORM_BWD = mx.fast.metal_kernel(
 
 
 def mamba3_gated_rmsnorm(
-    y: mx.array, z: mx.array, weight: mx.array, *, eps: float = 1.1920928955078125e-07
+    y: mx.array,
+    z: mx.array,
+    weight: mx.array,
+    *,
+    group_size: int | None = None,
+    eps: float = 1.1920928955078125e-07,
 ) -> mx.array:
-    """Fused ``RMSNorm(y * silu(z), weight, eps)`` with single-pass deterministic Metal VJP."""
+    """Fused ``RMSNorm(y * silu(z), weight, eps)`` with single-pass deterministic Metal VJP.
+
+    When ``group_size`` is set (e.g. ``head_dim=64``), computes independent
+    per-head RMSNorm across each ``group_size`` slice while applying per-channel
+    ``weight`` of length ``y.shape[-1]``.
+    """
     dim = int(y.shape[-1])
+    gsize = dim if group_size is None else int(group_size)
+    if gsize <= 0 or dim % gsize != 0:
+        raise ValueError(f"group_size ({gsize}) must evenly divide dim ({dim})")
+    num_heads = dim // gsize
     rows = int(y.size // dim)
     dt = y.dtype
     eps_arr = mx.array([float(eps)], dtype=mx.float32)
@@ -1507,10 +1527,10 @@ def mamba3_gated_rmsnorm(
     def _op(y_in: mx.array, z_in: mx.array, w_in: mx.array) -> tuple[mx.array, mx.array]:
         out, inv_rms = _MAMBA3_GATED_RMSNORM_FWD(
             inputs=[y_in, z_in, w_in, eps_arr],
-            template=[("T", dt), ("DIM", dim)],
-            grid=(rows * 32, 1, 1),
+            template=[("T", dt), ("GROUP_SIZE", gsize), ("NUM_HEADS", num_heads)],
+            grid=(rows * num_heads * 32, 1, 1),
             threadgroup=(32, 1, 1),
-            output_shapes=[y_in.shape, (rows,)],
+            output_shapes=[y_in.shape, (rows * num_heads,)],
             output_dtypes=[dt, mx.float32],
         )
         return out, inv_rms
@@ -1520,23 +1540,33 @@ def mamba3_gated_rmsnorm(
         y_in, z_in, w_in = primals
         dout = cotangents[0].astype(dt)
         inv_rms = outputs[1]
-        num_groups = min(rows, 256)
+        num_groups = min(rows, 128 if num_heads > 1 else 256)
         dy, dz, partial_dw = _MAMBA3_GATED_RMSNORM_BWD(
             inputs=[y_in, z_in, w_in, inv_rms, dout],
-            template=[("T", dt), ("DIM", dim), ("ROWS", rows), ("NUM_GROUPS", num_groups)],
-            grid=(num_groups * 32, 1, 1),
+            template=[
+                ("T", dt),
+                ("GROUP_SIZE", gsize),
+                ("NUM_HEADS", num_heads),
+                ("ROWS", rows),
+                ("NUM_GROUPS", num_groups),
+            ],
+            grid=(num_groups * 32, num_heads, 1),
             threadgroup=(32, 1, 1),
             output_shapes=[y_in.shape, z_in.shape, (num_groups, dim)],
             output_dtypes=[dt, dt, mx.float32],
         )
-        if dim <= 1024:
+        if gsize <= 1024:
             dw = mx.sum(partial_dw, axis=0).astype(w_in.dtype)
         else:
-            # Fallback dweight for very wide dim > 1024 where K > 32
             zf = z_in.astype(mx.float32)
             g = y_in.astype(mx.float32) * (zf * mx.sigmoid(zf))
-            scale = inv_rms.reshape(*y_in.shape[:-1], 1)
-            dw = mx.sum(dout.astype(mx.float32) * g * scale, axis=tuple(range(y_in.ndim - 1))).astype(w_in.dtype)
+            scale = inv_rms.reshape(*y_in.shape[:-1], num_heads, 1)
+            dw = mx.sum(
+                dout.astype(mx.float32).reshape(*y_in.shape[:-1], num_heads, gsize)
+                * g.reshape(*y_in.shape[:-1], num_heads, gsize)
+                * scale,
+                axis=tuple(range(y_in.ndim - 1)),
+            ).reshape(dim).astype(w_in.dtype)
         return dy, dz, dw
 
     out, _ = _op(y, z, weight)

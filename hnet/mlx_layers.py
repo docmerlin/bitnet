@@ -286,6 +286,20 @@ class MLXTernaryMamba3Block(nn.Module):
         final_state = s_end[:, :, -1] if return_state else None
         return y, final_state
 
+    def _apply_out_norm(self, y: mx.array, z: mx.array, *, fused: bool = False) -> mx.array:
+        """Per-head gated RMSNorm: ``RMSNorm_head(y * silu(z)) * out_norm.weight``."""
+        if fused:
+            return mlx_kernels.mamba3_gated_rmsnorm(
+                y,
+                z,
+                self.out_norm.weight,
+                group_size=self.head_dim,
+                eps=_TORCH_FLOAT32_EPS,
+            )
+        g = (y * nn.silu(z)).reshape(*y.shape[:-1], self.num_heads, self.head_dim)
+        w = self.out_norm.weight.reshape((1,) * (g.ndim - 2) + (self.num_heads, self.head_dim))
+        return (mx.fast.rms_norm(g, None, _TORCH_FLOAT32_EPS) * w).reshape(y.shape)
+
     def _split_proj(self, proj: mx.array):
         i0 = self.d_inner
         i1 = i0 + self.d_inner
@@ -386,10 +400,7 @@ class MLXTernaryMamba3Block(nn.Module):
             )
             y = y_ssd.astype(x.dtype).reshape(batch_size, seq_len, self.d_inner)
 
-        if use_fused_m3:
-            y = mlx_kernels.mamba3_gated_rmsnorm(y, z, self.out_norm.weight, eps=_TORCH_FLOAT32_EPS)
-        else:
-            y = self.out_norm(y * nn.silu(z))
+        y = self._apply_out_norm(y, z, fused=use_fused_m3)
         out = x + self.out_proj(y)
         if attention_mask is not None:
             out = mx.where(attention_mask.astype(mx.bool_)[..., None], out, 0.0)
@@ -467,7 +478,7 @@ class MLXTernaryMamba3Block(nn.Module):
         """Exact O(1) single-token streaming update for ``x_step`` [B, 1, D]."""
         proj = self.in_proj(self.norm(x_step))[:, 0, :]
         y_t, z_t, next_state = self._step_from_proj(proj, state)
-        y_out = self.out_norm(y_t.astype(x_step.dtype) * nn.silu(z_t))
+        y_out = self._apply_out_norm(y_t.astype(x_step.dtype), z_t, fused=False)
         out = x_step + self.out_proj(y_out)[:, None, :]
         return out, next_state
 
@@ -495,7 +506,7 @@ class MLXTernaryMamba3Block(nn.Module):
                 ys.append(y_t.astype(x_chunk.dtype))
                 snaps.append(cur_state)
             y_all = mx.stack(ys, axis=1)
-        y_all = self.out_norm(y_all * nn.silu(z_all))
+        y_all = self._apply_out_norm(y_all, z_all, fused=False)
         out = x_chunk + self.out_proj(y_all)
         return out, snaps
 

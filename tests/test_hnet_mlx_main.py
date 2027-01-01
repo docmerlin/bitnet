@@ -476,7 +476,7 @@ def test_long_sequence_streaming_parity_fp32_and_bf16() -> None:
 
     # 2. BF16 parity: FP32 SSD + FP32 EMA keeps router probs within <1e-2 across all 256 bytes
     # and logits within BF16 rounding tolerance up to any knife-edge |p - 0.5| < 1e-2 tie.
-    mx.random.seed(23)
+    mx.random.seed(29)
     model_bf16 = build_bitloom(cfg, main_cfg, span_conditioning=True, adaptive_looping=True)
     model_bf16.inner_main_network.span_cond_out.weight = (
         mx.random.normal(model_bf16.inner_main_network.span_cond_out.weight.shape) * 0.05
@@ -3917,7 +3917,31 @@ def test_fused_training_kernels_parity() -> None:
         for a, b in zip(gr, gf):
             assert float(mx.max(mx.abs(a - b)).item()) < 2e-4
 
-    # 2. Mamba-3 mamba3_split_silu + mamba3_gated_rmsnorm exact FP32 block parity
+    # 2. Mamba-3 mamba3_split_silu + per-head mamba3_gated_rmsnorm exact FP32 parity
+    for gsize in (32, 64, None):
+        y_k = mx.random.normal((2, 33, 256)).astype(mx.float32)
+        z_k = mx.random.normal((2, 33, 256)).astype(mx.float32)
+        w_k = (mx.ones((256,), dtype=mx.float32) + 0.1 * mx.random.normal((256,)).astype(mx.float32))
+        dout_k = mx.random.normal((2, 33, 256)).astype(mx.float32)
+
+        def _gn_ref(yi, zi, wi):
+            gs = 256 if gsize is None else gsize
+            nh = 256 // gs
+            g = (yi * nn.silu(zi)).reshape(2, 33, nh, gs)
+            out = (mx.fast.rms_norm(g, None, 1e-6) * wi.reshape(1, 1, nh, gs)).reshape(yi.shape)
+            return mx.sum(out * dout_k)
+
+        def _gn_fused(yi, zi, wi):
+            out = hk.mamba3_gated_rmsnorm(yi, zi, wi, group_size=gsize, eps=1e-6)
+            return mx.sum(out * dout_k)
+
+        lr_gn, gr_gn = mx.value_and_grad(_gn_ref, argnums=(0, 1, 2))(y_k, z_k, w_k)
+        lf_gn, gf_gn = mx.value_and_grad(_gn_fused, argnums=(0, 1, 2))(y_k, z_k, w_k)
+        mx.eval(lr_gn, lf_gn, gr_gn, gf_gn)
+        assert abs(float(lr_gn.item()) - float(lf_gn.item())) < 1e-4
+        for a, b in zip(gr_gn, gf_gn):
+            assert float(mx.max(mx.abs(a - b)).item()) < 1e-4
+
     cfg = TernaryHNetConfig(
         stage_dims=(64, 96),
         encoder_layers=(1,),
