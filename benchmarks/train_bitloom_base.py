@@ -1,7 +1,7 @@
 """Resumable base-model trainer for BitLoom-3S-6L (56.6M) on the 262 MB multi-domain corpus.
 
 Trains the canonical 3-Stage BitLoom default (power-of-2 stage_dims via bitloom_stage_dims,
-enc/dec=(2, 1, 1), target_ratios=(2.5, 2.5, 2.5), router_calibrated=True,
+enc=(3, 1, 1), dec=(1, 1, 1), target_ratios=(2.5, 2.5, 2.5), router_calibrated=True,
 dechunk_offset_conditioning=True, MoD-Loop R=4 cap=0.5 h0-gate) at B=16 x 4 x L=1024
 (65,536 B/step with 4x gradient accumulation; 4,000 steps = 262.14 MB = 1 full epoch) on ``runs/corpora/bitloom_mix_v1/``.
 

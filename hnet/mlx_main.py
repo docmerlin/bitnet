@@ -114,8 +114,8 @@ _BITLOOM_STAGE_PRESETS: dict[int, dict] = {
     ),
     3: dict(
         stage_dims=bitloom_stage_dims(512, num_stages=3),
-        encoder_layers=(2, 1, 1),
-        decoder_layers=(2, 1, 1),
+        encoder_layers=(3, 1, 1),
+        decoder_layers=(1, 1, 1),
         target_ratios=(2.5, 2.5, 2.5),
         capacity_factor=1.2,
         stage_capacity_factors=(1.20, 1.02, 1.02),

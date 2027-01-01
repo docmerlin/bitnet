@@ -1548,8 +1548,8 @@ def test_bitloom_default_is_three_stage_mod_loop() -> None:
     cfg3 = bitloom_config()
     assert cfg3.num_stages == 3
     assert cfg3.stage_dims == (256, 256, 512, 512)
-    assert cfg3.encoder_layers == (2, 1, 1)
-    assert cfg3.decoder_layers == (2, 1, 1)
+    assert cfg3.encoder_layers == (3, 1, 1)
+    assert cfg3.decoder_layers == (1, 1, 1)
     assert cfg3.target_ratios == (2.5, 2.5, 2.5)
     assert cfg3.capacity_factor == pytest.approx(1.2)
     assert cfg3.capacity_align == 8
