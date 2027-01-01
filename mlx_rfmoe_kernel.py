@@ -439,8 +439,8 @@ def _compacted_grouped_linear_vjp(primals, cotangent, _output):
 # ---------------------------------------------------------------------------
 
 _RFMOE_M1_HEADER = _M1_HEADER + r"""
-template <bool Hadamard, uint DIM, typename XT>
-inline void rfmoe_prep_from_reg(
+template <bool Hadamard, uint DIM>
+inline void rfmoe_fwht_reg(
     thread float *v,
     threadgroup float *xs,
     uint tid,
@@ -487,12 +487,27 @@ inline void rfmoe_prep_from_reg(
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
+        float scale = rsqrt(float(DIM));
+        for (uint k = 0u; k < EPT; ++k) {
+            v[k] *= scale;
+        }
     }
-    float scale = Hadamard ? rsqrt(float(DIM)) : 1.0f;
+}
+
+template <bool Hadamard, uint DIM, typename XT>
+inline void rfmoe_prep_from_reg(
+    thread float *v,
+    threadgroup float *xs,
+    uint tid,
+    uint sg,
+    uint lane
+) {
+    constexpr uint EPT = (DIM + 255u) / 256u;
+    rfmoe_fwht_reg<Hadamard, DIM>(v, xs, tid, sg, lane);
     for (uint k = 0u; k < EPT; ++k) {
         uint i = tid * EPT + k;
         if (i < DIM) {
-            xs[i] = fp8_e4m3_roundtrip(float(XT(v[k] * scale)));
+            xs[i] = fp8_e4m3_roundtrip(float(XT(v[k])));
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -984,3 +999,618 @@ def rfmoe_m1_forward(
     )[0]
 
     return out, gate_stack, mx.mean(active), raw_score
+
+
+# ---------------------------------------------------------------------------
+# Compact packed-contiguous training path for RFMoE:
+# Keeps all active expert rows contiguously in [0 .. total_active) inside
+# static-capacity [E * T, ...] buffers (zero host syncs, zero truncation,
+# 100% mx.compile-safe):
+#   - Zero inactive-tile zero-fills in _MMA_PACKED
+#   - Zero _PACK_DW repacking passes in backward (direct mx.segmented_mm dW)
+#   - Active-only FWHT + FP8-E4M3 + sigmoid*up + silu (skips ~75% inactive rows)
+#   - Deterministic zero-atomic scatter-add eliminating the [E, T, D] tensor
+# ---------------------------------------------------------------------------
+
+_PACKED_POS_MAP = mx.fast.metal_kernel(
+    name="rfmoe_packed_pos_map",
+    input_names=["indices", "segments"],
+    output_names=["pos_map"],
+    source=r"""
+        uint idx = thread_position_in_grid.x;
+        uint e = thread_position_in_grid.y;
+        if (idx >= T) return;
+        uint begin = segments[e * 2u];
+        uint count = segments[e * 2u + 1u] - begin;
+        uint t = indices[ulong(e) * T + idx];
+        pos_map[ulong(e) * T + t] = (idx < count) ? (begin + idx) : 0xFFFFFFFFu;
+    """,
+)
+
+_PACK_ACTIVE_INPUTS_FWD = mx.fast.metal_kernel(
+    name="rfmoe_pack_active_inputs_fwd",
+    input_names=["x_prep", "z", "indices", "segments"],
+    output_names=["x_p", "z_p"],
+    header=_RFMOE_M1_HEADER,
+    source=r"""
+        uint idx = threadgroup_position_in_grid.y;
+        uint e = threadgroup_position_in_grid.z;
+        uint begin = segments[e * 2u];
+        uint count = segments[e * 2u + 1u] - begin;
+        if (idx >= count) return;
+        uint tid = thread_position_in_threadgroup.x;
+        uint sg = simdgroup_index_in_threadgroup;
+        uint lane = thread_index_in_simdgroup;
+        uint t = indices[ulong(e) * T + idx];
+        ulong pos = begin + idx;
+
+        ulong src_x = ulong(t) * D;
+        ulong dst_x = pos * D;
+        for (uint d = tid; d < D; d += 256u) {
+            x_p[dst_x + d] = x_prep[src_x + d];
+        }
+
+        constexpr uint EPT_R = (R + 255u) / 256u;
+        threadgroup float xs[R];
+        float v[EPT_R];
+        ulong src_z = (ulong(e) * T + t) * R;
+        for (uint k = 0u; k < EPT_R; ++k) {
+            uint i = tid * EPT_R + k;
+            v[k] = (i < R) ? float(z[src_z + i]) : 0.0f;
+        }
+        rfmoe_prep_from_reg<HAD_Z, R, T_EL>(v, xs, tid, sg, lane);
+        ulong dst_z = pos * R;
+        for (uint k = 0u; k < EPT_R; ++k) {
+            uint i = tid * EPT_R + k;
+            if (i < R) z_p[dst_z + i] = T_EL(xs[i]);
+        }
+    """,
+)
+
+_PACK_ACTIVE_DX_BWD = mx.fast.metal_kernel(
+    name="rfmoe_pack_active_dx_bwd",
+    input_names=["dx_p", "pos_map"],
+    output_names=["dx_prep"],
+    source=r"""
+        uint d = thread_position_in_grid.x;
+        uint t = thread_position_in_grid.y;
+        if (d >= D) return;
+        float acc = 0.0f;
+        for (uint e = 0u; e < E; ++e) {
+            uint pos = pos_map[ulong(e) * T + t];
+            if (pos != 0xFFFFFFFFu) {
+                acc += float(dx_p[ulong(pos) * D + d]);
+            }
+        }
+        dx_prep[ulong(t) * D + d] = T_EL(acc);
+    """,
+)
+
+_PACK_ACTIVE_DZ_BWD = mx.fast.metal_kernel(
+    name="rfmoe_pack_active_dz_bwd",
+    input_names=["dz_p", "indices", "segments"],
+    output_names=["dz"],
+    header=_RFMOE_M1_HEADER,
+    source=r"""
+        uint idx = threadgroup_position_in_grid.y;
+        uint e = threadgroup_position_in_grid.z;
+        uint begin = segments[e * 2u];
+        uint count = segments[e * 2u + 1u] - begin;
+        uint tid = thread_position_in_threadgroup.x;
+        uint sg = simdgroup_index_in_threadgroup;
+        uint lane = thread_index_in_simdgroup;
+        uint t = indices[ulong(e) * T + idx];
+        ulong dst_z = (ulong(e) * T + t) * R;
+        constexpr uint EPT_R = (R + 255u) / 256u;
+        if (idx >= count) {
+            for (uint k = 0u; k < EPT_R; ++k) {
+                uint i = tid * EPT_R + k;
+                if (i < R) dz[dst_z + i] = T_EL(0.0f);
+            }
+            return;
+        }
+        threadgroup float xs[R];
+        float v[EPT_R];
+        ulong src_z = ulong(begin + idx) * R;
+        for (uint k = 0u; k < EPT_R; ++k) {
+            uint i = tid * EPT_R + k;
+            v[k] = (i < R) ? float(dz_p[src_z + i]) : 0.0f;
+        }
+        rfmoe_fwht_reg<HAD_Z, R>(v, xs, tid, sg, lane);
+        for (uint k = 0u; k < EPT_R; ++k) {
+            uint i = tid * EPT_R + k;
+            if (i < R) dz[dst_z + i] = T_EL(v[k]);
+        }
+    """,
+)
+
+_MMA_PACKED = mx.fast.metal_kernel(
+    name="rfmoe_mma_packed",
+    input_names=["a", "b", "segments"],
+    output_names=["out"],
+    header="#include <metal_simdgroup_matrix>\n",
+    source=r"""
+        constexpr uint threads = (BM/32)*(BN/32)*32;
+        constexpr uint pad = 16 / sizeof(T);
+        constexpr uint AS = 8 + pad, BS = (FWD ? 8 : BN) + pad;
+        threadgroup T sa[BM * AS];
+        threadgroup T sb[(FWD ? BN : 8) * BS];
+
+        uint e = threadgroup_position_in_grid.z;
+        uint m = threadgroup_position_in_grid.y * BM;
+        uint n = threadgroup_position_in_grid.x * BN;
+        uint begin = segments[e * 2u];
+        uint count = segments[e * 2u + 1u] - begin;
+        if (m >= count) return;
+
+        auto A = a + ulong(begin) * K;
+        auto B = b + ulong(e) * K * D;
+        auto C = out + ulong(begin) * D;
+        uint tid = thread_position_in_threadgroup.x;
+
+        uint lane = thread_index_in_simdgroup;
+        uint group = simdgroup_index_in_threadgroup;
+        uint r = ((lane >> 1) & 3) + ((lane >> 2) & 4);
+        uint c = ((lane & 1) << 1) + ((lane >> 1) & 4);
+        uint sm = (group / (BN/32)) * 32 + r;
+        uint sn = (group % (BN/32)) * 32 + c;
+        using Frag = simdgroup_float8x8;
+        Frag acc[4][4];
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 4; ++i)
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 4; ++j)
+                acc[i][j] = make_filled_simdgroup_matrix<float,8,8>(0.0f);
+
+        constexpr uint VA = BM * 8 / threads, VB = 8 * BN / threads;
+        uint ar = tid*VA / 8, ac = tid*VA % 8;
+        uint br = tid*VB / (FWD ? 8 : BN), bc = tid*VB % (FWD ? 8 : BN);
+        bool valid_a = (m + ar) < count;
+        ulong pa = ulong(m + ar) * K + ac;
+        ulong pb = FWD ? ulong(n+br)*K + bc : ulong(br)*D + n+bc;
+        for (uint k = 0; k < K; k += 8) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (valid_a) {
+                #pragma clang loop unroll(full)
+                for (uint v = 0; v < VA; ++v)
+                    sa[ar*AS + ac+v] = A[pa + k+v];
+            } else {
+                #pragma clang loop unroll(full)
+                for (uint v = 0; v < VA; ++v)
+                    sa[ar*AS + ac+v] = T(0);
+            }
+            #pragma clang loop unroll(full)
+            for (uint v = 0; v < VB; ++v)
+                sb[br*BS + bc+v] = B[pb + (FWD ? k : k*D) + v];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            Frag left[4], right[4];
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < 4; ++i) {
+                #pragma clang loop unroll(full)
+                for (uint v = 0; v < 2; ++v) {
+                    uint y = sm+i*8, x = sn+i*8+v;
+                    left[i].thread_elements()[v] = float(sa[y*AS + c+v]);
+                    right[i].thread_elements()[v] = float(sb[FWD ? x*BS + r : r*BS + x]);
+                }
+            }
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < 4; ++i)
+                #pragma clang loop unroll(full)
+                for (uint j = 0; j < 4; ++j)
+                    simdgroup_multiply_accumulate(acc[i][j], left[i], right[j], acc[i][j]);
+        }
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 4; ++i) {
+            uint idx = m + sm + i*8;
+            if (idx < count) {
+                ulong base = ulong(idx) * D + n + sn;
+                #pragma clang loop unroll(full)
+                for (uint j = 0; j < 4; ++j) {
+                    C[base+j*8] = T(acc[i][j].thread_elements()[0]);
+                    C[base+j*8+1] = T(acc[i][j].thread_elements()[1]);
+                }
+            }
+        }
+    """,
+)
+
+_PACKED_GATE_UP_PREP_FWD = mx.fast.metal_kernel(
+    name="rfmoe_packed_gate_up_prep_fwd",
+    input_names=["b_p", "up_p", "segments"],
+    output_names=["h_prep"],
+    header=_RFMOE_M1_HEADER,
+    source=r"""
+        uint idx = threadgroup_position_in_grid.y;
+        uint e = threadgroup_position_in_grid.z;
+        uint begin = segments[e * 2u];
+        uint count = segments[e * 2u + 1u] - begin;
+        if (idx >= count) return;
+        uint tid = thread_position_in_threadgroup.x;
+        uint sg = simdgroup_index_in_threadgroup;
+        uint lane = thread_index_in_simdgroup;
+        ulong base = ulong(begin + idx) * DIM;
+        constexpr uint EPT = (DIM + 255u) / 256u;
+        threadgroup float xs[DIM];
+        float v[EPT];
+        for (uint k = 0u; k < EPT; ++k) {
+            uint i = tid * EPT + k;
+            if (i < DIM) {
+                float bf = float(b_p[base + i]);
+                float uf = float(up_p[base + i]);
+                v[k] = (1.0f / (1.0f + exp(-bf))) * uf;
+            } else {
+                v[k] = 0.0f;
+            }
+        }
+        rfmoe_prep_from_reg<HAD, DIM, T_EL>(v, xs, tid, sg, lane);
+        for (uint k = 0u; k < EPT; ++k) {
+            uint i = tid * EPT + k;
+            if (i < DIM) h_prep[base + i] = T_EL(xs[i]);
+        }
+    """,
+)
+
+_PACKED_GATE_UP_PREP_BWD = mx.fast.metal_kernel(
+    name="rfmoe_packed_gate_up_prep_bwd",
+    input_names=["b_p", "up_p", "dh_prep", "segments"],
+    output_names=["db_p", "dup_p"],
+    header=_RFMOE_M1_HEADER,
+    source=r"""
+        uint idx = threadgroup_position_in_grid.y;
+        uint e = threadgroup_position_in_grid.z;
+        uint begin = segments[e * 2u];
+        uint count = segments[e * 2u + 1u] - begin;
+        if (idx >= count) return;
+        uint tid = thread_position_in_threadgroup.x;
+        uint sg = simdgroup_index_in_threadgroup;
+        uint lane = thread_index_in_simdgroup;
+        ulong base = ulong(begin + idx) * DIM;
+        constexpr uint EPT = (DIM + 255u) / 256u;
+        threadgroup float xs[DIM];
+        float v[EPT];
+        for (uint k = 0u; k < EPT; ++k) {
+            uint i = tid * EPT + k;
+            v[k] = (i < DIM) ? float(dh_prep[base + i]) : 0.0f;
+        }
+        rfmoe_fwht_reg<HAD, DIM>(v, xs, tid, sg, lane);
+        for (uint k = 0u; k < EPT; ++k) {
+            uint i = tid * EPT + k;
+            if (i < DIM) {
+                float dh = v[k];
+                float bf = float(b_p[base + i]);
+                float uf = float(up_p[base + i]);
+                float sig = 1.0f / (1.0f + exp(-bf));
+                dup_p[base + i] = T_EL(dh * sig);
+                db_p[base + i] = T_EL(dh * uf * sig * (1.0f - sig));
+            }
+        }
+    """,
+)
+
+_PACKED_SILU_PREP_FWD = mx.fast.metal_kernel(
+    name="rfmoe_packed_silu_prep_fwd",
+    input_names=["mid_p", "segments"],
+    output_names=["s_prep"],
+    header=_RFMOE_M1_HEADER,
+    source=r"""
+        uint idx = threadgroup_position_in_grid.y;
+        uint e = threadgroup_position_in_grid.z;
+        uint begin = segments[e * 2u];
+        uint count = segments[e * 2u + 1u] - begin;
+        if (idx >= count) return;
+        uint tid = thread_position_in_threadgroup.x;
+        uint sg = simdgroup_index_in_threadgroup;
+        uint lane = thread_index_in_simdgroup;
+        ulong base = ulong(begin + idx) * DIM;
+        constexpr uint EPT = (DIM + 255u) / 256u;
+        threadgroup float xs[DIM];
+        float v[EPT];
+        for (uint k = 0u; k < EPT; ++k) {
+            uint i = tid * EPT + k;
+            if (i < DIM) {
+                float xf = float(mid_p[base + i]);
+                v[k] = xf / (1.0f + exp(-xf));
+            } else {
+                v[k] = 0.0f;
+            }
+        }
+        rfmoe_prep_from_reg<HAD, DIM, T_EL>(v, xs, tid, sg, lane);
+        for (uint k = 0u; k < EPT; ++k) {
+            uint i = tid * EPT + k;
+            if (i < DIM) s_prep[base + i] = T_EL(xs[i]);
+        }
+    """,
+)
+
+_PACKED_SILU_PREP_BWD = mx.fast.metal_kernel(
+    name="rfmoe_packed_silu_prep_bwd",
+    input_names=["mid_p", "ds_prep", "segments"],
+    output_names=["dmid_p"],
+    header=_RFMOE_M1_HEADER,
+    source=r"""
+        uint idx = threadgroup_position_in_grid.y;
+        uint e = threadgroup_position_in_grid.z;
+        uint begin = segments[e * 2u];
+        uint count = segments[e * 2u + 1u] - begin;
+        if (idx >= count) return;
+        uint tid = thread_position_in_threadgroup.x;
+        uint sg = simdgroup_index_in_threadgroup;
+        uint lane = thread_index_in_simdgroup;
+        ulong base = ulong(begin + idx) * DIM;
+        constexpr uint EPT = (DIM + 255u) / 256u;
+        threadgroup float xs[DIM];
+        float v[EPT];
+        for (uint k = 0u; k < EPT; ++k) {
+            uint i = tid * EPT + k;
+            v[k] = (i < DIM) ? float(ds_prep[base + i]) : 0.0f;
+        }
+        rfmoe_fwht_reg<HAD, DIM>(v, xs, tid, sg, lane);
+        for (uint k = 0u; k < EPT; ++k) {
+            uint i = tid * EPT + k;
+            if (i < DIM) {
+                float xf = float(mid_p[base + i]);
+                float sig = 1.0f / (1.0f + exp(-xf));
+                float dsilu = sig * (1.0f + xf * (1.0f - sig));
+                dmid_p[base + i] = T_EL(v[k] * dsilu);
+            }
+        }
+    """,
+)
+
+_PACKED_SCATTER_ADD_FWD = mx.fast.metal_kernel(
+    name="rfmoe_packed_scatter_add_fwd",
+    input_names=["contrib_p", "gate_stack", "pos_map"],
+    output_names=["out"],
+    source=r"""
+        uint d = thread_position_in_grid.x;
+        uint t = thread_position_in_grid.y;
+        if (d >= D) return;
+        float acc = 0.0f;
+        for (uint e = 0u; e < E; ++e) {
+            uint pos = pos_map[ulong(e) * T + t];
+            if (pos != 0xFFFFFFFFu) {
+                acc += float(gate_stack[ulong(e) * T + t]) * float(contrib_p[ulong(pos) * D + d]);
+            }
+        }
+        out[ulong(t) * D + d] = T_EL(acc);
+    """,
+)
+
+_PACKED_SCATTER_ADD_BWD = mx.fast.metal_kernel(
+    name="rfmoe_packed_scatter_add_bwd",
+    input_names=["contrib_p", "gate_stack", "dout", "indices", "segments"],
+    output_names=["dcontrib_p", "dgate_stack"],
+    source=r"""
+        uint idx = threadgroup_position_in_grid.y;
+        uint e = threadgroup_position_in_grid.z;
+        uint lane = thread_index_in_simdgroup;
+        uint begin = segments[e * 2u];
+        uint count = segments[e * 2u + 1u] - begin;
+        uint t = indices[ulong(e) * T + idx];
+        if (idx >= count) {
+            if (lane == 0u) dgate_stack[ulong(e) * T + t] = T_EL(0.0f);
+            return;
+        }
+        ulong pos = begin + idx;
+        float g = float(gate_stack[ulong(e) * T + t]);
+        ulong y_base = ulong(t) * D;
+        ulong c_base = pos * D;
+        float dot = 0.0f;
+        for (uint d = lane; d < D; d += 32u) {
+            float dy = float(dout[y_base + d]);
+            dcontrib_p[c_base + d] = T_EL(g * dy);
+            dot += float(contrib_p[c_base + d]) * dy;
+        }
+        dot = simd_sum(dot);
+        if (lane == 0u) dgate_stack[ulong(e) * T + t] = T_EL(dot);
+    """,
+)
+
+
+def _mma_packed(a: mx.array, b: mx.array, segments: mx.array, tokens: int, mode: str) -> mx.array:
+    experts = int(b.shape[0])
+    if mode == "dw":
+        return mx.segmented_mm(a.T, b, segments)
+    forward = mode == "forward"
+    k = int(a.shape[-1])
+    d = int(b.shape[1] if forward else b.shape[2])
+    bm = 64 if forward and tokens >= 64 else 32
+    bn = 64 if d % 64 == 0 else 32
+    threads = (bm // 32) * (bn // 32) * 32
+    m_tiles = (tokens + bm - 1) // bm
+    return _MMA_PACKED(
+        inputs=[a, b, segments],
+        template=[
+            ("T", a.dtype), ("FWD", forward), ("K", k), ("D", d),
+            ("BM", bm), ("BN", bn),
+        ],
+        grid=((d // bn) * threads, m_tiles, experts),
+        threadgroup=(threads, 1, 1),
+        output_shapes=[(experts * tokens, d)],
+        output_dtypes=[a.dtype],
+    )[0]
+
+
+def _packed_sparse_linear(x_p: mx.array, weight: mx.array, segments: mx.array, tokens: int) -> mx.array:
+    @mx.custom_function
+    def _op(x_in: mx.array, w_in: mx.array) -> mx.array:
+        return _mma_packed(x_in, w_in, segments, tokens, "forward")
+
+    @_op.vjp
+    def _op_vjp(primals, cotangent, _output):
+        x_in, w_in = primals
+        dy = cotangent.astype(x_in.dtype)
+        dx = _mma_packed(dy, w_in, segments, tokens, "dx")
+        dw = _mma_packed(dy, x_in, segments, tokens, "dw")
+        return dx, dw
+
+    return _op(x_p, weight)
+
+
+def rfmoe_packed_forward(
+    x_prep: mx.array,
+    z: mx.array,
+    gate_stack: mx.array,
+    active: mx.array,
+    b_gate_w: mx.array,
+    w_up_w: mx.array,
+    w_mid_w: mx.array,
+    w_down_w: mx.array,
+    *,
+    hadamard_z: bool,
+    hadamard_exp: bool,
+    routes: tuple[mx.array, mx.array] | None = None,
+) -> mx.array:
+    """Zero-truncation, zero-sync packed-contiguous RFMoE forward + backward on Metal."""
+    experts, tokens = int(active.shape[0]), int(active.shape[1])
+    hidden_dim = int(x_prep.shape[-1])
+    rank = int(z.shape[-1])
+    expert_dim = int(w_up_w.shape[1])
+    dt = x_prep.dtype
+    cap = experts * tokens
+
+    if routes is not None:
+        indices, counts = routes
+    else:
+        indices, counts = _COMPACT(
+            inputs=[mx.stop_gradient(active)],
+            grid=(32, experts, 1),
+            threadgroup=(32, 1, 1),
+            output_shapes=[(experts, tokens), (experts,)],
+            output_dtypes=[mx.uint32, mx.uint32],
+        )
+    ends = mx.cumsum(counts)
+    segments = mx.stop_gradient(mx.stack((ends - counts, ends), axis=1))
+    indices = mx.stop_gradient(indices)
+
+    tg_pos = min(256, tokens)
+    grid_pos_x = ((tokens + tg_pos - 1) // tg_pos) * tg_pos
+    pos_map = mx.stop_gradient(
+        _PACKED_POS_MAP(
+            inputs=[indices, segments],
+            template=[("T", tokens)],
+            grid=(grid_pos_x, experts, 1),
+            threadgroup=(tg_pos, 1, 1),
+            output_shapes=[(experts, tokens)],
+            output_dtypes=[mx.uint32],
+        )[0]
+    )
+
+    @mx.custom_function
+    def _pack_inputs(xp_in: mx.array, z_in: mx.array):
+        return _PACK_ACTIVE_INPUTS_FWD(
+            inputs=[xp_in, z_in, indices, segments],
+            template=[("T_EL", dt), ("T", tokens), ("D", hidden_dim), ("R", rank), ("HAD_Z", hadamard_z)],
+            grid=(256, tokens, experts),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(cap, hidden_dim), (cap, rank)],
+            output_dtypes=[dt, dt],
+        )
+
+    @_pack_inputs.vjp
+    def _pack_inputs_vjp(primals, cotangents, _outputs):
+        dx_p, dz_p = cotangents
+        tg_d = min(256, hidden_dim)
+        gx_d = ((hidden_dim + tg_d - 1) // tg_d) * tg_d
+        dx_prep = _PACK_ACTIVE_DX_BWD(
+            inputs=[dx_p.astype(dt), pos_map],
+            template=[("T_EL", dt), ("E", experts), ("T", tokens), ("D", hidden_dim)],
+            grid=(gx_d, tokens, 1),
+            threadgroup=(tg_d, 1, 1),
+            output_shapes=[(tokens, hidden_dim)],
+            output_dtypes=[dt],
+        )[0]
+        dz = _PACK_ACTIVE_DZ_BWD(
+            inputs=[dz_p.astype(dt), indices, segments],
+            template=[("T_EL", dt), ("T", tokens), ("R", rank), ("HAD_Z", hadamard_z)],
+            grid=(256, tokens, experts),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(experts, tokens, rank)],
+            output_dtypes=[dt],
+        )[0]
+        return dx_prep, dz
+
+    x_p, z_p = _pack_inputs(x_prep, z.astype(dt))
+    b_p = _packed_sparse_linear(z_p, b_gate_w, segments, tokens)
+    up_p = _packed_sparse_linear(x_p, w_up_w, segments, tokens)
+
+    @mx.custom_function
+    def _gate_up_prep(bp_in: mx.array, upp_in: mx.array) -> mx.array:
+        return _PACKED_GATE_UP_PREP_FWD(
+            inputs=[bp_in, upp_in, segments],
+            template=[("T_EL", dt), ("DIM", expert_dim), ("HAD", hadamard_exp)],
+            grid=(256, tokens, experts),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(cap, expert_dim)],
+            output_dtypes=[dt],
+        )[0]
+
+    @_gate_up_prep.vjp
+    def _gate_up_prep_vjp(primals, cotangent, _output):
+        bp_in, upp_in = primals
+        db_p, dup_p = _PACKED_GATE_UP_PREP_BWD(
+            inputs=[bp_in, upp_in, cotangent.astype(dt), segments],
+            template=[("T_EL", dt), ("DIM", expert_dim), ("HAD", hadamard_exp)],
+            grid=(256, tokens, experts),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(cap, expert_dim), (cap, expert_dim)],
+            output_dtypes=[dt, dt],
+        )
+        return db_p, dup_p
+
+    h_prep = _gate_up_prep(b_p, up_p)
+    mid_p = _packed_sparse_linear(h_prep, w_mid_w, segments, tokens)
+
+    @mx.custom_function
+    def _silu_prep(mp_in: mx.array) -> mx.array:
+        return _PACKED_SILU_PREP_FWD(
+            inputs=[mp_in, segments],
+            template=[("T_EL", dt), ("DIM", expert_dim), ("HAD", hadamard_exp)],
+            grid=(256, tokens, experts),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(cap, expert_dim)],
+            output_dtypes=[dt],
+        )[0]
+
+    @_silu_prep.vjp
+    def _silu_prep_vjp(mp_in, cotangent, _output):
+        return _PACKED_SILU_PREP_BWD(
+            inputs=[mp_in, cotangent.astype(dt), segments],
+            template=[("T_EL", dt), ("DIM", expert_dim), ("HAD", hadamard_exp)],
+            grid=(256, tokens, experts),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(cap, expert_dim)],
+            output_dtypes=[dt],
+        )[0]
+
+    s_prep = _silu_prep(mid_p)
+    contrib_p = _packed_sparse_linear(s_prep, w_down_w, segments, tokens)
+
+    @mx.custom_function
+    def _scatter_add(cp_in: mx.array, gs_in: mx.array) -> mx.array:
+        tg_d = min(256, hidden_dim)
+        gx_d = ((hidden_dim + tg_d - 1) // tg_d) * tg_d
+        return _PACKED_SCATTER_ADD_FWD(
+            inputs=[cp_in, gs_in, pos_map],
+            template=[("T_EL", dt), ("E", experts), ("T", tokens), ("D", hidden_dim)],
+            grid=(gx_d, tokens, 1),
+            threadgroup=(tg_d, 1, 1),
+            output_shapes=[(tokens, hidden_dim)],
+            output_dtypes=[dt],
+        )[0]
+
+    @_scatter_add.vjp
+    def _scatter_add_vjp(primals, cotangent, _output):
+        cp_in, gs_in = primals
+        dcp, dgs = _PACKED_SCATTER_ADD_BWD(
+            inputs=[cp_in, gs_in, cotangent.astype(dt), indices, segments],
+            template=[("T_EL", dt), ("T", tokens), ("D", hidden_dim)],
+            grid=(32, tokens, experts),
+            threadgroup=(32, 1, 1),
+            output_shapes=[(cap, hidden_dim), (experts, tokens)],
+            output_dtypes=[dt, gs_in.dtype],
+        )
+        return dcp, dgs
+
+    return _scatter_add(contrib_p, gate_stack.astype(dt))

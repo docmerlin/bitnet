@@ -137,7 +137,7 @@ def run_arm(
     mx.eval(opt.state)
 
     def _loss_fn(tokens, mask, t_ids, t_probs):
-        out = model(tokens[:, :-1], attention_mask=mask[:, :-1], use_static_capacity=True)
+        out = model(tokens[:, :-1], attention_mask=None, use_static_capacity=True)
         blended, hard_ce, soft_ce = soft_byte_kl_loss(
             out.logits,
             tokens[:, 1:],

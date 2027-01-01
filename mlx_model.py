@@ -21,11 +21,18 @@ from mlx_decode_kernels import (
     path_decode_step_m1,
 )
 from mlx_path_kernel import (
+    path_causal_softmax,
     path_triangular_solve,
     path_triangular_solve_unit_diag,
     reference_triangular_solve,
 )
-from mlx_rfmoe_kernel import compact_routes, compacted_grouped_linear, rfmoe_m1_forward, routed_grouped_linear
+from mlx_rfmoe_kernel import (
+    compact_routes,
+    compacted_grouped_linear,
+    rfmoe_m1_forward,
+    rfmoe_packed_forward,
+    routed_grouped_linear,
+)
 from mlx_ternary_kernel import (
     M1_PREP_MAX_DIM,
     pack_ternary_weight,
@@ -115,6 +122,10 @@ def _ste_cached_weight_vjp(primals, cotangent, output):
 
 def collect_step_ste_targets(model: nn.Module) -> list[tuple[nn.Module, str, bool]]:
     """Collect ``(module, attr_name, per_tensor_scale)`` entries eligible for step-scoped STE caching."""
+    try:
+        from hnet.mlx_blocks import MLXHBitLinear as _HNetHBitLinear
+    except Exception:
+        _HNetHBitLinear = None
     targets: list[tuple[nn.Module, str, bool]] = []
     seen: set[tuple[int, str]] = set()
     for _, mod in model.named_modules():
@@ -131,6 +142,11 @@ def collect_step_ste_targets(model: nn.Module) -> list[tuple[nn.Module, str, boo
             if key not in seen:
                 seen.add(key)
                 targets.append((mod, "weight", bool(mod.config.per_tensor_weight_scale)))
+        elif _HNetHBitLinear is not None and isinstance(mod, _HNetHBitLinear) and mod.fixed_scale is None:
+            key = (id(mod), "weight")
+            if key not in seen:
+                seen.add(key)
+                targets.append((mod, "weight", bool(mod.per_tensor_weight_scale)))
     return targets
 
 
@@ -1269,6 +1285,37 @@ class MLXRFMoE(nn.Module):
         z, gate_stack, raw_score = self._scores_with_raw(flat, a_gate_w)
         active = gate_stack >= self.theta
         routes = compact_routes(active)
+        tokens = int(flat.shape[0])
+        hidden_dim = int(self.bank.hidden_size)
+        if (
+            tokens > 128
+            and hidden_dim % 32 == 0
+            and self._expert_dim % 32 == 0
+            and self._rank % 32 == 0
+            and max(self._rank, self._expert_dim) <= M1_PREP_MAX_DIM
+            and mx.metal.is_available()
+            and mx.default_device() == mx.gpu
+        ):
+            x_prep = self.bank.prepare_input(flat, hidden_dim)
+            dt = x_prep.dtype
+            bw = self.bank.effective_weight(b_gate_w, dt, (id(self), "b_gate", id(b_gate_w), self._pin_generation))
+            uw = self.bank.effective_weight(w_up_w, dt, (id(self), "w_up", id(w_up_w), self._pin_generation))
+            mw = self.bank.effective_weight(w_mid_w, dt, (id(self), "w_mid", id(w_mid_w), self._pin_generation))
+            dw = self.bank.effective_weight(w_down_w, dt, (id(self), "w_down", id(w_down_w), self._pin_generation))
+            output = rfmoe_packed_forward(
+                x_prep,
+                z,
+                gate_stack,
+                active,
+                bw,
+                uw,
+                mw,
+                dw,
+                hadamard_z=self.bank.uses_hadamard(self._rank),
+                hadamard_exp=self.bank.uses_hadamard(self._expert_dim),
+                routes=routes,
+            )
+            return output.reshape(x.shape), gate_stack, mx.mean(active), raw_score
         gate = mx.sigmoid(self._metal_grouped_linear(z, b_gate_w, self._rank, active, routes, "b_gate"))
         hidden = gate * self._metal_grouped_linear(flat[None, :, :], w_up_w, self.bank.hidden_size, active, routes, "w_up")
         hidden = nn.silu(self._metal_grouped_linear(hidden, w_mid_w, self._expert_dim, active, routes, "w_mid"))
@@ -2359,8 +2406,20 @@ class MLXPaTHAttention(nn.Module):
         prefix = lf_t if length <= 1 else mx.cumsum(lf_t, axis=-1)
         if query_start <= 0:
             qw = mx.tril(qw)
+            corr = (qw @ t_inverse) @ wk
+            if (
+                self.config.use_path_kernel
+                and segment_ids is None
+                and key_gate is None
+                and mx.metal.is_available()
+                and mx.default_device() == mx.gpu
+            ):
+                probs = path_causal_softmax(
+                    qk, corr, prefix, self.head_dim**-0.5, v.dtype
+                )
+                return probs @ v, t_inverse, wk
             keep = mx.tril(mx.ones((length, length), dtype=mx.bool_))
-            logits = (qk - (qw @ t_inverse) @ wk) * self.head_dim**-0.5
+            logits = (qk - corr) * self.head_dim**-0.5
             logits = logits + prefix[..., :, None] - prefix[..., None, :]
             if segment_ids is not None:
                 keep = keep & (segment_ids[:, None, :, None] == segment_ids[:, None, None, :])
@@ -2368,6 +2427,8 @@ class MLXPaTHAttention(nn.Module):
                 off_diag = mx.tril(mx.ones((length, length), dtype=mx.bool_), k=-1)
                 bias = _key_gate_logit_bias(key_gate)[:, None, None, :]
                 logits = logits + mx.where(off_diag, bias, mx.array(0.0, dtype=mx.float32))
+            logits = mx.where(keep, logits, -1e9)
+            return mx.softmax(logits, axis=-1).astype(v.dtype) @ v, t_inverse, wk
         else:
             q_pos = mx.arange(query_start, length)[:, None]
             k_pos = mx.arange(length)[None, :]
@@ -2383,8 +2444,8 @@ class MLXPaTHAttention(nn.Module):
                 off_diag = q_pos > k_pos
                 bias = _key_gate_logit_bias(key_gate)[:, None, None, :]
                 logits = logits + mx.where(off_diag, bias, mx.array(0.0, dtype=mx.float32))
-        logits = mx.where(keep, logits, -1e9)
-        return mx.softmax(logits, axis=-1).astype(v.dtype) @ v, t_inverse, wk
+            logits = mx.where(keep, logits, -1e9)
+            return mx.softmax(logits, axis=-1).astype(v.dtype) @ v, t_inverse, wk
 
     def path_system_t_inverse(self, w: mx.array, beta: mx.array) -> mx.array:
         """Full open-chunk T = S^{-1} D (used to seed running state after prefill/extend)."""

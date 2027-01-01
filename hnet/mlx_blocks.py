@@ -95,6 +95,14 @@ class MLXHBitLinear(nn.Module):
         if self._pinned_weight is not None:
             return self._pinned_weight
         weight = self.weight
+        if self.fixed_scale is None:
+            from mlx_model import _ste_cached_weight, _step_ste_weight_cache
+
+            step_cache = _step_ste_weight_cache.get()
+            if step_cache is not None:
+                cached = step_cache.get((id(self), "weight"))
+                if cached is not None:
+                    return _ste_cached_weight(weight, cached)
         if self.fixed_scale is not None:
             normalized = weight / self.fixed_scale
             ternary = mx.where(normalized > 0.5, 1.0, mx.where(normalized < -0.5, -1.0, 0.0)).astype(weight.dtype)

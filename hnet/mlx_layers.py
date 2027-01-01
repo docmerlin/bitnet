@@ -311,9 +311,23 @@ class MLXTernaryMamba3Block(nn.Module):
     ) -> tuple[mx.array, MLXMamba3State | None]:
         batch_size, seq_len, _ = x.shape
         proj = self.in_proj(self.norm(x))
-        z, x_raw, b_raw, c_raw, dt_raw, lam_raw, theta_raw = self._split_proj(proj)
-
-        x_ssm_act = nn.silu(x_raw).reshape(batch_size, seq_len, self.num_heads, self.head_dim)
+        use_fused_m3 = mlx_kernels.enabled() and seq_len > 0
+        if use_fused_m3:
+            meta_dim = 2 * self.d_state + 2 * self.num_heads + (self.d_state // 2)
+            z, x_act_flat, meta = mlx_kernels.mamba3_split_silu(proj, self.d_inner, meta_dim)
+            x_ssm_act = x_act_flat.reshape(batch_size, seq_len, self.num_heads, self.head_dim)
+            m0 = self.d_state
+            m1 = m0 + self.d_state
+            m2 = m1 + self.num_heads
+            m3 = m2 + self.num_heads
+            b_raw = meta[..., :m0]
+            c_raw = meta[..., m0:m1]
+            dt_raw = meta[..., m1:m2]
+            lam_raw = meta[..., m2:m3]
+            theta_raw = meta[..., m3:]
+        else:
+            z, x_raw, b_raw, c_raw, dt_raw, lam_raw, theta_raw = self._split_proj(proj)
+            x_ssm_act = nn.silu(x_raw).reshape(batch_size, seq_len, self.num_heads, self.head_dim)
         b_f = (self.b_norm(b_raw) + self.b_bias.astype(b_raw.dtype)).astype(mx.float32)
         c_f = (self.c_norm(c_raw) + self.c_bias.astype(c_raw.dtype)).astype(mx.float32)
         dt = nn.softplus(dt_raw.astype(mx.float32) + self.dt_bias.astype(mx.float32))
@@ -372,7 +386,10 @@ class MLXTernaryMamba3Block(nn.Module):
             )
             y = y_ssd.astype(x.dtype).reshape(batch_size, seq_len, self.d_inner)
 
-        y = self.out_norm(y * nn.silu(z))
+        if use_fused_m3:
+            y = mlx_kernels.mamba3_gated_rmsnorm(y, z, self.out_norm.weight, eps=_TORCH_FLOAT32_EPS)
+        else:
+            y = self.out_norm(y * nn.silu(z))
         out = x + self.out_proj(y)
         if attention_mask is not None:
             out = mx.where(attention_mask.astype(mx.bool_)[..., None], out, 0.0)

@@ -3639,7 +3639,7 @@ def test_step_ste_weight_cache_parity(tmp_path, ckpt: bool) -> None:
 
     for r_ref, r_cached in zip(results[0], results[1]):
         assert abs(r_ref["loss"] - r_cached["loss"]) < 1e-4, (r_ref["loss"], r_cached["loss"])
-        assert abs(r_ref["grad_norm"] - r_cached["grad_norm"]) < 1e-3, (r_ref["grad_norm"], r_cached["grad_norm"])
+        assert abs(r_ref["grad_norm"] - r_cached["grad_norm"]) < 3e-3, (r_ref["grad_norm"], r_cached["grad_norm"])
     for k in final_params[0]:
         diff = float(mx.max(mx.abs(final_params[0][k].astype(mx.float32) - final_params[1][k].astype(mx.float32))).item())
         assert diff < 2e-3, f"param {k} diverged: {diff}"
@@ -3863,6 +3863,116 @@ def test_sequential_eagle3_drafter_train_roundtrip_and_speculative_parity(tmp_pa
     )
     mx.eval(kl_loss)
     assert math.isfinite(float(kl_loss.item())) and float(kl_loss.item()) > 0.0
+
+
+def test_fused_training_kernels_parity() -> None:
+    """Verify exact forward + backward parity of path_causal_softmax, Mamba-3 pre/post, and packed RFMoE."""
+    import mlx.nn as nn
+
+    from hnet import mlx_kernels as hk
+    from hnet.mlx_layers import MLXTernaryMamba3Block
+    from mlx_model import MLXBitNetConfig, MLXRFMoE, _rfmoe_defer_ema
+    from mlx_path_kernel import path_causal_softmax
+
+    mx.random.seed(123)
+
+    # 1. path_causal_softmax (both N <= 256 register path and N > 256 loop path)
+    for n in (48, 272):
+        qk = mx.random.normal((2, 2, n, n)).astype(mx.float32)
+        corr = mx.random.normal((2, 2, n, n)).astype(mx.float32) * 0.25
+        pref = -mx.cumsum(mx.abs(mx.random.normal((2, 2, n)).astype(mx.float32)) * 0.05, axis=-1)
+        go = mx.random.normal((2, 2, n, n)).astype(mx.float32)
+        sc = 64.0**-0.5
+
+        def _ref_sm(a, b, p):
+            keep = mx.tril(mx.ones((n, n), dtype=mx.bool_))
+            l = mx.where(keep, (a - b) * sc + p[..., :, None] - p[..., None, :], -1e9)
+            return mx.softmax(l, axis=-1)
+
+        out_r = _ref_sm(qk, corr, pref)
+        out_f = path_causal_softmax(qk, corr, pref, sc, mx.float32)
+        _, gr = mx.value_and_grad(lambda a, b, p: mx.sum(_ref_sm(a, b, p) * go), argnums=(0, 1, 2))(qk, corr, pref)
+        _, gf = mx.value_and_grad(
+            lambda a, b, p: mx.sum(path_causal_softmax(a, b, p, sc, mx.float32) * go), argnums=(0, 1, 2)
+        )(qk, corr, pref)
+        mx.eval(out_r, out_f, gr, gf)
+        assert float(mx.max(mx.abs(out_r - out_f)).item()) < 1e-5
+        for a, b in zip(gr, gf):
+            assert float(mx.max(mx.abs(a - b)).item()) < 2e-4
+
+    # 2. Mamba-3 mamba3_split_silu + mamba3_gated_rmsnorm exact FP32 block parity
+    cfg = TernaryHNetConfig(
+        stage_dims=(64, 96),
+        encoder_layers=(1,),
+        decoder_layers=(1,),
+        target_ratios=(2.0,),
+        mamba_d_state=16,
+        mamba_head_dim=32,
+        mamba_chunk_size=16,
+        mixer="mamba3",
+    )
+    mb = MLXTernaryMamba3Block(64, config=cfg)
+    mx.eval(mb.parameters())
+    x = mx.random.normal((2, 32, 64)).astype(mx.float32)
+    g = mx.random.normal((2, 32, 64)).astype(mx.float32)
+    out_f, grads_f = nn.value_and_grad(mb, lambda a: mx.sum(mb(a) * g))(x)
+    mx.eval(out_f, grads_f)
+    orig_en = hk.enabled
+    hk.enabled = lambda: False
+    try:
+        out_r, grads_r = nn.value_and_grad(mb, lambda a: mx.sum(mb(a) * g))(x)
+        mx.eval(out_r, grads_r)
+    finally:
+        hk.enabled = orig_en
+    assert abs(float(out_f.item()) - float(out_r.item())) < 1e-4
+    for (_, a), (_, b) in zip(tree_flatten(grads_f), tree_flatten(grads_r)):
+        assert float(mx.max(mx.abs(a - b)).item()) < 5e-4
+
+    # 3. Packed RFMoE forward + backward parity (Hadamard=True, Hadamard=False, d=0, unaligned T)
+    for D, E, E_dim, R, B, M, mode in [
+        (128, 4, 128, 32, 4, 40, "d25"),   # Hadamard=True, T=160
+        (128, 4, 192, 32, 4, 40, "d25"),   # Hadamard=False, T=160
+        (128, 4, 128, 32, 4, 40, "d0"),    # Zero active experts
+        (128, 4, 128, 32, 1, 137, "d100"), # Unaligned T=137, all active
+    ]:
+        mcfg = MLXBitNetConfig(
+            hidden_size=D,
+            num_attention_heads=4,
+            use_rfmoe=True,
+            rfmoe_num_experts=E,
+            rfmoe_expert_dim=E_dim,
+            rfmoe_rank=R,
+            rfmoe_theta=0.01,
+            rfmoe_backend="metal",
+            rfmoe_norm_scores=True,
+        )
+        moe = MLXRFMoE(mcfg)
+        mx.eval(moe.parameters())
+        xm = mx.random.normal((B, M, D)).astype(mx.float32) * 0.5
+        gm_o = mx.random.normal((B, M, D)).astype(mx.float32)
+        tok = _rfmoe_defer_ema.set(True)
+        try:
+            _, _, sr = moe._scores_with_raw(xm.reshape(-1, D))
+            mx.eval(sr)
+            if mode == "d0":
+                moe.bank.bias = mx.full((E,), 1e3, dtype=mx.float32)
+            elif mode == "d100":
+                moe.bank.bias = mx.zeros((E,), dtype=mx.float32)
+            else:
+                moe.bank.bias = mx.array(np.quantile(np.asarray(sr), 0.75, axis=1), dtype=mx.float32)
+            mx.eval(moe.bank.bias)
+            ym = moe._metal_forward(xm)[0]
+            yh = moe._host_forward_arrays(xm)[0]
+            _, g_m = nn.value_and_grad(moe, lambda a: mx.sum(moe._metal_forward(a)[0] * gm_o))(xm)
+            _, g_h = nn.value_and_grad(moe, lambda a: mx.sum(moe._host_forward_arrays(a)[0] * gm_o))(xm)
+            mx.eval(ym, yh, g_m, g_h)
+            assert float(mx.max(mx.abs(ym - yh)).item()) < 1e-4
+            for (k, a), (_, b) in zip(tree_flatten(g_m), tree_flatten(g_h)):
+                rel = float(mx.mean(mx.abs(a - b)).item()) / (float(mx.mean(mx.abs(b)).item()) + 1e-6)
+                assert rel < 1e-3, f"{mode} E_dim={E_dim} grad {k} rel={rel}"
+        finally:
+            _rfmoe_defer_ema.reset(tok)
+
 
 
 

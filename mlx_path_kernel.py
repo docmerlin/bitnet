@@ -235,3 +235,172 @@ def reference_triangular_solve_transpose(matrix: mx.array, rhs: mx.array) -> mx.
         row = row / matrix[..., index : index + 1, index : index + 1]
         rows.append(mx.squeeze(row, axis=-2))
     return mx.stack(rows[::-1], axis=-2)
+
+
+# ---------------------------------------------------------------------------
+# Fused PaTH causal logits + forget-prefix + FP32 softmax -> probs (BF16/FP32)
+# ---------------------------------------------------------------------------
+
+_PATH_CAUSAL_SOFTMAX_FWD = mx.fast.metal_kernel(
+    name="path_causal_softmax_fwd",
+    input_names=["qk", "corr", "prefix", "scale_arr"],
+    output_names=["probs"],
+    source=r"""
+    constexpr uint N = SIZE;
+    uint lane = thread_index_in_simdgroup;
+    uint row = threadgroup_position_in_grid.x;
+    uint bh = threadgroup_position_in_grid.y;
+    ulong row_base = (ulong(bh) * N + row) * N;
+    ulong p_base = ulong(bh) * N;
+    float sc = float(scale_arr[0]);
+    float pi = float(prefix[p_base + row]);
+
+    // Fast register-cached path when N <= 256 (at most 8 elements per SIMD lane).
+    if constexpr (N <= 256) {
+        float vals[8];
+        float m = -INFINITY;
+        uint cnt = 0;
+        for (uint j = lane; j <= row; j += 32) {
+            float l = (float(qk[row_base + j]) - float(corr[row_base + j])) * sc
+                      + (pi - float(prefix[p_base + j]));
+            vals[cnt++] = l;
+            m = max(m, l);
+        }
+        m = simd_max(m);
+        float s = 0.0f;
+        for (uint k = 0; k < cnt; ++k) {
+            float e = exp(vals[k] - m);
+            vals[k] = e;
+            s += e;
+        }
+        s = simd_sum(s);
+        float inv_s = (s > 0.0f) ? (1.0f / s) : 0.0f;
+        uint idx = 0;
+        for (uint j = lane; j < N; j += 32) {
+            probs[row_base + j] = (j <= row) ? T_OUT(vals[idx++] * inv_s) : T_OUT(0.0f);
+        }
+    } else {
+        float m = -INFINITY;
+        for (uint j = lane; j <= row; j += 32) {
+            float l = (float(qk[row_base + j]) - float(corr[row_base + j])) * sc
+                      + (pi - float(prefix[p_base + j]));
+            m = max(m, l);
+        }
+        m = simd_max(m);
+        float s = 0.0f;
+        for (uint j = lane; j <= row; j += 32) {
+            float l = (float(qk[row_base + j]) - float(corr[row_base + j])) * sc
+                      + (pi - float(prefix[p_base + j]));
+            s += exp(l - m);
+        }
+        s = simd_sum(s);
+        float inv_s = (s > 0.0f) ? (1.0f / s) : 0.0f;
+        for (uint j = lane; j < N; j += 32) {
+            if (j <= row) {
+                float l = (float(qk[row_base + j]) - float(corr[row_base + j])) * sc
+                          + (pi - float(prefix[p_base + j]));
+                probs[row_base + j] = T_OUT(exp(l - m) * inv_s);
+            } else {
+                probs[row_base + j] = T_OUT(0.0f);
+            }
+        }
+    }
+    """,
+)
+
+_PATH_CAUSAL_SOFTMAX_BWD = mx.fast.metal_kernel(
+    name="path_causal_softmax_bwd",
+    input_names=["probs", "dprobs"],
+    output_names=["dlogits"],
+    source=r"""
+    constexpr uint N = SIZE;
+    uint lane = thread_index_in_simdgroup;
+    uint row = threadgroup_position_in_grid.x;
+    uint bh = threadgroup_position_in_grid.y;
+    ulong row_base = (ulong(bh) * N + row) * N;
+
+    if constexpr (N <= 256) {
+        float ps[8], ds[8];
+        float dot = 0.0f;
+        uint cnt = 0;
+        for (uint j = lane; j <= row; j += 32) {
+            float p = float(probs[row_base + j]);
+            float d = float(dprobs[row_base + j]);
+            ps[cnt] = p;
+            ds[cnt] = d;
+            cnt++;
+            dot += p * d;
+        }
+        dot = simd_sum(dot);
+        uint idx = 0;
+        for (uint j = lane; j < N; j += 32) {
+            if (j <= row) {
+                dlogits[row_base + j] = ps[idx] * (ds[idx] - dot);
+                idx++;
+            } else {
+                dlogits[row_base + j] = 0.0f;
+            }
+        }
+    } else {
+        float dot = 0.0f;
+        for (uint j = lane; j <= row; j += 32) {
+            dot += float(probs[row_base + j]) * float(dprobs[row_base + j]);
+        }
+        dot = simd_sum(dot);
+        for (uint j = lane; j < N; j += 32) {
+            if (j <= row) {
+                float p = float(probs[row_base + j]);
+                dlogits[row_base + j] = p * (float(dprobs[row_base + j]) - dot);
+            } else {
+                dlogits[row_base + j] = 0.0f;
+            }
+        }
+    }
+    """,
+)
+
+
+def path_causal_softmax(
+    qk: mx.array,
+    corr: mx.array,
+    prefix: mx.array,
+    scale: float,
+    out_dtype,
+) -> mx.array:
+    """Fused causal ``softmax((qk - corr) * scale + prefix_i - prefix_j)`` -> ``out_dtype``."""
+    scale_arr = mx.array([float(scale)], dtype=mx.float32)
+
+    @mx.custom_function
+    def _op(qk_in: mx.array, corr_in: mx.array, pref_in: mx.array) -> mx.array:
+        n = qk_in.shape[-1]
+        bh = qk_in.size // (n * n)
+        return _PATH_CAUSAL_SOFTMAX_FWD(
+            inputs=[qk_in, corr_in, pref_in.astype(mx.float32), scale_arr],
+            template=[("T_IN", qk_in.dtype), ("T_OUT", out_dtype), ("SIZE", n)],
+            grid=(n * 32, bh, 1),
+            threadgroup=(32, 1, 1),
+            output_shapes=[qk_in.shape],
+            output_dtypes=[out_dtype],
+        )[0]
+
+    @_op.vjp
+    def _op_vjp(primals, cotangent, output):
+        qk_in, corr_in, pref_in = primals
+        n = qk_in.shape[-1]
+        bh = qk_in.size // (n * n)
+        dlogits = _PATH_CAUSAL_SOFTMAX_BWD(
+            inputs=[output, cotangent.astype(output.dtype)],
+            template=[("T_OUT", output.dtype), ("SIZE", n)],
+            grid=(n * 32, bh, 1),
+            threadgroup=(32, 1, 1),
+            output_shapes=[qk_in.shape],
+            output_dtypes=[mx.float32],
+        )[0]
+        dqk = (dlogits * scale_arr).astype(qk_in.dtype)
+        dcorr = (-dqk).astype(corr_in.dtype)
+        # sum_j dlogits[i, j] == 0 identically (softmax shift invariance), so
+        # d/d(prefix[k]) = 0 - sum_{i >= k} dlogits[i, k] = -sum_i dlogits[i, k].
+        dpref = (-mx.sum(dlogits, axis=-2)).astype(pref_in.dtype)
+        return dqk, dcorr, dpref
+
+    return _op(qk, corr, prefix)
