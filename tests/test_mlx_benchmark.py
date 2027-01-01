@@ -885,7 +885,7 @@ def test_mlx_rfmoe_dispatches_only_fired_rows(monkeypatch) -> None:
     )(inputs)
     mx.eval(loss, gradients)
 
-    assert dispatched == [18, 18, 18, 18]
+    assert dispatched == [18, 18, 18]
     assert mx.isfinite(loss).item()
     assert moe.last_density.item() == 0.75
 
@@ -1462,9 +1462,6 @@ def test_rfmoe_fused_m1_early_exit_parity(
         u_w = mx.stack([ternary_effective_weight(moe.bank.w_up[e].astype(mx.float32)).astype(dtype) for e in range(experts)])
         g_b = mx.sigmoid(mx.where(act[..., None], b_in @ b_w.swapaxes(-1, -2), 0))
         h = g_b * mx.where(act[..., None], u_in @ u_w.swapaxes(-1, -2), 0)
-        m_in = moe.bank.prepare_input(h.reshape(-1, expert_dim), expert_dim).reshape(h.shape)
-        m_w = mx.stack([ternary_effective_weight(moe.bank.w_mid[e].astype(mx.float32)).astype(dtype) for e in range(experts)])
-        h = nn.silu(mx.where(act[..., None], m_in @ m_w.swapaxes(-1, -2), 0))
         d_in = moe.bank.prepare_input(h.reshape(-1, expert_dim), expert_dim).reshape(h.shape)
         d_w = mx.stack([ternary_effective_weight(moe.bank.w_down[e].astype(mx.float32)).astype(dtype) for e in range(experts)])
         c = mx.where(act[..., None], d_in @ d_w.swapaxes(-1, -2), 0)

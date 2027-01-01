@@ -132,7 +132,7 @@ def collect_step_ste_targets(model: nn.Module) -> list[tuple[nn.Module, str, boo
         if isinstance(mod, MLXRFMoE) and not mod.cold_experts:
             bank = mod.bank
             per_tensor = bool(bank._config.per_tensor_weight_scale)
-            for attr in ("a_gate", "b_gate", "w_up", "w_mid", "w_down"):
+            for attr in ("a_gate", "b_gate", "w_up", "w_down"):
                 key = (id(bank), attr)
                 if key not in seen:
                     seen.add(key)
@@ -946,8 +946,6 @@ class MLXRFMoEExpert(nn.Module):
         self.a_gate = MLXHBitLinear(hidden, rank, config)
         self.b_gate = MLXHBitLinear(rank, expert_dim, config)
         self.w_up = MLXHBitLinear(hidden, expert_dim, config)
-        self.w_mid = MLXHBitLinear(expert_dim, expert_dim, config)
-        self.w_mid.weight = _identity_mid_weight(self.w_mid)
         self.w_down = MLXHBitLinear(expert_dim, hidden, config)
         self.w_down.weight = self.w_down.weight * 0.01
         self.bias = mx.array([1e-6])
@@ -956,17 +954,16 @@ class MLXRFMoEExpert(nn.Module):
         z = self.a_gate(x)
         gate = mx.maximum(_safe_norm(z, axis=-1) - self.bias, 0.0)
         hidden = mx.sigmoid(self.b_gate(z)) * self.w_up(x)
-        contribution = self.w_down(nn.silu(self.w_mid(hidden)))
+        contribution = self.w_down(hidden)
         return gate, contribution
 
 
 class MLXRFMoEBank(nn.Module):
-    """Stacked 3D ``[E, out, in]`` RFMoE expert bank for batched Metal routing and 3D MUD.
+    """Stacked 3D ``[E, out, in]`` 2-mat RFMoE expert bank for batched Metal routing and 3D MUD.
 
-    Replaces ``E`` separate :class:`MLXRFMoEExpert` modules with 5 contiguous 3D weight
-    tensors and one 1D FP32 ``bias`` vector, eliminating ``mx.stack`` copies on every
-    forward/backward pass and reducing MLX leaf tensor count by ``E``x (3.1x faster
-    8-bit CMUD at 56M, 1.73x at 500M, 2.73x faster compile).
+    Replaces ``E`` separate :class:`MLXRFMoEExpert` modules with 4 contiguous 3D weight
+    tensors (``a_gate``, ``b_gate``, ``w_up``, ``w_down``) and one 1D FP32 ``bias`` vector,
+    computing paper-faithful ``W_down(sigmoid(z B_gate) * (x W_up))``.
     """
 
     def __init__(self, config: MLXBitNetConfig, num_experts: int, expert_dim: int, rank: int):
@@ -989,15 +986,6 @@ class MLXRFMoEBank(nn.Module):
         self.a_gate = _u(self.rank, self.hidden_size)
         self.b_gate = _u(self.expert_dim, self.rank)
         self.w_up = _u(self.expert_dim, self.hidden_size)
-        mid_uses_hadamard = self.uses_hadamard(self.expert_dim)
-        if mid_uses_hadamard:
-            mid_eye = mx.hadamard_transform(mx.eye(self.expert_dim, dtype=mx.float32))
-        else:
-            mid_eye = mx.eye(self.expert_dim, dtype=mx.float32) * self.expert_dim
-        self.w_mid = mx.broadcast_to(
-            mid_eye[None, :, :], (self.num_experts, self.expert_dim, self.expert_dim)
-        ).astype(mx.float32)
-        self.w_mid = mx.array(self.w_mid)  # materialize distinct owned buffer
         self.w_down = _u(self.hidden_size, self.expert_dim, scale=0.01)
         self.bias = mx.full((self.num_experts,), 1e-6, dtype=mx.float32)
 
@@ -1124,13 +1112,12 @@ class MLXRFMoE(nn.Module):
         for i, exp in enumerate(self.cold_experts):
             exp.bias = mx.array([float(vals[n_base + i])], dtype=mx.float32)
 
-    def _stacked_weights(self) -> tuple[mx.array, mx.array, mx.array, mx.array, mx.array]:
+    def _stacked_weights(self) -> tuple[mx.array, mx.array, mx.array, mx.array]:
         if not self.cold_experts:
             return (
                 self.bank.a_gate,
                 self.bank.b_gate,
                 self.bank.w_up,
-                self.bank.w_mid,
                 self.bank.w_down,
             )
         w_dtype = self.bank.w_up.dtype
@@ -1138,7 +1125,6 @@ class MLXRFMoE(nn.Module):
             mx.concatenate([self.bank.a_gate, mx.stack([e.a_gate.weight.astype(w_dtype) for e in self.cold_experts])], axis=0),
             mx.concatenate([self.bank.b_gate, mx.stack([e.b_gate.weight.astype(w_dtype) for e in self.cold_experts])], axis=0),
             mx.concatenate([self.bank.w_up, mx.stack([e.w_up.weight.astype(w_dtype) for e in self.cold_experts])], axis=0),
-            mx.concatenate([self.bank.w_mid, mx.stack([e.w_mid.weight.astype(w_dtype) for e in self.cold_experts])], axis=0),
             mx.concatenate([self.bank.w_down, mx.stack([e.w_down.weight.astype(w_dtype) for e in self.cold_experts])], axis=0),
         )
 
@@ -1281,7 +1267,7 @@ class MLXRFMoE(nn.Module):
 
     def _metal_forward(self, x: mx.array):
         flat = x.reshape(-1, x.shape[-1])
-        a_gate_w, b_gate_w, w_up_w, w_mid_w, w_down_w = self._stacked_weights()
+        a_gate_w, b_gate_w, w_up_w, w_down_w = self._stacked_weights()
         z, gate_stack, raw_score = self._scores_with_raw(flat, a_gate_w)
         active = gate_stack >= self.theta
         routes = compact_routes(active)
@@ -1300,7 +1286,6 @@ class MLXRFMoE(nn.Module):
             dt = x_prep.dtype
             bw = self.bank.effective_weight(b_gate_w, dt, (id(self), "b_gate", id(b_gate_w), self._pin_generation))
             uw = self.bank.effective_weight(w_up_w, dt, (id(self), "w_up", id(w_up_w), self._pin_generation))
-            mw = self.bank.effective_weight(w_mid_w, dt, (id(self), "w_mid", id(w_mid_w), self._pin_generation))
             dw = self.bank.effective_weight(w_down_w, dt, (id(self), "w_down", id(w_down_w), self._pin_generation))
             output = rfmoe_packed_forward(
                 x_prep,
@@ -1309,7 +1294,6 @@ class MLXRFMoE(nn.Module):
                 active,
                 bw,
                 uw,
-                mw,
                 dw,
                 hadamard_z=self.bank.uses_hadamard(self._rank),
                 hadamard_exp=self.bank.uses_hadamard(self._expert_dim),
@@ -1318,14 +1302,13 @@ class MLXRFMoE(nn.Module):
             return output.reshape(x.shape), gate_stack, mx.mean(active), raw_score
         gate = mx.sigmoid(self._metal_grouped_linear(z, b_gate_w, self._rank, active, routes, "b_gate"))
         hidden = gate * self._metal_grouped_linear(flat[None, :, :], w_up_w, self.bank.hidden_size, active, routes, "w_up")
-        hidden = nn.silu(self._metal_grouped_linear(hidden, w_mid_w, self._expert_dim, active, routes, "w_mid"))
         contribution = self._metal_grouped_linear(hidden, w_down_w, self._expert_dim, active, routes, "w_down")
         output = mx.sum(gate_stack[..., None] * contribution, axis=0)
         return output.reshape(x.shape), gate_stack, mx.mean(active), raw_score
 
     def _host_forward_arrays(self, x: mx.array):
         flat = x.reshape(-1, x.shape[-1])
-        a_gate_w, b_gate_w, w_up_w, w_mid_w, w_down_w = self._stacked_weights()
+        a_gate_w, b_gate_w, w_up_w, w_down_w = self._stacked_weights()
         z, gate_stack, raw_score = self._scores_with_raw(flat, a_gate_w)
 
         active = np.argwhere(np.array(gate_stack >= self.theta))
@@ -1337,7 +1320,6 @@ class MLXRFMoE(nn.Module):
             selected_gates = gate_stack[expert_indices, token_indices]
             gate = mx.sigmoid(self._grouped_linear(selected_z, b_gate_w, self._rank, expert_indices, "b_gate"))
             hidden = gate * self._grouped_linear(flat[token_indices], w_up_w, self.bank.hidden_size, expert_indices, "w_up")
-            hidden = nn.silu(self._grouped_linear(hidden, w_mid_w, self._expert_dim, expert_indices, "w_mid"))
             contribution = self._grouped_linear(hidden, w_down_w, self._expert_dim, expert_indices, "w_down")
             output = output.at[token_indices].add(selected_gates[:, None] * contribution)
         hard_density = mx.array(active.shape[0] / max(gate_stack.size, 1))
@@ -1345,7 +1327,7 @@ class MLXRFMoE(nn.Module):
 
     def _hybrid_forward_arrays(self, x: mx.array):
         flat = x.reshape(-1, x.shape[-1])
-        a_gate_w, b_gate_w, w_up_w, w_mid_w, w_down_w = self._stacked_weights()
+        a_gate_w, b_gate_w, w_up_w, w_down_w = self._stacked_weights()
         z, gate_stack, raw_score = self._scores_with_raw(flat, a_gate_w)
         active = gate_stack >= self.theta
         active_pairs = np.argwhere(np.array(active))
@@ -1362,11 +1344,6 @@ class MLXRFMoE(nn.Module):
         )
         hidden = gate * self._hybrid_grouped_linear(
             flat[None, :, :], w_up_w, self.bank.hidden_size, active, expert_indices, token_indices, expert_offsets, "w_up"
-        )
-        hidden = nn.silu(
-            self._hybrid_grouped_linear(
-                hidden, w_mid_w, self._expert_dim, active, expert_indices, token_indices, expert_offsets, "w_mid"
-            )
         )
         contribution = self._hybrid_grouped_linear(
             hidden, w_down_w, self._expert_dim, active, expert_indices, token_indices, expert_offsets, "w_down"
@@ -1441,7 +1418,7 @@ class MLXRFMoE(nn.Module):
             packed = True
         else:
             ws, dummy_s = self._pinned_rfmoe_dense
-            ss = (dummy_s, dummy_s, dummy_s, dummy_s, dummy_s)
+            ss = (dummy_s, dummy_s, dummy_s, dummy_s)
             gd = gr = gh = 1
             packed = False
         out, gate_stack, hard_density, raw_score = rfmoe_m1_forward(
@@ -1450,7 +1427,6 @@ class MLXRFMoE(nn.Module):
             ws[1], ss[1],
             ws[2], ss[2],
             ws[3], ss[3],
-            ws[4], ss[4],
             biases,
             float(self.theta),
             num_experts=self.num_experts,
@@ -1465,7 +1441,6 @@ class MLXRFMoE(nn.Module):
             hadamard_x=self.bank.uses_hadamard(self.bank.hidden_size),
             hadamard_z=self.bank.uses_hadamard(self._rank),
             hadamard_h=self.bank.uses_hadamard(self._expert_dim),
-            hadamard_m=self.bank.uses_hadamard(self._expert_dim),
         )
         return out.reshape(x.shape), gate_stack, hard_density, raw_score
 

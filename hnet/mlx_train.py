@@ -1132,7 +1132,6 @@ def _migrate_legacy_rfmoe_weights(
         "a_gate.weight": "a_gate",
         "b_gate.weight": "b_gate",
         "w_up.weight": "w_up",
-        "w_mid.weight": "w_mid",
         "w_down.weight": "w_down",
         "bias": "bias",
     }

@@ -434,7 +434,7 @@ def _compacted_grouped_linear_vjp(primals, cotangent, _output):
 # ---------------------------------------------------------------------------
 # Fused M=1 decode path for RFMoE: 4-launch sparse early-exit (packed 2-bit
 # ternary or pre-stacked dense weights). Inactive experts exit before reading
-# any weight or activation of b_gate / w_up / w_mid / w_down, and without
+# any weight or activation of b_gate / w_up / w_down, and without
 # running Hadamard/FP8 input preparation.
 # ---------------------------------------------------------------------------
 
@@ -764,61 +764,9 @@ _RFMOE_M1_UP_BGATE = mx.fast.metal_kernel(
 )
 
 
-_RFMOE_M1_MID = mx.fast.metal_kernel(
-    name="rfmoe_m1_mid",
-    input_names=["h_raw", "m_w", "m_s", "active"],
-    output_names=["m_raw"],
-    header=_RFMOE_M1_HEADER,
-    source=r"""
-        uint e = threadgroup_position_in_grid.y;
-        if (!active[e]) return;
-
-        constexpr uint ROWS = 4u;
-        constexpr uint EPT_H = (EXP_DIM + 255u) / 256u;
-        constexpr uint M_W_STRIDE = PACKED ? (EXP_DIM / 16u) : EXP_DIM;
-        constexpr uint M_S_STRIDE = PACKED ? (EXP_DIM / GROUP_H) : 1u;
-
-        uint lane = thread_index_in_simdgroup;
-        uint sg = simdgroup_index_in_threadgroup;
-        uint tid = sg * 32u + lane;
-        uint o0 = (threadgroup_position_in_grid.x * 8u + sg) * ROWS;
-
-        threadgroup float xs[EXP_DIM];
-        const device T *he = h_raw + ulong(e) * EXP_DIM;
-        float vh[EPT_H];
-        for (uint k = 0u; k < EPT_H; ++k) {
-            uint i = tid * EPT_H + k;
-            vh[k] = i < EXP_DIM ? float(he[i]) : 0.0f;
-        }
-        rfmoe_prep_from_reg<HADAMARD_H, EXP_DIM, T>(vh, xs, tid, sg, lane);
-
-        uint rows[ROWS];
-        #pragma clang loop unroll(full)
-        for (uint r = 0u; r < ROWS; ++r) rows[r] = min(o0 + r, uint(EXP_DIM - 1u));
-
-        auto mw_e = m_w + ulong(e) * EXP_DIM * M_W_STRIDE;
-        auto ms_e = m_s + ulong(e) * EXP_DIM * M_S_STRIDE;
-
-        float m_val[ROWS];
-        RfmoeDot<PACKED, EXP_DIM, GROUP_H, ROWS>::run(mw_e, ms_e, xs, rows, lane, m_val);
-
-        if (lane == 0u) {
-            #pragma clang loop unroll(full)
-            for (uint r = 0u; r < ROWS; ++r) {
-                uint o = o0 + r;
-                if (o < EXP_DIM) {
-                    float mv = float(T(m_val[r]));
-                    m_raw[ulong(e) * EXP_DIM + o] = T(mv / (1.0f + exp(-mv)));
-                }
-            }
-        }
-    """,
-)
-
-
 _RFMOE_M1_DOWN_SUM = mx.fast.metal_kernel(
     name="rfmoe_m1_down_sum",
-    input_names=["m_raw", "d_w", "d_s", "gate", "active"],
+    input_names=["h_raw", "d_w", "d_s", "gate", "active"],
     output_names=["out"],
     header=_RFMOE_M1_HEADER,
     source=r"""
@@ -843,13 +791,13 @@ _RFMOE_M1_DOWN_SUM = mx.fast.metal_kernel(
 
         for (uint e = 0u; e < E; ++e) {
             if (!active[e]) continue;
-            const device T *me = m_raw + ulong(e) * EXP_DIM;
-            float vm[EPT_H];
+            const device T *he = h_raw + ulong(e) * EXP_DIM;
+            float vh[EPT_H];
             for (uint k = 0u; k < EPT_H; ++k) {
                 uint i = tid * EPT_H + k;
-                vm[k] = i < EXP_DIM ? float(me[i]) : 0.0f;
+                vh[k] = i < EXP_DIM ? float(he[i]) : 0.0f;
             }
-            rfmoe_prep_from_reg<HADAMARD_M, EXP_DIM, T>(vm, xs, tid, sg, lane);
+            rfmoe_prep_from_reg<HADAMARD_H, EXP_DIM, T>(vh, xs, tid, sg, lane);
 
             auto dw_e = d_w + ulong(e) * D * D_W_STRIDE;
             auto ds_e = d_s + ulong(e) * D * D_S_STRIDE;
@@ -888,8 +836,6 @@ def rfmoe_m1_forward(
     b_s: mx.array,
     u_w: mx.array,
     u_s: mx.array,
-    m_w: mx.array,
-    m_s: mx.array,
     d_w: mx.array,
     d_s: mx.array,
     biases: mx.array,
@@ -907,10 +853,10 @@ def rfmoe_m1_forward(
     hadamard_x: bool,
     hadamard_z: bool,
     hadamard_h: bool,
-    hadamard_m: bool,
 ) -> tuple[mx.array, mx.array, mx.array, mx.array]:
-    """Fused 4-launch sparse early-exit RFMoE forward for single-token decode (M=1).
+    """Fused 3-launch sparse early-exit 2-mat RFMoE forward for single-token decode (M=1).
 
+    Computes paper-faithful ``W_down(sigmoid(z B_gate) * (x W_up))``.
     Returns ``(output [1, D], gate_stack [E, 1], hard_density [], raw_score [E, 1])``.
     """
     if max(hidden_dim, expert_dim, rank) > M1_PREP_MAX_DIM:
@@ -963,25 +909,9 @@ def rfmoe_m1_forward(
         output_dtypes=[dtype],
     )[0]
 
-    m_raw = _RFMOE_M1_MID(
-        inputs=[h_raw, m_w, m_s, active],
-        template=[
-            ("T", dtype),
-            ("WT", w_dtype),
-            ("PACKED", packed),
-            ("EXP_DIM", expert_dim),
-            ("GROUP_H", group_h),
-            ("HADAMARD_H", hadamard_h),
-        ],
-        grid=(256 * h_tiles, num_experts, 1),
-        threadgroup=(256, 1, 1),
-        output_shapes=[(num_experts, expert_dim)],
-        output_dtypes=[dtype],
-    )[0]
-
     d_tiles = (hidden_dim + 31) // 32
     out = _RFMOE_M1_DOWN_SUM(
-        inputs=[m_raw, d_w, d_s, gate_stack, active],
+        inputs=[h_raw, d_w, d_s, gate_stack, active],
         template=[
             ("T", dtype),
             ("WT", w_dtype),
@@ -990,7 +920,7 @@ def rfmoe_m1_forward(
             ("D", hidden_dim),
             ("EXP_DIM", expert_dim),
             ("GROUP_H", group_h),
-            ("HADAMARD_M", hadamard_m),
+            ("HADAMARD_H", hadamard_h),
         ],
         grid=(256 * d_tiles, 1, 1),
         threadgroup=(256, 1, 1),
@@ -1288,76 +1218,6 @@ _PACKED_GATE_UP_PREP_BWD = mx.fast.metal_kernel(
     """,
 )
 
-_PACKED_SILU_PREP_FWD = mx.fast.metal_kernel(
-    name="rfmoe_packed_silu_prep_fwd",
-    input_names=["mid_p", "segments"],
-    output_names=["s_prep"],
-    header=_RFMOE_M1_HEADER,
-    source=r"""
-        uint idx = threadgroup_position_in_grid.y;
-        uint e = threadgroup_position_in_grid.z;
-        uint begin = segments[e * 2u];
-        uint count = segments[e * 2u + 1u] - begin;
-        if (idx >= count) return;
-        uint tid = thread_position_in_threadgroup.x;
-        uint sg = simdgroup_index_in_threadgroup;
-        uint lane = thread_index_in_simdgroup;
-        ulong base = ulong(begin + idx) * DIM;
-        constexpr uint EPT = (DIM + 255u) / 256u;
-        threadgroup float xs[DIM];
-        float v[EPT];
-        for (uint k = 0u; k < EPT; ++k) {
-            uint i = tid * EPT + k;
-            if (i < DIM) {
-                float xf = float(mid_p[base + i]);
-                v[k] = xf / (1.0f + exp(-xf));
-            } else {
-                v[k] = 0.0f;
-            }
-        }
-        rfmoe_prep_from_reg<HAD, DIM, T_EL>(v, xs, tid, sg, lane);
-        for (uint k = 0u; k < EPT; ++k) {
-            uint i = tid * EPT + k;
-            if (i < DIM) s_prep[base + i] = T_EL(xs[i]);
-        }
-    """,
-)
-
-_PACKED_SILU_PREP_BWD = mx.fast.metal_kernel(
-    name="rfmoe_packed_silu_prep_bwd",
-    input_names=["mid_p", "ds_prep", "segments"],
-    output_names=["dmid_p"],
-    header=_RFMOE_M1_HEADER,
-    source=r"""
-        uint idx = threadgroup_position_in_grid.y;
-        uint e = threadgroup_position_in_grid.z;
-        uint begin = segments[e * 2u];
-        uint count = segments[e * 2u + 1u] - begin;
-        if (idx >= count) return;
-        uint tid = thread_position_in_threadgroup.x;
-        uint sg = simdgroup_index_in_threadgroup;
-        uint lane = thread_index_in_simdgroup;
-        ulong base = ulong(begin + idx) * DIM;
-        constexpr uint EPT = (DIM + 255u) / 256u;
-        threadgroup float xs[DIM];
-        float v[EPT];
-        for (uint k = 0u; k < EPT; ++k) {
-            uint i = tid * EPT + k;
-            v[k] = (i < DIM) ? float(ds_prep[base + i]) : 0.0f;
-        }
-        rfmoe_fwht_reg<HAD, DIM>(v, xs, tid, sg, lane);
-        for (uint k = 0u; k < EPT; ++k) {
-            uint i = tid * EPT + k;
-            if (i < DIM) {
-                float xf = float(mid_p[base + i]);
-                float sig = 1.0f / (1.0f + exp(-xf));
-                float dsilu = sig * (1.0f + xf * (1.0f - sig));
-                dmid_p[base + i] = T_EL(v[k] * dsilu);
-            }
-        }
-    """,
-)
-
 _PACKED_SCATTER_ADD_FWD = mx.fast.metal_kernel(
     name="rfmoe_packed_scatter_add_fwd",
     input_names=["contrib_p", "gate_stack", "pos_map"],
@@ -1455,14 +1315,13 @@ def rfmoe_packed_forward(
     active: mx.array,
     b_gate_w: mx.array,
     w_up_w: mx.array,
-    w_mid_w: mx.array,
     w_down_w: mx.array,
     *,
     hadamard_z: bool,
     hadamard_exp: bool,
     routes: tuple[mx.array, mx.array] | None = None,
 ) -> mx.array:
-    """Zero-truncation, zero-sync packed-contiguous RFMoE forward + backward on Metal."""
+    """Zero-truncation, zero-sync packed-contiguous 2-mat RFMoE forward + backward on Metal."""
     experts, tokens = int(active.shape[0]), int(active.shape[1])
     hidden_dim = int(x_prep.shape[-1])
     rank = int(z.shape[-1])
@@ -1560,32 +1419,7 @@ def rfmoe_packed_forward(
         return db_p, dup_p
 
     h_prep = _gate_up_prep(b_p, up_p)
-    mid_p = _packed_sparse_linear(h_prep, w_mid_w, segments, tokens)
-
-    @mx.custom_function
-    def _silu_prep(mp_in: mx.array) -> mx.array:
-        return _PACKED_SILU_PREP_FWD(
-            inputs=[mp_in, segments],
-            template=[("T_EL", dt), ("DIM", expert_dim), ("HAD", hadamard_exp)],
-            grid=(256, tokens, experts),
-            threadgroup=(256, 1, 1),
-            output_shapes=[(cap, expert_dim)],
-            output_dtypes=[dt],
-        )[0]
-
-    @_silu_prep.vjp
-    def _silu_prep_vjp(mp_in, cotangent, _output):
-        return _PACKED_SILU_PREP_BWD(
-            inputs=[mp_in, cotangent.astype(dt), segments],
-            template=[("T_EL", dt), ("DIM", expert_dim), ("HAD", hadamard_exp)],
-            grid=(256, tokens, experts),
-            threadgroup=(256, 1, 1),
-            output_shapes=[(cap, expert_dim)],
-            output_dtypes=[dt],
-        )[0]
-
-    s_prep = _silu_prep(mid_p)
-    contrib_p = _packed_sparse_linear(s_prep, w_down_w, segments, tokens)
+    contrib_p = _packed_sparse_linear(h_prep, w_down_w, segments, tokens)
 
     @mx.custom_function
     def _scatter_add(cp_in: mx.array, gs_in: mx.array) -> mx.array:
