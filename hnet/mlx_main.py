@@ -124,6 +124,62 @@ _BITLOOM_STAGE_PRESETS: dict[int, dict] = {
 }
 
 
+def bitloom_engram_config(d_main: int) -> dict[str, int | None]:
+    """Return scale-matched prime Engram table sizing (~25-35% sparse share, 70/30 #1/#2 split).
+
+    Guided by the 6-point iso-parameter/iso-FLOPs Engram allocation ablation
+    (56M T/M/C: 5%->35% gained -0.064 bpb and +10% speed, flattening 35%->65%).
+    Uses exact primes for polynomial hash uniformity while keeping small unit-test
+    models (``d_main < 256``) lightweight.
+    """
+    d_main = int(d_main)
+    if d_main < 256:
+        return dict(
+            byte_ngram_vocab_size=8191,
+            byte_ngram_dim=None,
+            core_engram_vocab_size=8191,
+            core_engram_head_dim=16,
+        )
+    if d_main < 512:
+        return dict(
+            byte_ngram_vocab_size=16381,
+            byte_ngram_dim=32,
+            core_engram_vocab_size=12289,
+            core_engram_head_dim=32,
+        )
+    if d_main < 1024:
+        # 56M class (~10.57M Engram table = ~25-30% sparse; ~21 MB BF16 / 10.6 MB INT8)
+        return dict(
+            byte_ngram_vocab_size=38543,
+            byte_ngram_dim=32,
+            core_engram_vocab_size=24781,
+            core_engram_head_dim=32,
+        )
+    if d_main < 2048:
+        # 500M-1B class (~100.7M Engram table = ~20-25% sparse; ~201 MB BF16 / 101 MB INT8)
+        return dict(
+            byte_ngram_vocab_size=262139,
+            byte_ngram_dim=48,
+            core_engram_vocab_size=131071,
+            core_engram_head_dim=48,
+        )
+    if d_main < 4096:
+        # 3B-10B class (~536.9M Engram table; ~1.07 GB BF16 / 537 MB INT8)
+        return dict(
+            byte_ngram_vocab_size=1048573,
+            byte_ngram_dim=64,
+            core_engram_vocab_size=524287,
+            core_engram_head_dim=64,
+        )
+    # 10B+ M5 Ultra class (~2.42B Engram table; ~4.8 GB BF16 / 2.4 GB INT8)
+    return dict(
+        byte_ngram_vocab_size=4194301,
+        byte_ngram_dim=64,
+        core_engram_vocab_size=2097143,
+        core_engram_head_dim=96,
+    )
+
+
 def bitloom_config(*, num_stages: int = 3, d_main: int | None = None, **overrides) -> TernaryHNetConfig:
     """Return a :class:`TernaryHNetConfig` configured with BitLoom's default hierarchy.
 
@@ -131,9 +187,10 @@ def bitloom_config(*, num_stages: int = 3, d_main: int | None = None, **override
     ``mamba_d_state=32``, ``target_ratios=(2.5, 2.5, 2.5)`` → ~15.6× cumulative
     compression, ``capacity_factor=1.2`` to avoid cubic static padding
     inflation). Pass ``d_main=512|1024|2048|4096`` to automatically size
-    power-of-2 ``stage_dims`` (via :func:`bitloom_stage_dims`) and
-    ``n_heads_main`` (``head_dim=64``), or pass explicit
-    ``TernaryHNetConfig`` keyword overrides to customize.
+    power-of-2 ``stage_dims`` (via :func:`bitloom_stage_dims`),
+    ``n_heads_main`` (``head_dim=64``), and prime Engram tables (via
+    :func:`bitloom_engram_config`), or pass explicit ``TernaryHNetConfig``
+    keyword overrides to customize.
     """
     if num_stages not in _BITLOOM_STAGE_PRESETS:
         raise ValueError(f"num_stages must be one of {sorted(_BITLOOM_STAGE_PRESETS)}, got {num_stages}")
@@ -150,6 +207,10 @@ def bitloom_config(*, num_stages: int = 3, d_main: int | None = None, **override
             settings["stage_dims"] = bitloom_stage_dims(d_main, num_stages=num_stages)
         if "n_heads_main" not in overrides:
             settings["n_heads_main"] = max(int(d_main) // 64, 1)
+    resolved_main = int(overrides["stage_dims"][-1]) if "stage_dims" in overrides else int(settings["stage_dims"][-1])
+    for k, v in bitloom_engram_config(resolved_main).items():
+        if k not in overrides:
+            settings[k] = v
     settings.update(overrides)
     return TernaryHNetConfig(**settings)
 

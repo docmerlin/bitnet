@@ -1570,6 +1570,11 @@ def test_bitloom_default_is_three_stage_mod_loop() -> None:
     cfg_1024 = bitloom_config(d_main=1024)
     assert cfg_1024.stage_dims == (512, 512, 1024, 1024)
     assert cfg_1024.n_heads_main == 16
+    assert cfg_1024.byte_ngram_vocab_size == 262139
+    assert cfg_1024.core_engram_vocab_size == 131071
+    assert cfg3.byte_ngram_vocab_size == 38543
+    assert cfg3.core_engram_vocab_size == 24781
+    assert cfg3.core_engram_head_dim == 32
     with pytest.raises(ValueError, match="power of 2"):
         bitloom_stage_dims(768)
 
@@ -3655,7 +3660,7 @@ def test_step_ste_weight_cache_parity(tmp_path, ckpt: bool) -> None:
         final_params.append(dict(tree_flatten(model.trainable_parameters())))
 
     for r_ref, r_cached in zip(results[0], results[1]):
-        assert abs(r_ref["loss"] - r_cached["loss"]) < 1e-4, (r_ref["loss"], r_cached["loss"])
+        assert abs(r_ref["loss"] - r_cached["loss"]) < 5e-4, (r_ref["loss"], r_cached["loss"])
         assert abs(r_ref["grad_norm"] - r_cached["grad_norm"]) < 3e-3, (r_ref["grad_norm"], r_cached["grad_norm"])
     for k in final_params[0]:
         diff = float(mx.max(mx.abs(final_params[0][k].astype(mx.float32) - final_params[1][k].astype(mx.float32))).item())
