@@ -10,12 +10,13 @@ from hnet.config import TernaryHNetConfig
 __all__ = [
     "TernaryHNetConfig",
     "bitloom_config",
+    "bitloom_stage_dims",
     "build_bitloom",
 ]
 
 
 def __getattr__(name: str):
-    if name in ("bitloom_config", "build_bitloom"):
+    if name in ("bitloom_config", "bitloom_stage_dims", "build_bitloom"):
         from hnet import mlx_main
 
         return getattr(mlx_main, name)

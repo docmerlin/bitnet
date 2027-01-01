@@ -45,13 +45,58 @@ from mlx_model import MLXBitNet, MLXBitNetConfig, MLXInferenceCache
 
 _TORCH_FLOAT32_EPS = 1.1920928955078125e-07
 
+def bitloom_stage_dims(
+    d_main: int,
+    *,
+    num_stages: int = 3,
+    max_d0: int = 1024,
+) -> tuple[int, ...]:
+    """Return power-of-2 H-Net ``stage_dims`` for ``d_main`` with ``<= 2:1`` stage jumps.
+
+    Follows H-Net's monotonic width hierarchy (arXiv:2507.07955) combined with
+    BitNet's power-of-2 Hadamard preconditioning requirement in
+    :class:`hnet.mlx_blocks.MLXHBitLinear` and empirical ``d_0`` scaling
+    ablations (50M–155M T/M/C):
+
+    - Every stage width is an exact power of 2 (Hadamard stays active everywhere).
+    - ``d_0 = min(max_d0, max(64, d_main // 2))`` (raised if needed so every
+      adjacent boundary has ratio ``<= 2:1``; raw ``_unpad_from_inner`` slicing
+      never drops >50% of channels).
+    - Examples for ``num_stages=3``:
+      ``512 -> (256, 256, 512, 512)``, ``1024 -> (512, 512, 1024, 1024)``,
+      ``2048 -> (1024, 1024, 2048, 2048)``, ``4096 -> (1024, 2048, 2048, 4096)``.
+    """
+    d_main = int(d_main)
+    num_stages = int(num_stages)
+    max_d0 = int(max_d0)
+    if num_stages < 1:
+        raise ValueError(f"num_stages must be >= 1, got {num_stages}")
+    if d_main < 64 or (d_main & (d_main - 1)) != 0:
+        raise ValueError(f"d_main must be a power of 2 >= 64, got {d_main}")
+    if max_d0 < 64 or (max_d0 & (max_d0 - 1)) != 0:
+        raise ValueError(f"max_d0 must be a power of 2 >= 64, got {max_d0}")
+
+    d0 = min(max_d0, max(64, d_main // 2))
+    min_d0 = max(64, d_main >> num_stages)
+    if d0 < min_d0:
+        d0 = min_d0
+    steps = (d_main // d0).bit_length() - 1
+    dims = [d0]
+    for i in range(1, num_stages):
+        k = (i * steps + num_stages // 2) // num_stages
+        dims.append(d0 << k)
+    dims.append(d_main)
+    return tuple(dims)
+
+
 # Canonical BitLoom H-Net hierarchy presets (default: 3-stage, chosen from
 # 24.6 MB multi-domain Text/Math/Code long-horizon A/B: -0.006 bpb equal-bytes,
 # -0.048 bpb equal-wall-clock, +25% train speed, -7% memory, +44% streaming B/s
-# vs parameter-matched 2-stage).
+# vs parameter-matched 2-stage; all power-of-2 widths keep Hadamard active on
+# every ternary stage projection).
 _BITLOOM_STAGE_PRESETS: dict[int, dict] = {
     1: dict(
-        stage_dims=(256, 512),
+        stage_dims=bitloom_stage_dims(512, num_stages=1),
         encoder_layers=(4,),
         decoder_layers=(4,),
         target_ratios=(4.5,),
@@ -59,7 +104,7 @@ _BITLOOM_STAGE_PRESETS: dict[int, dict] = {
         capacity_align=16,
     ),
     2: dict(
-        stage_dims=(256, 384, 512),
+        stage_dims=bitloom_stage_dims(512, num_stages=2),
         encoder_layers=(2, 1),
         decoder_layers=(2, 1),
         target_ratios=(3.0, 3.0),
@@ -68,7 +113,7 @@ _BITLOOM_STAGE_PRESETS: dict[int, dict] = {
         capacity_align=8,
     ),
     3: dict(
-        stage_dims=(256, 320, 384, 512),
+        stage_dims=bitloom_stage_dims(512, num_stages=3),
         encoder_layers=(2, 1, 1),
         decoder_layers=(2, 1, 1),
         target_ratios=(2.5, 2.5, 2.5),
@@ -79,13 +124,15 @@ _BITLOOM_STAGE_PRESETS: dict[int, dict] = {
 }
 
 
-def bitloom_config(*, num_stages: int = 3, **overrides) -> TernaryHNetConfig:
+def bitloom_config(*, num_stages: int = 3, d_main: int | None = None, **overrides) -> TernaryHNetConfig:
     """Return a :class:`TernaryHNetConfig` configured with BitLoom's default hierarchy.
 
     Defaults to a **3-stage** SISO Mamba-3 H-Net (``mixer="mamba3"``,
     ``mamba_d_state=32``, ``target_ratios=(2.5, 2.5, 2.5)`` → ~15.6× cumulative
     compression, ``capacity_factor=1.2`` to avoid cubic static padding
-    inflation). Pass ``mixer="transformer"``, ``num_stages=2``/``1``, or explicit
+    inflation). Pass ``d_main=512|1024|2048|4096`` to automatically size
+    power-of-2 ``stage_dims`` (via :func:`bitloom_stage_dims`) and
+    ``n_heads_main`` (``head_dim=64``), or pass explicit
     ``TernaryHNetConfig`` keyword overrides to customize.
     """
     if num_stages not in _BITLOOM_STAGE_PRESETS:
@@ -98,6 +145,11 @@ def bitloom_config(*, num_stages: int = 3, **overrides) -> TernaryHNetConfig:
         byte_ngram_embeddings=True,
         core_engram=True,
     )
+    if d_main is not None:
+        if "stage_dims" not in overrides:
+            settings["stage_dims"] = bitloom_stage_dims(d_main, num_stages=num_stages)
+        if "n_heads_main" not in overrides:
+            settings["n_heads_main"] = max(int(d_main) // 64, 1)
     settings.update(overrides)
     return TernaryHNetConfig(**settings)
 

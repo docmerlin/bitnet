@@ -1,6 +1,6 @@
 """Resumable base-model trainer for BitLoom-3S-6L (56.6M) on the 262 MB multi-domain corpus.
 
-Trains the canonical 3-Stage BitLoom default (stage_dims=(256, 320, 384, 512),
+Trains the canonical 3-Stage BitLoom default (power-of-2 stage_dims via bitloom_stage_dims,
 enc/dec=(2, 1, 1), target_ratios=(2.5, 2.5, 2.5), router_calibrated=True,
 dechunk_offset_conditioning=True, MoD-Loop R=4 cap=0.5 h0-gate) at B=16 x 4 x L=1024
 (65,536 B/step with 4x gradient accumulation; 4,000 steps = 262.14 MB = 1 full epoch) on ``runs/corpora/bitloom_mix_v1/``.
@@ -380,6 +380,7 @@ def main() -> None:
     parser.add_argument("--seq-len-start", type=int, default=None, help="Optional shorter seq_len during early warmup (e.g. 512 -> 1024)")
     parser.add_argument("--seq-len-warmup-ratio", type=float, default=0.0)
     parser.add_argument("--stage-capacity-factors", type=float, nargs="+", default=None, help="Optional per-stage capacity multipliers (default: (1.20, 1.02, 1.02))")
+    parser.add_argument("--d-main", type=int, default=512, help="Power-of-2 main core width (auto-sizes stage_dims & n_heads_main)")
     parser.add_argument("--n-layers-main", type=int, default=6)
     parser.add_argument("--num-loops", type=int, default=4)
     parser.add_argument("--mod-loop-capacity", type=float, default=None, help="MoD-Loop capacity per extra loop (default: 0.5; 1.0 for --reasoning-sft)")
@@ -489,9 +490,9 @@ def main() -> None:
             cfg_overrides["stage_capacity_factors"] = tuple(args.stage_capacity_factors)
         cfg = bitloom_config(
             num_stages=3,
+            d_main=args.d_main,
             mixer=args.mixer,
             n_layers_main=args.n_layers_main,
-            n_heads_main=8,
             per_tensor_weight_scale=args.per_tensor_weight_scale,
             **cfg_overrides,
         )

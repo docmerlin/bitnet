@@ -1547,7 +1547,7 @@ def test_bitloom_default_is_three_stage_mod_loop() -> None:
     """BitLoom default preset & zero-arg builder use 3-stage H-Net + 4-loop MoD-Loop."""
     cfg3 = bitloom_config()
     assert cfg3.num_stages == 3
-    assert cfg3.stage_dims == (256, 320, 384, 512)
+    assert cfg3.stage_dims == (256, 256, 512, 512)
     assert cfg3.encoder_layers == (2, 1, 1)
     assert cfg3.decoder_layers == (2, 1, 1)
     assert cfg3.target_ratios == (2.5, 2.5, 2.5)
@@ -1558,13 +1558,30 @@ def test_bitloom_default_is_three_stage_mod_loop() -> None:
     assert cfg3.byte_ngram_embeddings is True
     assert cfg3.core_engram is True
 
+    # Power-of-2 stage width scaling helper (<= 2:1 jumps, Hadamard ON everywhere).
+    from hnet.mlx_main import bitloom_stage_dims
+
+    assert bitloom_stage_dims(512, num_stages=3) == (256, 256, 512, 512)
+    assert bitloom_stage_dims(1024, num_stages=3) == (512, 512, 1024, 1024)
+    assert bitloom_stage_dims(2048, num_stages=3) == (1024, 1024, 2048, 2048)
+    assert bitloom_stage_dims(4096, num_stages=3) == (1024, 2048, 2048, 4096)
+    assert bitloom_stage_dims(4096, num_stages=2) == (1024, 2048, 4096)
+    assert bitloom_stage_dims(4096, num_stages=1) == (2048, 4096)
+    cfg_1024 = bitloom_config(d_main=1024)
+    assert cfg_1024.stage_dims == (512, 512, 1024, 1024)
+    assert cfg_1024.n_heads_main == 16
+    with pytest.raises(ValueError, match="power of 2"):
+        bitloom_stage_dims(768)
+
     cfg2 = bitloom_config(num_stages=2)
     assert cfg2.num_stages == 2
+    assert cfg2.stage_dims == (256, 512, 512)
     assert cfg2.target_ratios == (3.0, 3.0)
     assert cfg2.capacity_factor == pytest.approx(1.25)
 
     cfg1 = bitloom_config(num_stages=1)
     assert cfg1.num_stages == 1
+    assert cfg1.stage_dims == (256, 512)
     assert cfg1.target_ratios == (4.5,)
 
     with pytest.raises(ValueError, match="num_stages must be one of"):
