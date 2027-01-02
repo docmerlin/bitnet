@@ -142,7 +142,9 @@ class HNetTrainingConfig:
     seed: int = 0
     mud_block_size: int = MUD_BLOCK_SIZE
     mud_eight_bit: bool = False
-    mud_master_dtype: str = "float16"
+    mud_master_dtype: str = "bf16_sr"
+    clion_master_dtype: str = "bf16_sr"
+    clion_sparse_embeddings: bool = True
     mud_momentum_start: float = 0.85
     mud_momentum_warmup: int = 0
     mud_max_row_rms: float | None = None
@@ -359,6 +361,8 @@ class MLXHNetTrainer:
             block_size=self.config.mud_block_size,
             mud_eight_bit=self.config.mud_eight_bit,
             mud_master_dtype=self.config.mud_master_dtype,
+            clion_master_dtype=self.config.clion_master_dtype,
+            clion_sparse_embeddings=self.config.clion_sparse_embeddings,
             mud_momentum_start=self.config.mud_momentum_start,
             mud_max_row_rms=self.config.mud_max_row_rms,
             clion_interval=self.config.clion_interval,
@@ -1730,7 +1734,9 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mud-momentum-start", type=float, default=0.85)
     parser.add_argument("--mud-momentum-warmup", type=int, default=0)
     parser.add_argument("--clion-interval", type=int, default=1)
-    parser.add_argument("--mud-master-dtype", choices=("float32", "float16", "bfloat16"), default="float16")
+    parser.add_argument("--mud-master-dtype", choices=("float32", "float16", "bfloat16", "bf16_sr"), default="bf16_sr")
+    parser.add_argument("--clion-master-dtype", choices=("float32", "bf16_sr"), default="bf16_sr")
+    parser.add_argument("--clion-sparse-embeddings", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--lr", type=float, default=2e-3)
     parser.add_argument(
         "--distill-shard",
@@ -1996,6 +2002,8 @@ def main() -> None:
         mud_max_row_rms=bitloom_opts["mud_max_row_rms"],
         clion_interval=args.clion_interval,
         mud_master_dtype=args.mud_master_dtype,
+        clion_master_dtype=args.clion_master_dtype,
+        clion_sparse_embeddings=args.clion_sparse_embeddings,
         mtp_loss_coef=args.mtp_loss_coef,
         mod_ratio_loss_weight=bitloom_opts["mod_ratio_loss_weight"],
         loop_gate_coef=bitloom_opts["loop_gate_coef"],

@@ -441,6 +441,10 @@ def main() -> None:
     parser.add_argument("--distill-alpha", type=float, default=0.8, help="Soft Byte-Trie KL blend weight when --distill-shard is set")
     parser.add_argument("--distill-temperature", type=float, default=1.0)
     parser.add_argument("--mud-max-row-rms", type=float, default=0.5)
+    parser.add_argument("--mud-master-dtype", choices=("float32", "float16", "bfloat16", "bf16_sr"), default="bf16_sr")
+    parser.add_argument("--clion-master-dtype", choices=("float32", "bf16_sr"), default="bf16_sr")
+    parser.add_argument("--clion-sparse-embeddings", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--clion-interval", type=int, default=1)
     parser.add_argument("--use-rfmoe", action="store_true")
     parser.add_argument("--rfmoe-num-experts", type=int, default=8)
     parser.add_argument("--rfmoe-expert-dim", type=int, default=512)
@@ -655,6 +659,10 @@ def main() -> None:
         warmup_steps=args.warmup_steps,
         grad_clip=1.0,
         mud_eight_bit=True,
+        mud_master_dtype=args.mud_master_dtype,
+        clion_master_dtype=args.clion_master_dtype,
+        clion_sparse_embeddings=args.clion_sparse_embeddings,
+        clion_interval=args.clion_interval,
         mud_momentum_start=0.85,
         mud_momentum_warmup=min(300, max(1, args.steps // 10)),
         mud_max_row_rms=args.mud_max_row_rms,

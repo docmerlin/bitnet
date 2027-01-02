@@ -12,7 +12,12 @@ from training.token_progress import momentum_warmup
 
 
 QUANT_BLOCK_SIZE = 2048
-MASTER_DTYPES = {"float32": mx.float32, "float16": mx.float16, "bfloat16": mx.bfloat16}
+MASTER_DTYPES = {
+    "float32": mx.float32,
+    "float16": mx.float16,
+    "bfloat16": mx.bfloat16,
+    "bf16_sr": mx.bfloat16,
+}
 
 # The same grid handles a single rectangular RHS and a batch of them.
 # Each SIMD group owns eight columns through all row blocks, as in PaTH.
@@ -131,6 +136,207 @@ _FUSED_MUD_MOMENTUM = mx.fast.metal_kernel(
         }
     """,
 )
+
+_BF16_STOCHASTIC_ROUND = mx.fast.metal_kernel(
+    name="bf16_stochastic_round",
+    input_names=["x", "sr_seed"],
+    output_names=["out"],
+    source=r"""
+        ulong idx = thread_position_in_grid.x;
+        if (idx >= SIZE) return;
+        uint h = uint(idx) ^ (sr_seed[0] * 0x9E3779B9u + 0x7F4A7C15u);
+        h ^= h >> 16;
+        h *= 0x85EBCA6Bu;
+        h ^= h >> 13;
+        h *= 0xC2B2AE35u;
+        h ^= h >> 16;
+        uint bits = as_type<uint>(x[idx]);
+        uint abs_bits = bits & 0x7FFFFFFFu;
+        // Skip Inf/NaN and max-finite boundary so carry never overflows to Inf.
+        uint rounded = (abs_bits < 0x7F7F0000u)
+            ? ((bits + (h & 0xFFFFu)) & 0xFFFF0000u)
+            : bits;
+        out[idx] = T_OUT(as_type<float>(rounded));
+    """,
+)
+
+_FUSED_CLION_BF16_SR = mx.fast.metal_kernel(
+    name="fused_clion_bf16_sr",
+    input_names=["param", "gradient", "prev_q", "prev_scale", "lr_betas", "sr_seed"],
+    output_names=["next_param", "next_q", "next_scale"],
+    source=r"""
+        uint lane = thread_position_in_threadgroup.x;
+        uint block = threadgroup_position_in_grid.y;
+        ulong base = ulong(block) * BLOCK_SIZE;
+        float lr = lr_betas[0];
+        float beta1 = lr_betas[1];
+        float beta2 = lr_betas[2];
+        uint seed = sr_seed[0];
+        float pscale = prev_scale[block];
+
+        threadgroup uint tg_active[256];
+        threadgroup uint tg_agree[256];
+        threadgroup float tg_max[256];
+        threadgroup float g_buf[BLOCK_SIZE];
+        threadgroup float m_buf[BLOCK_SIZE];
+        threadgroup char u_buf[BLOCK_SIZE];
+
+        uint local_act = 0u;
+        for (uint off = lane; off < BLOCK_SIZE; off += 256) {
+            ulong idx = base + off;
+            float g = (idx < SIZE) ? float(gradient[idx]) : 0.0f;
+            g_buf[off] = g;
+            if (g != 0.0f) local_act += 1u;
+        }
+        tg_active[lane] = local_act;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint s = 128; s > 0; s >>= 1) {
+            if (lane < s) tg_active[lane] += tg_active[lane + s];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        uint active_cnt = tg_active[0];
+
+        // Fast skip for untouched cold embedding/Engram blocks:
+        // preserves exact param and momentum with zero dequant/quant/SR math.
+        if (active_cnt == 0u && (SPARSE_MOM || pscale == 0.0f)) {
+            if (lane == 0) next_scale[block] = pscale;
+            for (uint off = lane; off < BLOCK_SIZE; off += 256) {
+                ulong idx = base + off;
+                next_q[idx] = prev_q[idx];
+                if (idx < SIZE) next_param[idx] = param[idx];
+            }
+            return;
+        }
+
+        uint local_agree = 0u;
+        float local_max = 0.0f;
+        for (uint off = lane; off < BLOCK_SIZE; off += 256) {
+            ulong idx = base + off;
+            float g = g_buf[off];
+            float m_prev = (idx < SIZE) ? (float(prev_q[idx]) * pscale) : 0.0f;
+            char u_sign = 0;
+            if (g != 0.0f) {
+                float c = beta1 * m_prev + (1.0f - beta1) * g;
+                u_sign = (c > 0.0f) ? 1 : ((c < 0.0f) ? -1 : 0);
+                if (float(u_sign) * g > 0.0f) {
+                    local_agree += 1u;
+                } else {
+                    u_sign = 0;
+                }
+            }
+            u_buf[off] = u_sign;
+            float m_next;
+            if (idx >= SIZE) {
+                m_next = 0.0f;
+            } else if (SPARSE_MOM && g == 0.0f) {
+                m_next = m_prev;
+            } else {
+                m_next = beta2 * m_prev + (1.0f - beta2) * g;
+            }
+            m_buf[off] = m_next;
+            local_max = max(local_max, abs(m_next));
+        }
+        tg_agree[lane] = local_agree;
+        tg_max[lane] = local_max;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint s = 128; s > 0; s >>= 1) {
+            if (lane < s) {
+                tg_agree[lane] += tg_agree[lane + s];
+                tg_max[lane] = max(tg_max[lane], tg_max[lane + s]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float c_scale = (active_cnt > 0u) ? (float(active_cnt) / max(float(tg_agree[0]), 1.0f)) : 0.0f;
+        float nscale = max(tg_max[0], 1e-8f) / 127.0f;
+        if (lane == 0) next_scale[block] = nscale;
+        float inv_nscale = 1.0f / nscale;
+
+        for (uint off = lane; off < BLOCK_SIZE; off += 256) {
+            ulong idx = base + off;
+            next_q[idx] = char(clamp(rint(m_buf[off] * inv_nscale), -127.0f, 127.0f));
+            if (idx < SIZE) {
+                char u_s = u_buf[off];
+                if (u_s == 0) {
+                    next_param[idx] = param[idx];
+                } else {
+                    float w_next = float(param[idx]) - lr * (float(u_s) * c_scale);
+                    uint h = uint(idx) ^ (seed * 0x9E3779B9u + 0x7F4A7C15u);
+                    h ^= h >> 16;
+                    h *= 0x85EBCA6Bu;
+                    h ^= h >> 13;
+                    h *= 0xC2B2AE35u;
+                    h ^= h >> 16;
+                    uint bits = as_type<uint>(w_next);
+                    uint abs_bits = bits & 0x7FFFFFFFu;
+                    uint rounded = (abs_bits < 0x7F7F0000u)
+                        ? ((bits + (h & 0xFFFFu)) & 0xFFFF0000u)
+                        : bits;
+                    next_param[idx] = T_PARAM(as_type<float>(rounded));
+                }
+            }
+        }
+    """,
+)
+
+
+def bf16_stochastic_round(x: mx.array, seed: mx.array) -> mx.array:
+    """Unbiased FP32 -> BF16 stochastic rounding via stateless SplitMix32 on Metal."""
+    size = int(x.size)
+    if size == 0:
+        return x.astype(mx.bfloat16)
+    tg = min(256, max(32, ((size + 31) // 32) * 32))
+    grid_x = ((size + tg - 1) // tg) * tg
+    return _BF16_STOCHASTIC_ROUND(
+        inputs=[x.astype(mx.float32), seed.astype(mx.uint32)],
+        template=[("SIZE", size), ("T_OUT", mx.bfloat16)],
+        grid=(grid_x, 1, 1),
+        threadgroup=(tg, 1, 1),
+        output_shapes=[x.shape],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+
+
+def _fused_clion_bf16_sr(
+    parameter: mx.array,
+    gradient: mx.array,
+    prev_q: mx.array,
+    prev_scale: mx.array,
+    learning_rate: mx.array,
+    sr_seed: mx.array,
+    *,
+    beta1: float,
+    beta2: float,
+    sparse_momentum: bool,
+) -> tuple[mx.array, mx.array, mx.array]:
+    blocks = int(prev_q.shape[0])
+    size = int(parameter.size)
+    lr_betas = mx.concatenate(
+        [
+            learning_rate.reshape(1).astype(mx.float32),
+            mx.array([float(beta1), float(beta2)], dtype=mx.float32),
+        ],
+        axis=0,
+    )
+    return _FUSED_CLION_BF16_SR(
+        inputs=[
+            parameter,
+            gradient,
+            prev_q,
+            prev_scale,
+            lr_betas,
+            sr_seed.astype(mx.uint32),
+        ],
+        template=[
+            ("T_PARAM", parameter.dtype),
+            ("BLOCK_SIZE", QUANT_BLOCK_SIZE),
+            ("SIZE", size),
+            ("SPARSE_MOM", bool(sparse_momentum)),
+        ],
+        grid=(256, blocks, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[parameter.shape, prev_q.shape, prev_scale.shape],
+        output_dtypes=[parameter.dtype, mx.int8, mx.float32],
+    )
 
 
 def lower_solve(matrix: mx.array, rhs: mx.array, diagonal_epsilon: float = 0.0) -> mx.array:
@@ -340,7 +546,11 @@ class MUD(optim.Optimizer):
             state["momentum_buffer_scale"] = mx.zeros((blocks,), dtype=mx.float32)
         else:
             state["momentum_buffer"] = mx.zeros(parameter.shape, dtype=mx.float32)
-        state["master_parameter"] = parameter.astype(MASTER_DTYPES[self.master_dtype])
+        if self.master_dtype == "bf16_sr":
+            # Zero duplicate master copy: BF16 weights updated directly via stochastic rounding.
+            state["sr_step"] = mx.zeros((1,), dtype=mx.uint32)
+        else:
+            state["master_parameter"] = parameter.astype(MASTER_DTYPES[self.master_dtype])
 
     def apply_single(self, gradient: mx.array, parameter: mx.array, state: dict):
         parameter_dtype = parameter.dtype
@@ -386,8 +596,11 @@ class MUD(optim.Optimizer):
             state.pop("momentum_buffer_q", None)
             state.pop("momentum_buffer_scale", None)
         learning_rate = self.learning_rate.astype(mx.float32)
-        master_parameter = state.get("master_parameter", parameter.astype(MASTER_DTYPES[self.master_dtype]))
-        master_f32 = master_parameter.astype(mx.float32)
+        if self.master_dtype == "bf16_sr":
+            master_f32 = parameter.astype(mx.float32)
+        else:
+            master_parameter = state.get("master_parameter", parameter.astype(MASTER_DTYPES[self.master_dtype]))
+            master_f32 = master_parameter.astype(mx.float32)
         decay = learning_rate * self.weight_decay
         if self.cautious_weight_decay:
             decay = decay * cautious_decay(update, master_f32)
@@ -403,6 +616,13 @@ class MUD(optim.Optimizer):
                 mx.array(self.max_row_rms, dtype=mx.float32) / row_rms,
             )
             next_master_f32 = next_master_f32 * proj_scale
+        if self.master_dtype == "bf16_sr":
+            state.pop("master_parameter", None)
+            sr_step = state.get("sr_step", mx.zeros((1,), dtype=mx.uint32)) + mx.array([1], dtype=mx.uint32)
+            state["sr_step"] = sr_step
+            if parameter_dtype == mx.bfloat16 and mx.metal.is_available() and mx.default_device() == mx.gpu:
+                return bf16_stochastic_round(next_master_f32, sr_step)
+            return next_master_f32.astype(parameter_dtype)
         if self.master_dtype == "float16":
             next_master_f32 = mx.clip(next_master_f32, -65504.0, 65504.0)
         master_parameter = next_master_f32.astype(MASTER_DTYPES[self.master_dtype])
@@ -416,14 +636,33 @@ class CLion(optim.Optimizer):
         learning_rate: float,
         betas: tuple[float, float] = (0.95, 0.98),
         eight_bit: bool = True,
+        master_dtype: str = "float32",
+        sparse_momentum: bool = False,
     ):
         super().__init__()
+        if master_dtype not in MASTER_DTYPES:
+            raise ValueError(f"Unsupported master dtype: {master_dtype}")
         self._maybe_schedule("learning_rate", learning_rate)
         self.beta1, self.beta2 = betas
         self.eight_bit = eight_bit
+        self.master_dtype = master_dtype
+        self.sparse_momentum = bool(sparse_momentum)
+
+    def _use_fused_bf16_sr(self, parameter: mx.array) -> bool:
+        return (
+            self.master_dtype == "bf16_sr"
+            and self.eight_bit
+            and parameter.size >= QUANT_BLOCK_SIZE
+            and parameter.dtype == mx.bfloat16
+            and mx.metal.is_available()
+            and mx.default_device() == mx.gpu
+        )
 
     def init_single(self, parameter: mx.array, state: dict):
-        state["master_parameter"] = parameter.astype(mx.float32)
+        if self._use_fused_bf16_sr(parameter):
+            state["sr_step"] = mx.zeros((1,), dtype=mx.uint32)
+        else:
+            state["master_parameter"] = parameter.astype(mx.float32)
         if self.eight_bit and parameter.size >= QUANT_BLOCK_SIZE:
             blocks = (parameter.size + QUANT_BLOCK_SIZE - 1) // QUANT_BLOCK_SIZE
             state["exp_avg_q"] = mx.zeros((blocks, QUANT_BLOCK_SIZE), dtype=mx.int8)
@@ -432,6 +671,25 @@ class CLion(optim.Optimizer):
             state["exp_avg"] = mx.zeros(parameter.shape, dtype=mx.float32)
 
     def apply_single(self, gradient: mx.array, parameter: mx.array, state: dict):
+        if self._use_fused_bf16_sr(parameter) and "exp_avg_q" in state:
+            sr_step = state.get("sr_step", mx.zeros((1,), dtype=mx.uint32)) + mx.array([1], dtype=mx.uint32)
+            next_param, next_q, next_scale = _fused_clion_bf16_sr(
+                parameter,
+                gradient,
+                state["exp_avg_q"],
+                state["exp_avg_scale"],
+                self.learning_rate,
+                sr_step,
+                beta1=self.beta1,
+                beta2=self.beta2,
+                sparse_momentum=self.sparse_momentum,
+            )
+            state["sr_step"] = sr_step
+            state["exp_avg_q"] = next_q
+            state["exp_avg_scale"] = next_scale
+            state.pop("master_parameter", None)
+            state.pop("exp_avg", None)
+            return next_param
         gradient = gradient.astype(mx.float32)
         use_eight_bit = self.eight_bit and parameter.size >= QUANT_BLOCK_SIZE
         if "exp_avg_q" in state:
@@ -446,7 +704,10 @@ class CLion(optim.Optimizer):
             momentum = mx.zeros(parameter.shape, dtype=mx.float32)
         update = mx.sign(self.beta1 * momentum + (1.0 - self.beta1) * gradient)
         update = cautious_mask(update, gradient)
-        momentum = self.beta2 * momentum + (1.0 - self.beta2) * gradient
+        if self.sparse_momentum:
+            momentum = mx.where(gradient != 0, self.beta2 * momentum + (1.0 - self.beta2) * gradient, momentum)
+        else:
+            momentum = self.beta2 * momentum + (1.0 - self.beta2) * gradient
         if use_eight_bit:
             state["exp_avg_q"], state["exp_avg_scale"] = quantize_blockwise(momentum)
             state.pop("exp_avg", None)
@@ -490,6 +751,8 @@ class CMUD(optim.MultiOptimizer):
         mud_eight_bit: bool = False,
         block_size: int | None = None,
         mud_master_dtype: str = "float16",
+        clion_master_dtype: str = "float32",
+        clion_sparse_embeddings: bool = False,
         embedding_learning_rate: float | None = None,
         cautious_weight_decay: bool = True,
         clion_interval: int = 1,
@@ -523,8 +786,22 @@ class CMUD(optim.MultiOptimizer):
             cautious_weight_decay,
             max_row_rms=mud_max_row_rms,
         )
-        embedding = CLion(self.embedding_learning_rate, betas, eight_bit)
-        clion = CLion(fallback_learning_rate, betas, eight_bit)
+        embedding = CLion(
+            self.embedding_learning_rate,
+            betas,
+            eight_bit,
+            master_dtype=clion_master_dtype,
+            sparse_momentum=clion_sparse_embeddings,
+        )
+        clion = CLion(
+            fallback_learning_rate,
+            betas,
+            eight_bit,
+            # Keep tiny fallback params (router q/k, residual_proj, norms, drafter; <4 MB)
+            # in exact FP32 master precision while Engram/embedding tables use clion_master_dtype.
+            master_dtype="float32",
+            sparse_momentum=False,
+        )
         super().__init__(
             [mud, embedding, clion],
             [self._is_mud_parameter, self._is_embedding_parameter],
@@ -607,7 +884,7 @@ class CMUD(optim.MultiOptimizer):
         )
 
     def checkpoint_config(self) -> dict:
-        mud, _embedding, clion = self.optimizers
+        mud, embedding, clion = self.optimizers
         return {
             "mud_learning_rate": self.mud_learning_rate,
             "fallback_learning_rate": self.fallback_learning_rate,
@@ -621,6 +898,8 @@ class CMUD(optim.MultiOptimizer):
             "eight_bit": clion.eight_bit,
             "mud_eight_bit": mud.eight_bit,
             "mud_master_dtype": mud.master_dtype,
+            "clion_master_dtype": embedding.master_dtype,
+            "clion_sparse_embeddings": embedding.sparse_momentum,
             "cautious_weight_decay": mud.cautious_weight_decay,
             "clion_interval": self.clion_interval,
         }

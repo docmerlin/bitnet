@@ -341,3 +341,77 @@ def test_mlx_optimizer_defaults_to_float16_mud_master_parameters_and_clamps() ->
     assert st["master_parameter"].dtype == mx.float16
     assert bool(mx.all(mx.isfinite(st["master_parameter"])).item())
     assert bool(mx.all(mx.isfinite(out)).item())
+
+
+def test_bf16_sr_mud_and_sparse_fused_clion() -> None:
+    """Verify #5 (zero-master BF16 stochastic rounding in MUD) and #6 (fused sparse BF16-SR CLion)."""
+    from mlx_optim import bf16_stochastic_round
+
+    # 1. BF16 stochastic rounding is unbiased for sub-ULP increments (positive & negative)
+    for base in (1.0, -1.0):
+        delta = 0.001  # ~1/8 of a BF16 ULP at |x|=1.0 (ULP = 0.0078125)
+        x = mx.full((65536,), base + delta, dtype=mx.float32)
+        r = bf16_stochastic_round(x, mx.array([7], dtype=mx.uint32))
+        mx.eval(r)
+        mean_val = float(mx.mean(r.astype(mx.float32)).item())
+        assert abs(mean_val - (base + delta)) < 2e-4
+        # Deterministic cast would stall completely at `base`; SR must move fraction ~delta/ULP
+        assert float(mx.mean((r.astype(mx.float32) != base).astype(mx.float32)).item()) > 0.08
+
+    # 2. MUD(master_dtype="bf16_sr") stores zero master_parameter and moves sub-ULP BF16 weights
+    mud_sr = MUD(learning_rate=5e-4, weight_decay=0.0, eight_bit=True, master_dtype="bf16_sr")
+    mud_f16 = MUD(learning_rate=5e-4, weight_decay=0.0, eight_bit=True, master_dtype="float16")
+    w_sr = mx.ones((64, 64), dtype=mx.bfloat16)
+    w_f16 = mx.ones((64, 64), dtype=mx.bfloat16)
+    mx.random.seed(11)
+    g = (mx.eye(64, dtype=mx.float32) + 0.25 * mx.abs(mx.random.normal((64, 64)))).astype(mx.bfloat16)
+    st_sr, st_f16 = {}, {}
+    mud_sr.init_single(w_sr, st_sr)
+    mud_f16.init_single(w_f16, st_f16)
+    assert "master_parameter" not in st_sr
+    assert "master_parameter" in st_f16
+    bytes_sr = sum(v.nbytes for _, v in tree_flatten(st_sr))
+    bytes_f16 = sum(v.nbytes for _, v in tree_flatten(st_f16))
+    assert bytes_sr < bytes_f16 * 0.45  # >55% optimizer state reduction
+
+    mud_det = MUD(learning_rate=5e-4, weight_decay=0.0, eight_bit=True, master_dtype="bfloat16")
+    w_det = mx.ones((64, 64), dtype=mx.bfloat16)
+    st_det = {}
+    mud_det.init_single(w_det, st_det)
+    for _ in range(10):
+        w_sr = mud_sr.apply_single(g, w_sr, st_sr)
+        w_f16 = mud_f16.apply_single(g, w_f16, st_f16)
+        w_det = mud_det.apply_single(g, w_det, st_det)
+    mx.eval(w_sr, w_f16, w_det, st_sr)
+    assert "master_parameter" not in st_sr
+    m_sr = float(mx.mean(w_sr.astype(mx.float32)).item())
+    m_f16 = float(mx.mean(w_f16.astype(mx.float32)).item())
+    m_det = float(mx.mean(w_det.astype(mx.float32)).item())
+    assert abs(m_sr - m_f16) < 5e-4  # matches FP16 master weight descent
+    assert m_sr < m_det  # beats stalled deterministic BF16 rounding
+
+    # 3. Fused sparse BF16-SR CLion: zero master copy, untouched blocks stay bit-identical
+    lion = CLion(learning_rate=1e-2, eight_bit=True, master_dtype="bf16_sr", sparse_momentum=True)
+    emb = mx.ones((128, 32), dtype=mx.bfloat16)  # 4096 elems = 2 QUANT_BLOCK_SIZE blocks
+    st_e = {}
+    lion.init_single(emb, st_e)
+    assert "master_parameter" not in st_e
+    # Touch only rows 0..3 (inside block 0); block 1 (rows 64..127) has zero grad
+    g_emb = mx.concatenate([mx.ones((4, 32), dtype=mx.bfloat16), mx.zeros((124, 32), dtype=mx.bfloat16)], axis=0)
+    emb_1 = lion.apply_single(g_emb, emb, st_e)
+    mx.eval(emb_1, st_e)
+    assert "master_parameter" not in st_e
+    # Active rows moved down; untouched rows stayed bit-exact 1.0 and untouched block scale stayed 0.0
+    assert float(mx.mean(emb_1[:4].astype(mx.float32)).item()) < 0.995
+    assert bool(mx.array_equal(emb_1[4:], emb[4:]).item())
+    assert float(st_e["exp_avg_scale"][1].item()) == 0.0
+
+    # Second step with zero grad on row 0..3 must preserve block 0 momentum (sparse_momentum=True)
+    prev_q0 = mx.array(st_e["exp_avg_q"][0])
+    prev_s0 = float(st_e["exp_avg_scale"][0].item())
+    emb_2 = lion.apply_single(mx.zeros_like(emb), emb_1, st_e)
+    mx.eval(emb_2, st_e, prev_q0)
+    assert bool(mx.array_equal(emb_2, emb_1).item())
+    assert bool(mx.array_equal(st_e["exp_avg_q"][0], prev_q0).item())
+    assert float(st_e["exp_avg_scale"][0].item()) == prev_s0
+
