@@ -416,7 +416,7 @@ def main() -> None:
         default="elu",
         help="Infini-attention memory feature map (elu or favor)",
     )
-    parser.add_argument("--infini-decay", action=argparse.BooleanOptionalAction, default=False, help="Enable learned per-head Infini memory decay gamma_h across window flushes")
+    parser.add_argument("--infini-decay", action=argparse.BooleanOptionalAction, default=True, help="Enable multi-scale learned per-head Infini memory decay gamma_h across window flushes (default: True)")
     parser.add_argument("--attn-res-mode", type=str, choices=["kimi", "sandwich"], default="kimi", help="Core residual mode: kimi (Block AttnRes) or sandwich (standard residual)")
     parser.add_argument("--mamba-mimo-rank", type=int, default=2, help="Mamba-3 MIMO rank (default: 2=rank-2 MIMO; 1=SISO, 4=rank-4 MIMO)")
     parser.add_argument("--lr-schedule", type=str, choices=["wsd", "cosine"], default="wsd", help="Learning rate schedule: wsd (Warmup-Stable-Decay, default) or cosine")

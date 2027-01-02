@@ -186,7 +186,8 @@ class MLXBitNetConfig:
     infini_memory_expand: int = 0  # Infini key-feature width; 0 = head_dim. See config.py.
     infini_feature_map: str = "elu"  # "elu" (paper) or "favor" (exp kernel). See config.py.
     infini_delta_rule: bool = True
-    infini_decay: bool = False  # Learned per-head decay gamma_h across Infini window flushes.
+    infini_decay: bool = False  # Multi-scale per-head decay gamma_h across Infini window flushes.
+    infini_decay_freeze: bool = False  # Pin multi-scale memory_decay at init (ALiBi/RetNet style).
     # Optional block-granular top-k retrieval branch (training only). See config.py.
     use_topk_blocks: bool = False
     topk_blocks: int = 4
@@ -1617,9 +1618,15 @@ class MLXPaTHAttention(nn.Module):
         # rather than a 50/50 blend with untrained memory on context-ramp transitions.
         self.memory_gate = mx.full((config.num_attention_heads,), -2.0)
         if config.infini_decay:
-            # 3.0 (sigmoid ~0.953) so heads start near-lossless and specialize into
-            # fast-forgetting vs long-horizon memory heads across window flushes.
-            self.memory_decay = mx.full((config.num_attention_heads,), 3.0)
+            # Multi-scale log-spaced head init: logit in [0.85, 7.0] -> gamma in [0.70, 0.9991].
+            # Fast-forgetting heads avoid 1/N z-dilution on topic shifts; slow heads preserve
+            # 100+ flush long-horizon recall (and resist short-context drift via small sigmoid').
+            if config.num_attention_heads == 1:
+                self.memory_decay = mx.array([3.0], dtype=mx.float32)
+            else:
+                self.memory_decay = mx.linspace(0.85, 7.0, config.num_attention_heads).astype(mx.float32)
+            if config.infini_decay_freeze:
+                self.freeze(keys=["memory_decay"], recurse=False)
         if config.use_topk_blocks:
             # -2.0 (sigmoid ~0.12) so retrieval starts as a nudge the model can grow
             # into. The memory gate's 0.0 init puts half the output into an untrained

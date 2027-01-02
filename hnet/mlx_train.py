@@ -1678,7 +1678,7 @@ def _build_cli_parser() -> argparse.ArgumentParser:
         help="Widen Infini-attention key-feature dim Dm (0 = head_dim; e.g. 128 or 256 for 32K-128K+ multi-flush capacity)",
     )
     parser.add_argument("--infini-feature-map", type=str, choices=["elu", "favor"], default="elu", help="Infini-attention memory feature map (elu or favor)")
-    parser.add_argument("--infini-decay", action=argparse.BooleanOptionalAction, default=False, help="Enable learned per-head Infini memory decay gamma_h across window flushes")
+    parser.add_argument("--infini-decay", action=argparse.BooleanOptionalAction, default=True, help="Enable multi-scale learned per-head Infini memory decay gamma_h across window flushes (default: True)")
     parser.add_argument("--mamba-mimo-rank", type=int, default=None, help="Mamba-3 MIMO rank (1=SISO, 2=rank-2 MIMO default for BitLoom, 4=rank-4 MIMO)")
     parser.add_argument("--lr-schedule", type=str, choices=["wsd", "cosine"], default="wsd", help="Learning rate schedule: wsd (Warmup-Stable-Decay, default) or cosine")
     parser.add_argument("--wsd-decay-ratio", type=float, default=0.15, help="Fraction of post-warmup steps spent in WSD linear cooldown (default: 0.15)")

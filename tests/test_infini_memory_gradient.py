@@ -55,3 +55,58 @@ def test_mlx_memory_write_path_is_differentiable(delta_rule):
     # memory into a fixed content-free blur.
     assert float(mx.abs(key_grad).mean()) > 0.0
     assert float(mx.abs(value_grad).mean()) > 0.0
+
+
+def test_mlx_infini_decay_multiscale_grad_freeze_and_decode_parity():
+    import mlx.nn as nn
+    from mlx.utils import tree_flatten
+
+    mx.random.seed(123)
+    cfg = MLXBitNetConfig(
+        hidden_size=64,
+        num_attention_heads=4,
+        vocab_size=256,
+        block_size=1,
+        path_window_size=8,
+        infini_decay=True,
+    )
+    attn = MLXPaTHAttention(cfg)
+    mx.eval(attn.parameters())
+    gammas = mx.sigmoid(attn.memory_decay)
+    mx.eval(gammas)
+    # Multi-scale init spans recency (~0.70) to near-lossless (~0.999)
+    assert float(gammas[0].item()) < 0.75
+    assert float(gammas[-1].item()) > 0.998
+
+    # Needs >= 3 windows (24 > 2*8) so window 1 flushes decayed prior from window 0
+    # and window 2 reads it.
+    x = mx.random.normal((2, 24, 64))
+    _, grads = nn.value_and_grad(attn, lambda m, inp: m(inp).square().mean())(attn, x)
+    mx.eval(grads)
+    g_decay = dict(tree_flatten(grads))["memory_decay"]
+    assert float(mx.max(mx.abs(g_decay)).item()) > 0.0
+
+    # Frozen mode excludes memory_decay from trainable parameters
+    cfg_frozen = MLXBitNetConfig(
+        hidden_size=64,
+        num_attention_heads=4,
+        vocab_size=256,
+        block_size=1,
+        path_window_size=8,
+        infini_decay=True,
+        infini_decay_freeze=True,
+    )
+    attn_f = MLXPaTHAttention(cfg_frozen)
+    assert "memory_decay" not in dict(tree_flatten(attn_f.trainable_parameters()))
+
+    # Prefill vs incremental decode parity across multiple decayed flushes
+    x1 = x[:1]
+    c_pre = attn.new_inference_cache(batch_size=1)
+    y_pre = attn.prefill(x1, c_pre, update_memory=True)
+    c_inc = attn.new_inference_cache(batch_size=1)
+    ys = [attn.incremental(x1[:, t : t + 1], c_inc, update_memory=True) for t in range(x1.shape[1])]
+    y_inc = mx.concatenate(ys, axis=1)
+    mx.eval(y_pre, y_inc, c_pre.memory_m, c_inc.memory_m)
+    assert float(mx.max(mx.abs(y_pre - y_inc)).item()) < 1e-4
+    assert float(mx.max(mx.abs(c_pre.memory_m - c_inc.memory_m)).item()) < 1e-4
+
