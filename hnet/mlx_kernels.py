@@ -335,9 +335,10 @@ _SSD_OUTPUT = mx.fast.metal_kernel(
                     uint col = a+c+v;
                     uint hi = REV ? col : row;
                     uint lo = REV ? row : col;
-                    // Mamba-3's second tap belongs only to *later* rows.
-                    // Exclude the diagonal in all four contractions.
-                    float decay = hi < length && (TRAP ? hi > lo : hi >= lo)
+                    // Mamba-3's second tap belongs only to *later* tokens.
+                    // For MIMO_R > 1, slots [t*R, t*R+R-1] share token t, so
+                    // strictly earlier tokens are lo < (hi & ~(MIMO_R - 1)).
+                    float decay = hi < length && (TRAP ? (lo < (hi & ~uint(MIMO_R - 1))) : hi >= lo)
                         ? exp(cs_s[hi] - cs_s[lo]) : 0;
                     score[i][j].thread_elements()[v] *= decay;
                 }
@@ -549,7 +550,7 @@ _SSD_BC_GRAD = mx.fast.metal_kernel(
                 #pragma clang loop unroll(full)
                 for (uint v = 0; v < 2; ++v) {
                     uint col = col_base + v;
-                    float decay = (row < length && (TRAP ? row > col : row >= col))
+                    float decay = (row < length && (TRAP ? (col < (row & ~uint(MIMO_R - 1))) : row >= col))
                         ? exp(cs_s[row] - cs_s[col]) : 0.0f;
                     score_sm[row * Q + col] = score[i][j].thread_elements()[v] * decay;
                 }
@@ -740,7 +741,7 @@ _SSD_BC_GRAD = mx.fast.metal_kernel(
 )
 
 
-def _ssd_bc_grad_dispatch(x, b, c, dt, cs, states, ds, dy, *, trap: bool):
+def _ssd_bc_grad_dispatch(x, b, c, dt, cs, states, ds, dy, *, trap: bool, mimo_rank: int = 1):
     batch, heads, chunks, q = cs.shape
     length, p, n = x.shape[1], x.shape[-1], b.shape[-1]
     w = 32 if n >= 32 else 16 if n >= 16 else 8
@@ -755,6 +756,7 @@ def _ssd_bc_grad_dispatch(x, b, c, dt, cs, states, ds, dy, *, trap: bool):
         ("CHUNKS", chunks),
         ("FULL", length % q == 0),
         ("TRAP", trap),
+        ("MIMO_R", int(mimo_rank)),
         ("W", w),
         ("FAST", fast),
     ]
@@ -770,7 +772,7 @@ def _ssd_bc_grad_dispatch(x, b, c, dt, cs, states, ds, dy, *, trap: bool):
     )
 
 
-def _ssd_dispatch(x, bc, dt, cs, *, back=False, mode=None, extra=()):
+def _ssd_dispatch(x, bc, dt, cs, *, back=False, mode=None, extra=(), mimo_rank: int = 1):
     batch, heads, chunks, q = cs.shape
     length, p, n = x.shape[1], x.shape[-1], bc.shape[-1]
     template = [("H", heads), ("P", p), ("N", n), ("Q", q), ("CHUNKS", chunks), ("FULL", length % q == 0)]
@@ -787,6 +789,7 @@ def _ssd_dispatch(x, bc, dt, cs, *, back=False, mode=None, extra=()):
         rows, cols = q, n if mode >= 2 else p
         c, skip, state, dy = extra
         template.append(("TRAP", skip.ndim == 3))
+        template.append(("MIMO_R", int(mimo_rank)))
         inputs = [x, bc, c, dt, cs, skip, state, dy]
         shapes = [(batch, length, heads, cols)]
         dtypes = [mx.float32 if mode >= 2 else x.dtype]
@@ -806,70 +809,85 @@ def _ssd_dispatch(x, bc, dt, cs, *, back=False, mode=None, extra=()):
     )
 
 
-@mx.custom_function
-def _ssd(x, b, c, dt, cs, skip):
-    chunks = _ssd_dispatch(x, b, dt, cs)[0]
-    states = linear_recurrence(mx.exp(cs[..., -1])[..., None, None], chunks, axis=2)
-    y, _ = _ssd_dispatch(x, b, dt, cs, mode=0, extra=(c, skip, states, x))
-    return y, states
+def _make_ssd_fn(mimo_rank: int):
+    r_rank = int(mimo_rank)
 
+    @mx.custom_function
+    def _ssd_r(x, b, c, dt, cs, skip):
+        chunks = _ssd_dispatch(x, b, dt, cs)[0]
+        states = linear_recurrence(mx.exp(cs[..., -1])[..., None, None], chunks, axis=2)
+        y, _ = _ssd_dispatch(x, b, dt, cs, mode=0, extra=(c, skip, states, x), mimo_rank=r_rank)
+        return y, states
 
-@_ssd.vjp
-def _ssd_vjp(primals, cotangents, output):
-    x, b, c, dt, cs, skip = primals
-    dy, dend = cotangents
-    states = output[1]
-    batch, heads, chunks, q = cs.shape
-    width = x.shape[-1] * b.shape[-1]
-    dprev = _ssd_dispatch(dy, c, dt, cs, back=True)[0]
-    ds, boundary = _SSD_REVERSE(
-        inputs=[cs, states, dprev, dend],
-        grid=(width, batch * heads, 1), threadgroup=(min(width, 256), 1, 1),
-        output_shapes=[states.shape, (batch, heads, chunks, (width+31)//32)],
-        output_dtypes=[mx.float32, mx.float32],
-    )
-    dx, scalar = _ssd_dispatch(x, b, dt, cs, mode=1, extra=(c, skip, ds, dy))
-    if q <= 64 and q % 16 == 0 and b.shape[-1] <= 32:
-        dc, db, positive, negative = _ssd_bc_grad_dispatch(
-            x, b, c, dt, cs, states, ds, dy, trap=(skip.ndim == 3)
+    @_ssd_r.vjp
+    def _ssd_r_vjp(primals, cotangents, output):
+        x, b, c, dt, cs, skip = primals
+        dy, dend = cotangents
+        states = output[1]
+        batch, heads, chunks, q = cs.shape
+        width = x.shape[-1] * b.shape[-1]
+        dprev = _ssd_dispatch(dy, c, dt, cs, back=True)[0]
+        ds, boundary = _SSD_REVERSE(
+            inputs=[cs, states, dprev, dend],
+            grid=(width, batch * heads, 1), threadgroup=(min(width, 256), 1, 1),
+            output_shapes=[states.shape, (batch, heads, chunks, (width+31)//32)],
+            output_dtypes=[mx.float32, mx.float32],
         )
-    else:
-        dc, positive = _ssd_dispatch(x, b, dt, cs, mode=2, extra=(c, skip, states, dy))
-        db, negative = _ssd_dispatch(x, b, dt, cs, mode=3, extra=(c, skip, ds, dy))
-    # Each local exp(cs_i - cs_j) contributes its product to i and
-    # subtracts it from j. Contracting dC*C and dB*B gives those sums
-    # including the incoming/outgoing state terms, without a QxQ adjoint.
-    dcs = positive.sum(-1) - negative.sum(-1)
-    dcs = dcs + mx.where(mx.arange(q) == q-1, boundary.sum(-1, keepdims=True), 0.0)
-    ddt = scalar[..., 0].sum(-1).reshape(batch, heads, -1)[:, :, :x.shape[1]]
-    if skip.ndim == 3:
-        dskip = scalar[..., 1].sum(-1).reshape(batch, heads, -1)[:, :, :x.shape[1]].transpose(0, 2, 1)
-    else:
-        dskip = scalar[..., 1].sum(axis=(0, 2, 3, 4))
-    return (dx, db.sum(2).astype(b.dtype), dc.sum(2).astype(c.dtype),
-            ddt.transpose(0, 2, 1), dcs, dskip)
+        dx, scalar = _ssd_dispatch(x, b, dt, cs, mode=1, extra=(c, skip, ds, dy), mimo_rank=r_rank)
+        if q <= 64 and q % 16 == 0 and b.shape[-1] <= 32:
+            dc, db, positive, negative = _ssd_bc_grad_dispatch(
+                x, b, c, dt, cs, states, ds, dy, trap=(skip.ndim == 3), mimo_rank=r_rank
+            )
+        else:
+            dc, positive = _ssd_dispatch(x, b, dt, cs, mode=2, extra=(c, skip, states, dy), mimo_rank=r_rank)
+            db, negative = _ssd_dispatch(x, b, dt, cs, mode=3, extra=(c, skip, ds, dy), mimo_rank=r_rank)
+        dcs = positive.sum(-1) - negative.sum(-1)
+        dcs = dcs + mx.where(mx.arange(q) == q-1, boundary.sum(-1, keepdims=True), 0.0)
+        ddt = scalar[..., 0].sum(-1).reshape(batch, heads, -1)[:, :, :x.shape[1]]
+        if skip.ndim == 3:
+            dskip = scalar[..., 1].sum(-1).reshape(batch, heads, -1)[:, :, :x.shape[1]].transpose(0, 2, 1)
+        else:
+            dskip = scalar[..., 1].sum(axis=(0, 2, 3, 4))
+        return (dx, db.sum(2).astype(b.dtype), dc.sum(2).astype(c.dtype),
+                ddt.transpose(0, 2, 1), dcs, dskip)
+
+    return _ssd_r
 
 
-def mamba3_ssd(x, b, c, dt, w_eff, a_log, diag_skip, chunk_size, *, return_state=False):
+_SSD_BY_RANK: dict[int, object] = {1: _make_ssd_fn(1)}
+_ssd = _SSD_BY_RANK[1]
+
+
+def mamba3_ssd(x, b, c, dt, w_eff, a_log, diag_skip, chunk_size, *, return_state=False, mimo_rank: int = 1):
     """Chunked Mamba-3 trapezoidal SSD with strictly lower-triangular intra-chunk mask.
 
     ``dt`` controls the exponential decay ``cs = cumsum(-exp(a_log) * dt)``,
     ``w_eff`` weights off-diagonal state inputs ``gamma[s] + (1 - lam[s+1]) * dt[s+1]``,
     and ``diag_skip`` ``[B, L, H]`` supplies ``gamma[t] * <b[t], c[t]> + D`` directly
     in the output epilogue so row ``t`` never touches ``t + 1`` (exact BF16 causality).
+    When ``mimo_rank > 1`` (power of 2 dividing ``chunk_size``), the intra-chunk mask
+    excludes all same-token slots ``lo >= (hi & ~(mimo_rank - 1))``.
     """
     batch, length, heads, p = x.shape
+    r_rank = int(mimo_rank)
     if (b.shape != c.shape or b.shape[:2] != (batch, length) or b.ndim != 3
             or dt.shape != x.shape[:3] or w_eff.shape != x.shape[:3]
             or diag_skip.shape != x.shape[:3] or a_log.shape != (heads,)
-            or chunk_size < 1):
+            or chunk_size < 1 or r_rank < 1 or (r_rank & (r_rank - 1)) != 0):
         raise ValueError("Incompatible Mamba-3 SSD inputs")
     if not length:
         state = mx.zeros((batch, heads, p, b.shape[-1])) if return_state else None
         return x, state
+    q = min(chunk_size, length)
+    if r_rank > 1 and q % r_rank != 0:
+        raise ValueError(f"mimo_rank ({r_rank}) must divide effective chunk size ({q})")
     dt_f = dt.astype(mx.float32)
     cs = _chunk_log_decay(dt_f, a_log, chunk_size)
-    y, states = _ssd(x, b, c, w_eff.astype(mx.float32), cs, diag_skip.astype(mx.float32))
+    fn = _SSD_BY_RANK.get(r_rank)
+    if fn is None:
+        fn = _make_ssd_fn(r_rank)
+        _SSD_BY_RANK[r_rank] = fn
+    y, states = fn(x, b, c, w_eff.astype(mx.float32), cs, diag_skip.astype(mx.float32))
     return y, states[:, :, -1] if return_state else None
 
 
@@ -2366,5 +2384,1209 @@ def mamba3_pre_ssd_prep(
 
     b_tilde, c_tilde, w_eff = _rope_op(b_f, c_f, phase, gamma, boa)
     return b_tilde, c_tilde, dt, w_eff, diag_skip, phase
+
+
+# ---------------------------------------------------------------------------
+# Fused Metal MIMO Mamba-3 pre-SSD prep, x-expand, and post-combine gated norm
+# ---------------------------------------------------------------------------
+
+_MAMBA3_MIMO_META_PREP_FWD = mx.fast.metal_kernel(
+    name="mamba3_mimo_meta_prep_fwd",
+    input_names=["meta", "b_w", "c_w", "b_bias", "c_bias", "dt_bias", "lam_bias", "mask", "eps"],
+    output_names=["b_f", "c_f", "dt", "gamma", "boa", "cb_self", "phi", "inv_b", "inv_c"],
+    source=r"""
+    constexpr uint N = D_STATE;
+    constexpr uint R = MIMO_R;
+    constexpr uint HALF = N / 2;
+    constexpr uint H = NUM_HEADS;
+    constexpr uint MD = 2 * R * N + 2 * H + HALF;
+    constexpr uint KN = (N + 31) / 32;
+    constexpr uint KH = (H + 31) / 32;
+    constexpr uint KT = (HALF + 31) / 32;
+    uint lane = thread_index_in_simdgroup;
+    uint row = threadgroup_position_in_grid.x;
+    bool valid = HAS_MASK ? (mask[row] != 0) : true;
+    ulong m_base = ulong(row) * MD;
+    ulong rn_base = ulong(row) * R * N;
+    ulong h_base = ulong(row) * H;
+    ulong t_base = ulong(row) * HALF;
+    float eps_v = eps[0];
+
+    float bw_r[KN], cw_r[KN], bb_r[KN], cb_r[KN];
+    for (uint k = 0; k < KN; ++k) {
+        uint i = k * 32 + lane;
+        bw_r[k] = (i < N) ? float(b_w[i]) : 0.0f;
+        cw_r[k] = (i < N) ? float(c_w[i]) : 0.0f;
+        bb_r[k] = (i < N) ? float(b_bias[i]) : 0.0f;
+        cb_r[k] = (i < N) ? float(c_bias[i]) : 0.0f;
+    }
+
+    float bf_s[R][KN], cf_s[R][KN];
+    for (uint rk = 0; rk < R; ++rk) {
+        float b_raw[KN], c_raw[KN];
+        float b_ss = 0.0f, c_ss = 0.0f;
+        for (uint k = 0; k < KN; ++k) {
+            uint i = k * 32 + lane;
+            if (i < N) {
+                float bv = float(meta[m_base + rk * N + i]);
+                float cv = float(meta[m_base + (R + rk) * N + i]);
+                b_raw[k] = bv;
+                c_raw[k] = cv;
+                b_ss += bv * bv;
+                c_ss += cv * cv;
+            }
+        }
+        float ib = rsqrt(simd_sum(b_ss) / float(N) + eps_v);
+        float ic = rsqrt(simd_sum(c_ss) / float(N) + eps_v);
+        if (lane == 0) {
+            inv_b[ulong(row) * R + rk] = ib;
+            inv_c[ulong(row) * R + rk] = ic;
+        }
+        for (uint k = 0; k < KN; ++k) {
+            uint i = k * 32 + lane;
+            if (i < N) {
+                float bf = b_raw[k] * ib * bw_r[k] + bb_r[k];
+                float cf = c_raw[k] * ic * cw_r[k] + cb_r[k];
+                bf_s[rk][k] = bf;
+                cf_s[rk][k] = cf;
+                b_f[rn_base + rk * N + i] = bf;
+                c_f[rn_base + rk * N + i] = cf;
+            }
+        }
+    }
+
+    // Orthogonal RoPE preserves inner products: <R(-phi) b_j, R(-phi) c_k> == <b_j, c_k>.
+    ulong cb_base = ulong(row) * R * R;
+    for (uint rk = 0; rk < R; ++rk) {
+        for (uint rj = 0; rj < R; ++rj) {
+            float dot = 0.0f;
+            for (uint k = 0; k < KN; ++k) {
+                uint i = k * 32 + lane;
+                if (i < N) dot += cf_s[rk][k] * bf_s[rj][k];
+            }
+            dot = simd_sum(dot);
+            if (lane == 0) cb_self[cb_base + rk * R + rj] = dot;
+        }
+    }
+
+    float dt_sum = 0.0f;
+    for (uint k = 0; k < KH; ++k) {
+        uint h = k * 32 + lane;
+        if (h < H) {
+            float dtp = float(meta[m_base + 2 * R * N + h]) + float(dt_bias[h]);
+            float dtv = valid ? ((dtp > 20.0f) ? dtp : log(1.0f + exp(dtp))) : 0.0f;
+            float lamp = float(meta[m_base + 2 * R * N + H + h]) + float(lam_bias[h]);
+            float lamv = 1.0f / (1.0f + exp(-lamp));
+            dt[h_base + h] = dtv;
+            gamma[h_base + h] = lamv * dtv;
+            boa[h_base + h] = (1.0f - lamv) * dtv;
+            dt_sum += dtv;
+        }
+    }
+    float dt_mean = simd_sum(dt_sum) / float(H);
+    for (uint k = 0; k < KT; ++k) {
+        uint j = k * 32 + lane;
+        if (j < HALF) {
+            phi[t_base + j] = dt_mean * float(meta[m_base + 2 * R * N + 2 * H + j]);
+        }
+    }
+    """,
+)
+
+_MAMBA3_MIMO_META_PREP_BWD = mx.fast.metal_kernel(
+    name="mamba3_mimo_meta_prep_bwd",
+    input_names=[
+        "meta", "b_w", "c_w", "b_bias", "c_bias", "dt_bias", "lam_bias",
+        "mask", "inv_b_in", "inv_c_in",
+        "db_f_in", "dc_f_in", "ddt_in", "dgamma_in", "dboa_in", "dcb_self_in", "dphi_in",
+    ],
+    output_names=["dmeta", "partial_params"],
+    source=r"""
+    constexpr uint N = D_STATE;
+    constexpr uint R = MIMO_R;
+    constexpr uint HALF = N / 2;
+    constexpr uint H = NUM_HEADS;
+    constexpr uint MD = 2 * R * N + 2 * H + HALF;
+    constexpr uint PD = 4 * N + 2 * H;
+    constexpr uint KN = (N + 31) / 32;
+    constexpr uint KH = (H + 31) / 32;
+    constexpr uint KT = (HALF + 31) / 32;
+    constexpr uint TOT_ROWS = ROWS;
+    constexpr uint NG = NUM_GROUPS;
+    uint lane = thread_index_in_simdgroup;
+    uint rg = threadgroup_position_in_grid.x;
+
+    float bw_r[KN], cw_r[KN], bb_r[KN], cb_r[KN];
+    float dbw_acc[KN], dcw_acc[KN], dbb_acc[KN], dcb_acc[KN];
+    for (uint k = 0; k < KN; ++k) {
+        uint i = k * 32 + lane;
+        bw_r[k] = (i < N) ? float(b_w[i]) : 0.0f;
+        cw_r[k] = (i < N) ? float(c_w[i]) : 0.0f;
+        bb_r[k] = (i < N) ? float(b_bias[i]) : 0.0f;
+        cb_r[k] = (i < N) ? float(c_bias[i]) : 0.0f;
+        dbw_acc[k] = 0.0f;
+        dcw_acc[k] = 0.0f;
+        dbb_acc[k] = 0.0f;
+        dcb_acc[k] = 0.0f;
+    }
+    float dtb_r[KH], lamb_r[KH], ddtb_acc[KH], dlamb_acc[KH];
+    for (uint k = 0; k < KH; ++k) {
+        uint h = k * 32 + lane;
+        dtb_r[k] = (h < H) ? float(dt_bias[h]) : 0.0f;
+        lamb_r[k] = (h < H) ? float(lam_bias[h]) : 0.0f;
+        ddtb_acc[k] = 0.0f;
+        dlamb_acc[k] = 0.0f;
+    }
+
+    for (uint row = rg; row < TOT_ROWS; row += NG) {
+        bool valid = HAS_MASK ? (mask[row] != 0) : true;
+        ulong m_base = ulong(row) * MD;
+        ulong rn_base = ulong(row) * R * N;
+        ulong h_base = ulong(row) * H;
+        ulong t_base = ulong(row) * HALF;
+        ulong cb_base = ulong(row) * R * R;
+
+        float b_raw[R][KN], c_raw[R][KN], bf_s[R][KN], cf_s[R][KN];
+        float ib_s[R], ic_s[R];
+        for (uint rk = 0; rk < R; ++rk) {
+            ib_s[rk] = float(inv_b_in[ulong(row) * R + rk]);
+            ic_s[rk] = float(inv_c_in[ulong(row) * R + rk]);
+            for (uint k = 0; k < KN; ++k) {
+                uint i = k * 32 + lane;
+                if (i < N) {
+                    float bv = float(meta[m_base + rk * N + i]);
+                    float cv = float(meta[m_base + (R + rk) * N + i]);
+                    b_raw[rk][k] = bv;
+                    c_raw[rk][k] = cv;
+                    bf_s[rk][k] = bv * ib_s[rk] * bw_r[k] + bb_r[k];
+                    cf_s[rk][k] = cv * ic_s[rk] * cw_r[k] + cb_r[k];
+                }
+            }
+        }
+        float dcb_s[R * R];
+        for (uint idx = 0; idx < R * R; ++idx) dcb_s[idx] = float(dcb_self_in[cb_base + idx]);
+
+        // B & C RMSNorm + bias + cb_self backward per rank slot
+        for (uint rk = 0; rk < R; ++rk) {
+            float u_b[KN], u_c[KN];
+            float dot_b = 0.0f, dot_c = 0.0f;
+            for (uint k = 0; k < KN; ++k) {
+                uint i = k * 32 + lane;
+                if (i < N) {
+                    float dbf = float(db_f_in[rn_base + rk * N + i]);
+                    float dcf = float(dc_f_in[rn_base + rk * N + i]);
+                    for (uint r2 = 0; r2 < R; ++r2) {
+                        dbf += dcb_s[r2 * R + rk] * cf_s[r2][k];
+                        dcf += dcb_s[rk * R + r2] * bf_s[r2][k];
+                    }
+                    dbb_acc[k] += dbf;
+                    dcb_acc[k] += dcf;
+                    dbw_acc[k] += dbf * (b_raw[rk][k] * ib_s[rk]);
+                    dcw_acc[k] += dcf * (c_raw[rk][k] * ic_s[rk]);
+                    float ub = dbf * bw_r[k];
+                    float uc = dcf * cw_r[k];
+                    u_b[k] = ub;
+                    u_c[k] = uc;
+                    dot_b += ub * b_raw[rk][k];
+                    dot_c += uc * c_raw[rk][k];
+                }
+            }
+            dot_b = simd_sum(dot_b) * (ib_s[rk] * ib_s[rk] / float(N));
+            dot_c = simd_sum(dot_c) * (ic_s[rk] * ic_s[rk] / float(N));
+            for (uint k = 0; k < KN; ++k) {
+                uint i = k * 32 + lane;
+                if (i < N) {
+                    dmeta[m_base + rk * N + i] = T(ib_s[rk] * (u_b[k] - b_raw[rk][k] * dot_b));
+                    dmeta[m_base + (R + rk) * N + i] = T(ic_s[rk] * (u_c[k] - c_raw[rk][k] * dot_c));
+                }
+            }
+        }
+
+        // dt, lam, phi backward
+        float dt_pre_r[KH], dt_r[KH], lam_r[KH];
+        float dt_sum = 0.0f;
+        for (uint k = 0; k < KH; ++k) {
+            uint h = k * 32 + lane;
+            if (h < H) {
+                float dtp = float(meta[m_base + 2 * R * N + h]) + dtb_r[k];
+                float dtv = valid ? ((dtp > 20.0f) ? dtp : log(1.0f + exp(dtp))) : 0.0f;
+                float lamp = float(meta[m_base + 2 * R * N + H + h]) + lamb_r[k];
+                dt_pre_r[k] = dtp;
+                dt_r[k] = dtv;
+                lam_r[k] = 1.0f / (1.0f + exp(-lamp));
+                dt_sum += dtv;
+            }
+        }
+        float dt_mean = simd_sum(dt_sum) / float(H);
+        float ddt_mean = 0.0f;
+        for (uint k = 0; k < KT; ++k) {
+            uint j = k * 32 + lane;
+            if (j < HALF) {
+                float th = float(meta[m_base + 2 * R * N + 2 * H + j]);
+                float dph = float(dphi_in[t_base + j]);
+                dmeta[m_base + 2 * R * N + 2 * H + j] = T(dph * dt_mean);
+                ddt_mean += dph * th;
+            }
+        }
+        ddt_mean = simd_sum(ddt_mean) / float(H);
+        for (uint k = 0; k < KH; ++k) {
+            uint h = k * 32 + lane;
+            if (h < H) {
+                float dgam = float(dgamma_in[h_base + h]);
+                float dboa = float(dboa_in[h_base + h]);
+                float ddt_t = float(ddt_in[h_base + h]) + dgam * lam_r[k] + dboa * (1.0f - lam_r[k]) + ddt_mean;
+                float sig_dt = 1.0f / (1.0f + exp(-dt_pre_r[k]));
+                float d_dt_raw = valid ? (ddt_t * sig_dt) : 0.0f;
+                float d_lam_raw = (dgam - dboa) * dt_r[k] * lam_r[k] * (1.0f - lam_r[k]);
+                dmeta[m_base + 2 * R * N + h] = T(d_dt_raw);
+                dmeta[m_base + 2 * R * N + H + h] = T(d_lam_raw);
+                ddtb_acc[k] += d_dt_raw;
+                dlamb_acc[k] += d_lam_raw;
+            }
+        }
+    }
+
+    ulong p_base = ulong(rg) * PD;
+    for (uint k = 0; k < KN; ++k) {
+        uint i = k * 32 + lane;
+        if (i < N) {
+            partial_params[p_base + i] = dbw_acc[k];
+            partial_params[p_base + N + i] = dcw_acc[k];
+            partial_params[p_base + 2 * N + i] = dbb_acc[k];
+            partial_params[p_base + 3 * N + i] = dcb_acc[k];
+        }
+    }
+    for (uint k = 0; k < KH; ++k) {
+        uint h = k * 32 + lane;
+        if (h < H) {
+            partial_params[p_base + 4 * N + h] = ddtb_acc[k];
+            partial_params[p_base + 4 * N + H + h] = dlamb_acc[k];
+        }
+    }
+    """,
+)
+
+_MAMBA3_MIMO_ROPE_INTER_FWD = mx.fast.metal_kernel(
+    name="mamba3_mimo_rope_inter_fwd",
+    input_names=["b_f", "c_f", "phase", "dt", "gamma", "boa"],
+    output_names=["b_inter", "c_inter", "dt_inter", "w_inter"],
+    source=r"""
+    constexpr uint N = D_STATE;
+    constexpr uint R = MIMO_R;
+    constexpr uint HALF = N / 2;
+    constexpr uint H = NUM_HEADS;
+    constexpr uint L = SEQ_LEN;
+    uint lane = thread_index_in_simdgroup;
+    uint t = threadgroup_position_in_grid.x;
+    uint b = threadgroup_position_in_grid.y;
+    ulong row = ulong(b) * L + t;
+    ulong rn_base = row * R * N;
+    ulong t_base = row * HALF;
+    ulong h_base = row * H;
+
+    for (uint j = lane; j < HALF; j += 32) {
+        float ph = float(phase[t_base + j]);
+        float cs = cos(ph);
+        float sn = sin(ph);
+        for (uint rk = 0; rk < R; ++rk) {
+            ulong idx = rn_base + rk * N;
+            float bre = float(b_f[idx + j]);
+            float bim = float(b_f[idx + HALF + j]);
+            float cre = float(c_f[idx + j]);
+            float cim = float(c_f[idx + HALF + j]);
+            b_inter[idx + j] = T(bre * cs + bim * sn);
+            b_inter[idx + HALF + j] = T(-bre * sn + bim * cs);
+            c_inter[idx + j] = T(cre * cs + cim * sn);
+            c_inter[idx + HALF + j] = T(-cre * sn + cim * cs);
+        }
+    }
+    for (uint h = lane; h < H; h += 32) {
+        float dtv = float(dt[h_base + h]);
+        float next_boa = (t + 1 < L) ? float(boa[(row + 1) * H + h]) : 0.0f;
+        float we = float(gamma[h_base + h]) + next_boa;
+        for (uint rk = 0; rk < R; ++rk) {
+            ulong oidx = (row * R + rk) * H + h;
+            dt_inter[oidx] = (rk == 0) ? dtv : 0.0f;
+            w_inter[oidx] = we;
+        }
+    }
+    """,
+)
+
+_MAMBA3_MIMO_ROPE_INTER_BWD = mx.fast.metal_kernel(
+    name="mamba3_mimo_rope_inter_bwd",
+    input_names=["b_f", "c_f", "phase", "db_inter", "dc_inter", "ddt_inter", "dw_inter"],
+    output_names=["db_f", "dc_f", "dphase", "ddt", "dgamma", "dboa"],
+    source=r"""
+    constexpr uint N = D_STATE;
+    constexpr uint R = MIMO_R;
+    constexpr uint HALF = N / 2;
+    constexpr uint H = NUM_HEADS;
+    constexpr uint L = SEQ_LEN;
+    uint lane = thread_index_in_simdgroup;
+    uint t = threadgroup_position_in_grid.x;
+    uint b = threadgroup_position_in_grid.y;
+    ulong row = ulong(b) * L + t;
+    ulong rn_base = row * R * N;
+    ulong t_base = row * HALF;
+    ulong h_base = row * H;
+
+    for (uint j = lane; j < HALF; j += 32) {
+        float ph = float(phase[t_base + j]);
+        float cs = cos(ph);
+        float sn = sin(ph);
+        float dph = 0.0f;
+        for (uint rk = 0; rk < R; ++rk) {
+            ulong idx = rn_base + rk * N;
+            float bre = float(b_f[idx + j]);
+            float bim = float(b_f[idx + HALF + j]);
+            float cre = float(c_f[idx + j]);
+            float cim = float(c_f[idx + HALF + j]);
+            float dbr = float(db_inter[idx + j]);
+            float dbi = float(db_inter[idx + HALF + j]);
+            float dcr = float(dc_inter[idx + j]);
+            float dci = float(dc_inter[idx + HALF + j]);
+            db_f[idx + j] = dbr * cs - dbi * sn;
+            db_f[idx + HALF + j] = dbr * sn + dbi * cs;
+            dc_f[idx + j] = dcr * cs - dci * sn;
+            dc_f[idx + HALF + j] = dcr * sn + dci * cs;
+            dph += dbr * (-bre * sn + bim * cs) + dbi * (-bre * cs - bim * sn)
+                 + dcr * (-cre * sn + cim * cs) + dci * (-cre * cs - cim * sn);
+        }
+        dphase[t_base + j] = dph;
+    }
+    for (uint h = lane; h < H; h += 32) {
+        ddt[h_base + h] = float(ddt_inter[(row * R) * H + h]);
+        float dw_cur = 0.0f;
+        float dw_prev = 0.0f;
+        for (uint rk = 0; rk < R; ++rk) {
+            dw_cur += float(dw_inter[(row * R + rk) * H + h]);
+            if (t > 0) dw_prev += float(dw_inter[((row - 1) * R + rk) * H + h]);
+        }
+        dgamma[h_base + h] = dw_cur;
+        dboa[h_base + h] = dw_prev;
+    }
+    """,
+)
+
+
+def mamba3_mimo_pre_ssd_prep(
+    meta: mx.array,
+    b_w: mx.array,
+    c_w: mx.array,
+    b_bias: mx.array,
+    c_bias: mx.array,
+    dt_bias: mx.array,
+    lam_bias: mx.array,
+    *,
+    d_state: int,
+    num_heads: int,
+    mimo_rank: int,
+    out_dtype,
+    attention_mask: mx.array | None = None,
+    eps: float = 1.1920928955078125e-07,
+) -> tuple[mx.array, mx.array, mx.array, mx.array, mx.array, mx.array, mx.array]:
+    """Fused MIMO Mamba-3 pre-SSD prep.
+
+    Returns ``(b_inter, c_inter, dt_inter, w_inter, cb_self, gamma, phase)``.
+    """
+    batch, seq_len, _ = meta.shape
+    rows = batch * seq_len
+    r = int(mimo_rank)
+    half = d_state // 2
+    dt_in = meta.dtype
+    eps_arr = mx.array([float(eps)], dtype=mx.float32)
+    has_mask = attention_mask is not None
+    mask_in = (
+        mx.stop_gradient(mx.contiguous(attention_mask.astype(mx.uint8).reshape(-1)))
+        if has_mask
+        else mx.zeros((1,), dtype=mx.uint8)
+    )
+    param_dim = 4 * d_state + 2 * num_heads
+
+    @mx.custom_function
+    def _meta_op(m_in, bw_in, cw_in, bb_in, cb_in, dtb_in, lamb_in):
+        return _MAMBA3_MIMO_META_PREP_FWD(
+            inputs=[
+                m_in,
+                bw_in.astype(mx.float32),
+                cw_in.astype(mx.float32),
+                bb_in.astype(mx.float32),
+                cb_in.astype(mx.float32),
+                dtb_in.astype(mx.float32),
+                lamb_in.astype(mx.float32),
+                mask_in,
+                eps_arr,
+            ],
+            template=[
+                ("T", dt_in),
+                ("D_STATE", d_state),
+                ("MIMO_R", r),
+                ("NUM_HEADS", num_heads),
+                ("HAS_MASK", has_mask),
+            ],
+            grid=(rows * 32, 1, 1),
+            threadgroup=(32, 1, 1),
+            output_shapes=[
+                (batch, seq_len, r, d_state),
+                (batch, seq_len, r, d_state),
+                (batch, seq_len, num_heads),
+                (batch, seq_len, num_heads),
+                (batch, seq_len, num_heads),
+                (batch, seq_len, r, r),
+                (batch, seq_len, half),
+                (rows, r),
+                (rows, r),
+            ],
+            output_dtypes=[mx.float32] * 9,
+        )
+
+    @_meta_op.vjp
+    def _meta_op_vjp(primals, cotangents, outputs):
+        m_in, bw_in, cw_in, bb_in, cb_in, dtb_in, lamb_in = primals
+        inv_b, inv_c = outputs[7], outputs[8]
+
+        def _c(idx, shape):
+            g = cotangents[idx]
+            return g.astype(mx.float32) if g is not None else mx.zeros(shape, dtype=mx.float32)
+
+        db_f = _c(0, (batch, seq_len, r, d_state))
+        dc_f = _c(1, (batch, seq_len, r, d_state))
+        ddt = _c(2, (batch, seq_len, num_heads))
+        dgam = _c(3, (batch, seq_len, num_heads))
+        dboa = _c(4, (batch, seq_len, num_heads))
+        dcb = _c(5, (batch, seq_len, r, r))
+        dphi = _c(6, (batch, seq_len, half))
+        num_groups = min(rows, 256)
+        dmeta, partial_p = _MAMBA3_MIMO_META_PREP_BWD(
+            inputs=[
+                m_in,
+                bw_in.astype(mx.float32),
+                cw_in.astype(mx.float32),
+                bb_in.astype(mx.float32),
+                cb_in.astype(mx.float32),
+                dtb_in.astype(mx.float32),
+                lamb_in.astype(mx.float32),
+                mask_in,
+                inv_b,
+                inv_c,
+                db_f,
+                dc_f,
+                ddt,
+                dgam,
+                dboa,
+                dcb,
+                dphi,
+            ],
+            template=[
+                ("T", dt_in),
+                ("D_STATE", d_state),
+                ("MIMO_R", r),
+                ("NUM_HEADS", num_heads),
+                ("HAS_MASK", has_mask),
+                ("ROWS", rows),
+                ("NUM_GROUPS", num_groups),
+            ],
+            grid=(num_groups * 32, 1, 1),
+            threadgroup=(32, 1, 1),
+            output_shapes=[m_in.shape, (num_groups, param_dim)],
+            output_dtypes=[dt_in, mx.float32],
+        )
+        p_sum = mx.sum(partial_p, axis=0)
+        n = d_state
+        h = num_heads
+        return (
+            dmeta,
+            p_sum[:n].astype(bw_in.dtype),
+            p_sum[n : 2 * n].astype(cw_in.dtype),
+            p_sum[2 * n : 3 * n].astype(bb_in.dtype),
+            p_sum[3 * n : 4 * n].astype(cb_in.dtype),
+            p_sum[4 * n : 4 * n + h].astype(dtb_in.dtype),
+            p_sum[4 * n + h : 4 * n + 2 * h].astype(lamb_in.dtype),
+        )
+
+    b_f, c_f, dt, gamma, boa, cb_self, phi, _, _ = _meta_op(
+        meta, b_w, c_w, b_bias, c_bias, dt_bias, lam_bias
+    )
+    phase = phi if seq_len <= 1 else mx.cumsum(phi, axis=1)
+
+    @mx.custom_function
+    def _rope_op(bf_in, cf_in, ph_in, dt_in_, gam_in, boa_in):
+        return _MAMBA3_MIMO_ROPE_INTER_FWD(
+            inputs=[bf_in, cf_in, ph_in, dt_in_, gam_in, boa_in],
+            template=[
+                ("T", out_dtype),
+                ("D_STATE", d_state),
+                ("MIMO_R", r),
+                ("NUM_HEADS", num_heads),
+                ("SEQ_LEN", seq_len),
+            ],
+            grid=(seq_len * 32, batch, 1),
+            threadgroup=(32, 1, 1),
+            output_shapes=[
+                (batch, seq_len * r, d_state),
+                (batch, seq_len * r, d_state),
+                (batch, seq_len * r, num_heads),
+                (batch, seq_len * r, num_heads),
+            ],
+            output_dtypes=[out_dtype, out_dtype, mx.float32, mx.float32],
+        )
+
+    @_rope_op.vjp
+    def _rope_op_vjp(primals, cotangents, _outputs):
+        bf_in, cf_in, ph_in, _, _, _ = primals
+
+        def _c(idx, shape, dtype):
+            g = cotangents[idx]
+            return g.astype(dtype) if g is not None else mx.zeros(shape, dtype=dtype)
+
+        dbi = _c(0, (batch, seq_len * r, d_state), out_dtype)
+        dci = _c(1, (batch, seq_len * r, d_state), out_dtype)
+        ddti = _c(2, (batch, seq_len * r, num_heads), mx.float32)
+        dwi = _c(3, (batch, seq_len * r, num_heads), mx.float32)
+        return _MAMBA3_MIMO_ROPE_INTER_BWD(
+            inputs=[bf_in, cf_in, ph_in, dbi, dci, ddti, dwi],
+            template=[
+                ("T", out_dtype),
+                ("D_STATE", d_state),
+                ("MIMO_R", r),
+                ("NUM_HEADS", num_heads),
+                ("SEQ_LEN", seq_len),
+            ],
+            grid=(seq_len * 32, batch, 1),
+            threadgroup=(32, 1, 1),
+            output_shapes=[
+                (batch, seq_len, r, d_state),
+                (batch, seq_len, r, d_state),
+                (batch, seq_len, half),
+                (batch, seq_len, num_heads),
+                (batch, seq_len, num_heads),
+                (batch, seq_len, num_heads),
+            ],
+            output_dtypes=[mx.float32] * 6,
+        )
+
+    b_inter, c_inter, dt_inter, w_inter = _rope_op(b_f, c_f, phase, dt, gamma, boa)
+    return b_inter, c_inter, dt_inter, w_inter, cb_self, gamma, phase
+
+
+_MAMBA3_MIMO_X_EXPAND_FWD = mx.fast.metal_kernel(
+    name="mamba3_mimo_x_expand_fwd",
+    input_names=["x_base", "mimo_x"],
+    output_names=["x_inter"],
+    source=r"""
+    constexpr uint R = MIMO_R;
+    constexpr uint H = NUM_HEADS;
+    constexpr uint P = HEAD_DIM;
+    uint lane = thread_index_in_simdgroup;
+    uint row = threadgroup_position_in_grid.x;
+    uint h = threadgroup_position_in_grid.y;
+    ulong base_hp = (ulong(row) * H + h) * P;
+    for (uint p = lane; p < P; p += 32) {
+        float xb = float(x_base[base_hp + p]);
+        for (uint rk = 0; rk < R; ++rk) {
+            float mw = float(mimo_x[(ulong(rk) * H + h) * P + p]);
+            x_inter[((ulong(row) * R + rk) * H + h) * P + p] = T(xb * mw);
+        }
+    }
+    """,
+)
+
+_MAMBA3_MIMO_X_EXPAND_BWD = mx.fast.metal_kernel(
+    name="mamba3_mimo_x_expand_bwd",
+    input_names=["x_base", "mimo_x", "dx_inter"],
+    output_names=["dx_base", "partial_dmx"],
+    source=r"""
+    constexpr uint R = MIMO_R;
+    constexpr uint H = NUM_HEADS;
+    constexpr uint P = HEAD_DIM;
+    constexpr uint KP = (P + 31) / 32;
+    constexpr uint TOT_ROWS = ROWS;
+    constexpr uint NG = NUM_GROUPS;
+    uint lane = thread_index_in_simdgroup;
+    uint rg = threadgroup_position_in_grid.x;
+    uint h = threadgroup_position_in_grid.y;
+
+    float mx_w[R][KP];
+    float dmx_acc[R][KP];
+    for (uint rk = 0; rk < R; ++rk) {
+        for (uint kp = 0; kp < KP; ++kp) {
+            uint p = kp * 32 + lane;
+            mx_w[rk][kp] = (p < P) ? float(mimo_x[(ulong(rk) * H + h) * P + p]) : 0.0f;
+            dmx_acc[rk][kp] = 0.0f;
+        }
+    }
+    for (uint row = rg; row < TOT_ROWS; row += NG) {
+        ulong base_hp = (ulong(row) * H + h) * P;
+        for (uint kp = 0; kp < KP; ++kp) {
+            uint p = kp * 32 + lane;
+            if (p < P) {
+                float xb = float(x_base[base_hp + p]);
+                float dxb = 0.0f;
+                for (uint rk = 0; rk < R; ++rk) {
+                    float dxi = float(dx_inter[((ulong(row) * R + rk) * H + h) * P + p]);
+                    dxb += dxi * mx_w[rk][kp];
+                    dmx_acc[rk][kp] += dxi * xb;
+                }
+                dx_base[base_hp + p] = T(dxb);
+            }
+        }
+    }
+    for (uint rk = 0; rk < R; ++rk) {
+        for (uint kp = 0; kp < KP; ++kp) {
+            uint p = kp * 32 + lane;
+            if (p < P) {
+                partial_dmx[((ulong(rg) * R + rk) * H + h) * P + p] = dmx_acc[rk][kp];
+            }
+        }
+    }
+    """,
+)
+
+
+def mamba3_mimo_x_expand(x_base: mx.array, mimo_x: mx.array) -> mx.array:
+    """Expand ``x_base [B, L, H, P]`` with ``mimo_x [R, H, P]`` -> ``[B, L*R, H, P]``."""
+    batch, seq_len, num_heads, head_dim = x_base.shape
+    r = int(mimo_x.shape[0])
+    rows = batch * seq_len
+    dt_x = x_base.dtype
+
+    @mx.custom_function
+    def _expand_op(xb_in: mx.array, mx_in: mx.array):
+        return _MAMBA3_MIMO_X_EXPAND_FWD(
+            inputs=[xb_in, mx_in.astype(mx.float32)],
+            template=[("T", dt_x), ("MIMO_R", r), ("NUM_HEADS", num_heads), ("HEAD_DIM", head_dim)],
+            grid=(rows * 32, num_heads, 1),
+            threadgroup=(32, 1, 1),
+            output_shapes=[(batch, seq_len * r, num_heads, head_dim)],
+            output_dtypes=[dt_x],
+        )[0]
+
+    @_expand_op.vjp
+    def _expand_op_vjp(primals, cotangent, _output):
+        xb_in, mx_in = primals
+        dxi = cotangent.astype(dt_x)
+        num_groups = min(rows, 256)
+        dxb, partial_dmx = _MAMBA3_MIMO_X_EXPAND_BWD(
+            inputs=[xb_in, mx_in.astype(mx.float32), dxi],
+            template=[
+                ("T", dt_x),
+                ("MIMO_R", r),
+                ("NUM_HEADS", num_heads),
+                ("HEAD_DIM", head_dim),
+                ("ROWS", rows),
+                ("NUM_GROUPS", num_groups),
+            ],
+            grid=(num_groups * 32, num_heads, 1),
+            threadgroup=(32, 1, 1),
+            output_shapes=[xb_in.shape, (num_groups, r, num_heads, head_dim)],
+            output_dtypes=[dt_x, mx.float32],
+        )
+        return dxb, mx.sum(partial_dmx, axis=0).astype(mx_in.dtype)
+
+    return _expand_op(x_base, mimo_x)
+
+
+_MAMBA3_MIMO_POST_NORM_FWD = mx.fast.metal_kernel(
+    name="mamba3_mimo_post_norm_fwd",
+    input_names=["y_inter", "x_base", "z", "cb_self", "gamma", "mimo_x", "mimo_o", "d_param", "out_norm_w", "eps"],
+    output_names=["out", "inv_rms"],
+    source=r"""
+    constexpr uint R = MIMO_R;
+    constexpr uint H = NUM_HEADS;
+    constexpr uint P = HEAD_DIM;
+    constexpr uint KP = (P + 31) / 32;
+    uint lane = thread_index_in_simdgroup;
+    uint row = threadgroup_position_in_grid.x;
+    uint h = threadgroup_position_in_grid.y;
+    ulong base_hp = (ulong(row) * H + h) * P;
+    ulong cb_base = ulong(row) * R * R;
+
+    float cb[R * R];
+    for (uint idx = 0; idx < R * R; ++idx) cb[idx] = float(cb_self[cb_base + idx]);
+    float gam = float(gamma[ulong(row) * H + h]);
+    float dv = float(d_param[h]);
+
+    float g_reg[KP];
+    float nw_reg[KP];
+    float ss = 0.0f;
+    for (uint kp = 0; kp < KP; ++kp) {
+        uint p = kp * 32 + lane;
+        if (p < P) {
+            float xb = float(x_base[base_hp + p]);
+            float mx_v[R], mo_v[R];
+            for (uint rk = 0; rk < R; ++rk) {
+                ulong wp = (ulong(rk) * H + h) * P + p;
+                mx_v[rk] = float(mimo_x[wp]);
+                mo_v[rk] = float(mimo_o[wp]);
+            }
+            float y_tot = xb * dv;
+            float s_eff = 0.0f;
+            for (uint rk = 0; rk < R; ++rk) {
+                float yi = float(y_inter[((ulong(row) * R + rk) * H + h) * P + p]);
+                y_tot += mo_v[rk] * yi;
+                float rsum = 0.0f;
+                for (uint rj = 0; rj < R; ++rj) rsum += cb[rk * R + rj] * mx_v[rj];
+                s_eff += mo_v[rk] * rsum;
+            }
+            y_tot += xb * gam * s_eff;
+            float zv = float(z[base_hp + p]);
+            float sig_z = 1.0f / (1.0f + exp(-zv));
+            float gv = y_tot * (zv * sig_z);
+            g_reg[kp] = gv;
+            nw_reg[kp] = float(out_norm_w[ulong(h) * P + p]);
+            ss += gv * gv;
+        }
+    }
+    float inv = rsqrt(simd_sum(ss) / float(P) + eps[0]);
+    if (lane == 0) inv_rms[ulong(row) * H + h] = inv;
+    for (uint kp = 0; kp < KP; ++kp) {
+        uint p = kp * 32 + lane;
+        if (p < P) {
+            out[base_hp + p] = T(g_reg[kp] * inv * nw_reg[kp]);
+        }
+    }
+    """,
+)
+
+_MAMBA3_MIMO_POST_NORM_BWD = mx.fast.metal_kernel(
+    name="mamba3_mimo_post_norm_bwd",
+    input_names=[
+        "y_inter", "x_base", "z", "cb_self", "gamma",
+        "mimo_x", "mimo_o", "d_param", "out_norm_w", "inv_rms", "dout",
+    ],
+    output_names=[
+        "dy_inter", "dx_base", "dz", "dcb_h", "dgamma",
+        "partial_dmx", "partial_dmo", "partial_dD", "partial_dnw",
+    ],
+    source=r"""
+    constexpr uint R = MIMO_R;
+    constexpr uint H = NUM_HEADS;
+    constexpr uint P = HEAD_DIM;
+    constexpr uint KP = (P + 31) / 32;
+    constexpr uint TOT_ROWS = ROWS;
+    constexpr uint NG = NUM_GROUPS;
+    uint lane = thread_index_in_simdgroup;
+    uint rg = threadgroup_position_in_grid.x;
+    uint h = threadgroup_position_in_grid.y;
+
+    float dv = float(d_param[h]);
+    float mx_w[R][KP], mo_w[R][KP], nw[KP];
+    float dmx_acc[R][KP], dmo_acc[R][KP], dnw_acc[KP];
+    float dD_acc = 0.0f;
+    for (uint kp = 0; kp < KP; ++kp) {
+        uint p = kp * 32 + lane;
+        nw[kp] = (p < P) ? float(out_norm_w[ulong(h) * P + p]) : 0.0f;
+        dnw_acc[kp] = 0.0f;
+        for (uint rk = 0; rk < R; ++rk) {
+            ulong wp = (ulong(rk) * H + h) * P + p;
+            mx_w[rk][kp] = (p < P) ? float(mimo_x[wp]) : 0.0f;
+            mo_w[rk][kp] = (p < P) ? float(mimo_o[wp]) : 0.0f;
+            dmx_acc[rk][kp] = 0.0f;
+            dmo_acc[rk][kp] = 0.0f;
+        }
+    }
+
+    for (uint row = rg; row < TOT_ROWS; row += NG) {
+        ulong base_hp = (ulong(row) * H + h) * P;
+        ulong cb_base = ulong(row) * R * R;
+        float cb[R * R];
+        for (uint idx = 0; idx < R * R; ++idx) cb[idx] = float(cb_self[cb_base + idx]);
+        float gam = float(gamma[ulong(row) * H + h]);
+        float inv = float(inv_rms[ulong(row) * H + h]);
+
+        float xb_r[KP], ytot_r[KP], seff_r[KP], g_r[KP], sz_r[KP], dsz_r[KP], u_r[KP];
+        float yi_r[R][KP], row_mx[R][KP], col_mo[R][KP];
+        float dot_ug = 0.0f;
+        for (uint kp = 0; kp < KP; ++kp) {
+            uint p = kp * 32 + lane;
+            if (p < P) {
+                float xb = float(x_base[base_hp + p]);
+                xb_r[kp] = xb;
+                float yt = xb * dv;
+                float se = 0.0f;
+                for (uint rk = 0; rk < R; ++rk) {
+                    float yi = float(y_inter[((ulong(row) * R + rk) * H + h) * P + p]);
+                    yi_r[rk][kp] = yi;
+                    yt += mo_w[rk][kp] * yi;
+                    float rsum = 0.0f;
+                    float csum = 0.0f;
+                    for (uint rj = 0; rj < R; ++rj) {
+                        rsum += cb[rk * R + rj] * mx_w[rj][kp];
+                        csum += mo_w[rj][kp] * cb[rj * R + rk];
+                    }
+                    row_mx[rk][kp] = rsum;
+                    col_mo[rk][kp] = csum;
+                    se += mo_w[rk][kp] * rsum;
+                }
+                yt += xb * gam * se;
+                ytot_r[kp] = yt;
+                seff_r[kp] = se;
+                float zv = float(z[base_hp + p]);
+                float sig_z = 1.0f / (1.0f + exp(-zv));
+                float sz = zv * sig_z;
+                float dsz = sig_z * (1.0f + zv * (1.0f - sig_z));
+                float gv = yt * sz;
+                sz_r[kp] = sz;
+                dsz_r[kp] = dsz;
+                g_r[kp] = gv;
+                float dy = float(dout[base_hp + p]);
+                dnw_acc[kp] += dy * (gv * inv);
+                float uv = dy * nw[kp];
+                u_r[kp] = uv;
+                dot_ug += uv * gv;
+            }
+        }
+        float coeff = simd_sum(dot_ug) * (inv * inv / float(P));
+        float dgam_row = 0.0f;
+        float dcb_row[R * R];
+        for (uint idx = 0; idx < R * R; ++idx) dcb_row[idx] = 0.0f;
+
+        for (uint kp = 0; kp < KP; ++kp) {
+            uint p = kp * 32 + lane;
+            if (p < P) {
+                float dg = inv * (u_r[kp] - g_r[kp] * coeff);
+                float dyt = dg * sz_r[kp];
+                dz[base_hp + p] = T(dg * ytot_r[kp] * dsz_r[kp]);
+                dx_base[base_hp + p] = T(dyt * (dv + gam * seff_r[kp]));
+                float xb = xb_r[kp];
+                float dyt_xb = dyt * xb;
+                float dyt_xb_gam = dyt_xb * gam;
+                dD_acc += dyt_xb;
+                dgam_row += dyt_xb * seff_r[kp];
+                for (uint rk = 0; rk < R; ++rk) {
+                    dy_inter[((ulong(row) * R + rk) * H + h) * P + p] = T(dyt * mo_w[rk][kp]);
+                    dmo_acc[rk][kp] += dyt * (yi_r[rk][kp] + xb * gam * row_mx[rk][kp]);
+                    dmx_acc[rk][kp] += dyt_xb_gam * col_mo[rk][kp];
+                    float scale_k = dyt_xb_gam * mo_w[rk][kp];
+                    for (uint rj = 0; rj < R; ++rj) {
+                        dcb_row[rk * R + rj] += scale_k * mx_w[rj][kp];
+                    }
+                }
+            }
+        }
+        float dgam_sum = simd_sum(dgam_row);
+        if (lane == 0) dgamma[ulong(row) * H + h] = dgam_sum;
+        ulong dcb_out_base = (ulong(row) * H + h) * R * R;
+        for (uint idx = 0; idx < R * R; ++idx) {
+            float v = simd_sum(dcb_row[idx]);
+            if (lane == 0) dcb_h[dcb_out_base + idx] = v;
+        }
+    }
+
+    float dD_sum = simd_sum(dD_acc);
+    if (lane == 0) partial_dD[ulong(rg) * H + h] = dD_sum;
+    for (uint kp = 0; kp < KP; ++kp) {
+        uint p = kp * 32 + lane;
+        if (p < P) {
+            partial_dnw[(ulong(rg) * H + h) * P + p] = dnw_acc[kp];
+            for (uint rk = 0; rk < R; ++rk) {
+                partial_dmx[((ulong(rg) * R + rk) * H + h) * P + p] = dmx_acc[rk][kp];
+                partial_dmo[((ulong(rg) * R + rk) * H + h) * P + p] = dmo_acc[rk][kp];
+            }
+        }
+    }
+    """,
+)
+
+
+def mamba3_mimo_post_combine_norm(
+    y_inter: mx.array,
+    x_base: mx.array,
+    z: mx.array,
+    cb_self: mx.array,
+    gamma: mx.array,
+    mimo_x: mx.array,
+    mimo_o: mx.array,
+    d_param: mx.array,
+    out_norm_w: mx.array,
+    *,
+    eps: float = 1.1920928955078125e-07,
+) -> mx.array:
+    """Fused MIMO same-token trapezoidal combine + rank reduction + skip + per-head gated RMSNorm.
+
+    Replaces all post-SSD FP32 temporaries with a single SIMD-group pass returning ``[B, L, H*P]``.
+    """
+    batch, seq_len, num_heads, head_dim = x_base.shape
+    r = int(mimo_x.shape[0])
+    rows = batch * seq_len
+    dt_x = x_base.dtype
+    eps_arr = mx.array([float(eps)], dtype=mx.float32)
+
+    @mx.custom_function
+    def _post_op(yi_in, xb_in, z_in, cb_in, gam_in, mx_in, mo_in, d_in, nw_in):
+        out, inv_rms = _MAMBA3_MIMO_POST_NORM_FWD(
+            inputs=[
+                yi_in,
+                xb_in,
+                z_in,
+                cb_in.astype(mx.float32),
+                gam_in.astype(mx.float32),
+                mx_in.astype(mx.float32),
+                mo_in.astype(mx.float32),
+                d_in.astype(mx.float32),
+                nw_in.astype(mx.float32),
+                eps_arr,
+            ],
+            template=[("T", dt_x), ("MIMO_R", r), ("NUM_HEADS", num_heads), ("HEAD_DIM", head_dim)],
+            grid=(rows * 32, num_heads, 1),
+            threadgroup=(32, 1, 1),
+            output_shapes=[(batch, seq_len, num_heads * head_dim), (rows, num_heads)],
+            output_dtypes=[dt_x, mx.float32],
+        )
+        return out, inv_rms
+
+    @_post_op.vjp
+    def _post_op_vjp(primals, cotangents, outputs):
+        yi_in, xb_in, z_in, cb_in, gam_in, mx_in, mo_in, d_in, nw_in = primals
+        inv_rms = outputs[1]
+        dout = cotangents[0].astype(dt_x)
+        num_groups = min(rows, 256)
+        (
+            dyi,
+            dxb,
+            dz,
+            dcb_h,
+            dgam,
+            p_dmx,
+            p_dmo,
+            p_dD,
+            p_dnw,
+        ) = _MAMBA3_MIMO_POST_NORM_BWD(
+            inputs=[
+                yi_in,
+                xb_in,
+                z_in,
+                cb_in.astype(mx.float32),
+                gam_in.astype(mx.float32),
+                mx_in.astype(mx.float32),
+                mo_in.astype(mx.float32),
+                d_in.astype(mx.float32),
+                nw_in.astype(mx.float32),
+                inv_rms,
+                dout,
+            ],
+            template=[
+                ("T", dt_x),
+                ("MIMO_R", r),
+                ("NUM_HEADS", num_heads),
+                ("HEAD_DIM", head_dim),
+                ("ROWS", rows),
+                ("NUM_GROUPS", num_groups),
+            ],
+            grid=(num_groups * 32, num_heads, 1),
+            threadgroup=(32, 1, 1),
+            output_shapes=[
+                yi_in.shape,
+                xb_in.shape,
+                z_in.shape,
+                (batch, seq_len, num_heads, r, r),
+                (batch, seq_len, num_heads),
+                (num_groups, r, num_heads, head_dim),
+                (num_groups, r, num_heads, head_dim),
+                (num_groups, num_heads),
+                (num_groups, num_heads * head_dim),
+            ],
+            output_dtypes=[
+                dt_x,
+                dt_x,
+                dt_x,
+                mx.float32,
+                mx.float32,
+                mx.float32,
+                mx.float32,
+                mx.float32,
+                mx.float32,
+            ],
+        )
+        return (
+            dyi,
+            dxb,
+            dz,
+            mx.sum(dcb_h, axis=2),
+            dgam,
+            mx.sum(p_dmx, axis=0).astype(mx_in.dtype),
+            mx.sum(p_dmo, axis=0).astype(mo_in.dtype),
+            mx.sum(p_dD, axis=0).astype(d_in.dtype),
+            mx.sum(p_dnw, axis=0).astype(nw_in.dtype),
+        )
+
+    out, _ = _post_op(
+        y_inter, x_base, z, cb_self, gamma, mimo_x, mimo_o, d_param, out_norm_w
+    )
+    return out
+
+
+_MAMBA3_MIMO_STEP = mx.fast.metal_kernel(
+    name="bitloom_mamba3_mimo_step",
+    input_names=[
+        "proj", "state", "prev_x", "prev_b", "phase",
+        *_MAMBA3_PARAMS, "mimo_x", "mimo_o",
+    ],
+    output_names=["y", "states", "xs", "bs", "phases"],
+    header=_MAMBA3_HEADER,
+    source=r"""
+    constexpr ulong I = ulong(H) * P;
+    constexpr uint K = N / 2;
+    constexpr uint MR = MIMO_R;
+    constexpr ulong ROW_STRIDE = 2 * I + 2 * MR * N + 2 * H + K;
+    ulong batch = threadgroup_position_in_grid.y;
+    ulong first = ulong(threadgroup_position_in_grid.x) * 8;
+    uint group = simdgroup_index_in_threadgroup;
+    uint lane = thread_index_in_simdgroup;
+    ulong channel = first + group;
+
+    threadgroup float b[2][MR * N], c[MR * N], dt[H], lam[H];
+    float row[(N + 31) / 32], last_x = 0.0f;
+    float mx_w[MR], mo_w[MR];
+    if (channel < I) {
+        last_x = prev_x[batch * I + channel];
+        for (uint n = lane; n < N; n += 32)
+            row[n / 32] = state[(batch * I + channel) * N + n];
+        for (uint rk = 0; rk < MR; ++rk) {
+            mx_w[rk] = float(mimo_x[ulong(rk) * I + channel]);
+            mo_w[rk] = float(mimo_o[ulong(rk) * I + channel]);
+        }
+    }
+    if (group == 0) {
+        for (uint idx = lane; idx < MR * N; idx += 32)
+            b[0][idx] = prev_b[batch * (MR * N) + idx];
+    }
+    float angle[(K + 31) / 32];
+    if (group == 0) {
+        for (uint n = lane; n < K; n += 32)
+            angle[n / 32] = phase[batch * K + n];
+    }
+
+    for (ulong t = 0; t < S; ++t) {
+        if (t) threadgroup_barrier(mem_flags::mem_threadgroup);
+        ulong snap = t * ulong(proj_shape[0]) + batch;
+        ulong token = batch * S + t;
+        auto a = proj + token * ROW_STRIDE + 2 * I;
+        if (group == 0) {
+            float total = 0.0f;
+            for (uint h = lane; h < H; h += 32) {
+                float d = softplus3(float(a[2 * MR * N + h]) + float(dt_bias[h]));
+                total += d;
+                dt[h] = d;
+                lam[h] = sigmoid3(float(a[2 * MR * N + H + h]) + float(lam_bias[h]));
+            }
+            float mean = simd_sum(total) / float(H);
+            float co_r[(K + 31) / 32], si_r[(K + 31) / 32];
+            for (uint n = lane; n < K; n += 32) {
+                float p = angle[n / 32] + mean * float(a[2 * MR * N + 2 * H + n]);
+                angle[n / 32] = p;
+                co_r[n / 32] = cos(p);
+                si_r[n / 32] = sin(p);
+                if (first == 0) phases[snap * K + n] = p;
+            }
+            for (uint rk = 0; rk < MR; ++rk) {
+                auto ab = a + rk * N;
+                auto ac = a + (MR + rk) * N;
+                float ib = inv_rms<N>(ab, lane);
+                float ic = inv_rms<N>(ac, lane);
+                for (uint n = lane; n < K; n += 32) {
+                    float co = co_r[n / 32], si = si_r[n / 32];
+                    float2 bv = rotate3(
+                        norm_bias(ab[n], ib, bw[n], bb[n]),
+                        norm_bias(ab[n + K], ib, bw[n + K], bb[n + K]),
+                        co, si
+                    );
+                    float2 cv = rotate3(
+                        norm_bias(ac[n], ic, cw[n], cb[n]),
+                        norm_bias(ac[n + K], ic, cw[n + K], cb[n + K]),
+                        co, si
+                    );
+                    b[1 - (t & 1)][rk * N + n] = bv.x;
+                    b[1 - (t & 1)][rk * N + n + K] = bv.y;
+                    c[rk * N + n] = cv.x;
+                    c[rk * N + n + K] = cv.y;
+                    if (first == 0) {
+                        bs[(snap * MR + rk) * N + n] = bv.x;
+                        bs[(snap * MR + rk) * N + n + K] = bv.y;
+                    }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (channel >= I) continue;
+        ulong h = channel / P;
+        T v = proj[token * ROW_STRIDE + I + channel];
+        float x = float(T(v * sigmoid3(v)));
+        float alpha = exp(-exp(float(a_log[h])) * dt[h]);
+        float beta = (1.0f - lam[h]) * dt[h] * alpha;
+        float gamma = lam[h] * dt[h];
+        float dot = 0.0f;
+        for (uint n = lane; n < N; n += 32) {
+            float u = alpha * row[n / 32];
+            float c_comb = 0.0f;
+            for (uint rk = 0; rk < MR; ++rk) {
+                float bp = b[t & 1][rk * N + n];
+                float bc = b[1 - (t & 1)][rk * N + n];
+                u += beta * (last_x * mx_w[rk]) * bp + gamma * (x * mx_w[rk]) * bc;
+                c_comb += mo_w[rk] * c[rk * N + n];
+            }
+            row[n / 32] = u;
+            states[(snap * I + channel) * N + n] = u;
+            dot += u * c_comb;
+        }
+        last_x = x;
+        float sum = simd_sum(dot);
+        if (!lane) {
+            xs[snap * I + channel] = x;
+            y[token * I + channel] = sum + x * float(skip[h]);
+        }
+    }
+    """,
+)
+
+
+def mamba3_mimo_extend_snapshots(
+    proj, state, prev_x, prev_b, phase,
+    bw, cw, bb, cb, dt_bias, lam_bias, a_log, skip,
+    mimo_x, mimo_o,
+):
+    """Fused multi-step Metal MIMO Mamba-3 decode returning per-step rollback snapshots."""
+    batch, heads, p, n = state.shape
+    r = int(mimo_x.shape[0])
+    steps, inner = proj.shape[1], heads * p
+    if (
+        steps < 1 or n % 2 or n < 2 or r < 2 or r > 4
+        or proj.shape != (batch, steps, 2 * inner + 2 * r * n + 2 * heads + n // 2)
+        or prev_x.shape != state.shape[:-1]
+        or prev_b.shape != (batch, r, n)
+        or phase.shape != (batch, n // 2)
+        or mimo_x.shape != (r, heads, p)
+        or mimo_o.shape != (r, heads, p)
+    ):
+        raise ValueError("Incompatible MIMO Mamba-3 projection, parameters, or streaming state")
+    caches = [state, prev_x, prev_b, phase]
+    return _MAMBA3_MIMO_STEP(
+        inputs=[
+            proj, *caches, bw, cw, bb, cb, dt_bias, lam_bias, a_log, skip,
+            mimo_x.astype(mx.float32), mimo_o.astype(mx.float32),
+        ],
+        template=[("T", proj.dtype), ("H", heads), ("P", p), ("N", n), ("S", steps), ("MIMO_R", r)],
+        grid=(256 * ((inner + 7) // 8), batch, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(batch, steps, inner), *((steps, *v.shape) for v in caches)],
+        output_dtypes=[mx.float32] * 5,
+    )
+
+
+def mamba3_mimo_step(
+    proj, state, prev_x, prev_b, phase,
+    bw, cw, bb, cb, dt_bias, lam_bias, a_log, skip,
+    mimo_x, mimo_o,
+):
+    """Fused single-step Metal MIMO Mamba-3 decode."""
+    y, *caches = mamba3_mimo_extend_snapshots(
+        proj, state, prev_x, prev_b, phase,
+        bw, cw, bb, cb, dt_bias, lam_bias, a_log, skip,
+        mimo_x, mimo_o,
+    )
+    return (y[:, 0], *(v[0] for v in caches))
+
+
 
 

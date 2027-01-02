@@ -183,10 +183,10 @@ def bitloom_engram_config(d_main: int) -> dict[str, int | None]:
 def bitloom_config(*, num_stages: int = 3, d_main: int | None = None, **overrides) -> TernaryHNetConfig:
     """Return a :class:`TernaryHNetConfig` configured with BitLoom's default hierarchy.
 
-    Defaults to a **3-stage** SISO Mamba-3 H-Net (``mixer="mamba3"``,
-    ``mamba_d_state=32``, ``target_ratios=(2.5, 2.5, 2.5)`` → ~15.6× cumulative
-    compression, ``capacity_factor=1.2`` to avoid cubic static padding
-    inflation). Pass ``d_main=512|1024|2048|4096`` to automatically size
+    Defaults to a **3-stage** rank-2 MIMO Mamba-3 H-Net (``mixer="mamba3"``,
+    ``mamba_mimo_rank=2``, ``mamba_d_state=32``, ``target_ratios=(2.5, 2.5, 2.5)``
+    → ~15.6× cumulative compression, ``capacity_factor=1.2`` to avoid cubic
+    static padding inflation). Pass ``d_main=512|1024|2048|4096`` to automatically size
     power-of-2 ``stage_dims`` (via :func:`bitloom_stage_dims`),
     ``n_heads_main`` (``head_dim=64``), and prime Engram tables (via
     :func:`bitloom_engram_config`), or pass explicit ``TernaryHNetConfig``
@@ -197,6 +197,7 @@ def bitloom_config(*, num_stages: int = 3, d_main: int | None = None, **override
     settings = dict(
         _BITLOOM_STAGE_PRESETS[num_stages],
         mixer="mamba3",
+        mamba_mimo_rank=2,
         router_calibrated=True,
         dechunk_offset_conditioning=True,
         byte_ngram_embeddings=True,

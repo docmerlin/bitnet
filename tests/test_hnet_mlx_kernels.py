@@ -171,3 +171,75 @@ def test_ngram_and_core_engram_m1_metal_kernels_match_reference(monkeypatch, dty
 
         assert mx.array_equal(bn_fast, bn_ref).item(), f"byte_ngrams mismatch ({dtype})"
         assert mx.allclose(ce_fast, ce_ref, rtol=1e-6, atol=1e-6).item(), f"core_engram mismatch ({dtype})"
+
+
+@pytest.mark.parametrize("mimo_rank", [2, 4])
+@pytest.mark.parametrize("use_mask", [False, True])
+def test_mamba3_mimo_fused_metal_forward_vjp_causality_and_decode(monkeypatch, mimo_rank, use_mask):
+    """Fused Metal MIMO Mamba-3 (prep, expand, SSD, post-norm, decode) matches reference & is bit-exact causal."""
+    from mlx.utils import tree_flatten
+
+    mx.random.seed(700 + mimo_rank)
+    cfg = TernaryHNetConfig(
+        stage_dims=(64, 128),
+        encoder_layers=(1,),
+        decoder_layers=(1,),
+        target_ratios=(4.0,),
+        mixer="mamba3",
+        mamba_d_state=16,
+        mamba_head_dim=32,
+        mamba_chunk_size=16,
+        mamba_mimo_rank=mimo_rank,
+    )
+    blk = MLXTernaryMamba3Block(64, config=cfg)
+    mx.eval(blk.parameters())
+    x = (mx.random.normal((2, 20, 64)) * 0.25).astype(mx.float32)
+    mask = mx.array([[1] * 17 + [0] * 3, [1] * 14 + [0] * 6], dtype=mx.bool_) if use_mask else None
+
+    def loss_fn(m, inp):
+        y = m(inp, attention_mask=mask)
+        return mx.mean(y * y)
+
+    monkeypatch.setattr(mlx_kernels, "USE_METAL", True)
+    val_m, grads_m = nn.value_and_grad(blk, loss_fn)(blk, x)
+    y_m = blk(x, attention_mask=mask)
+    monkeypatch.setattr(mlx_kernels, "USE_METAL", False)
+    val_r, grads_r = nn.value_and_grad(blk, loss_fn)(blk, x)
+    y_r = blk(x, attention_mask=mask)
+    monkeypatch.setattr(mlx_kernels, "USE_METAL", True)
+    mx.eval(val_m, grads_m, y_m, val_r, grads_r, y_r)
+
+    assert mx.allclose(y_m, y_r, rtol=1e-4, atol=1e-4).item()
+    for (k, gm), (_, gr) in zip(tree_flatten(grads_m), tree_flatten(grads_r), strict=True):
+        assert float(mx.max(mx.abs(gm)).item()) > 0.0, f"zero grad on {k}"
+        assert mx.allclose(gm, gr, rtol=1e-3, atol=1e-4).item(), f"MIMO grad mismatch on {k}"
+
+    if not use_mask:
+        # Bit-exact BF16 causality (forward & backward)
+        blk_bf = MLXTernaryMamba3Block(64, config=cfg)
+        blk_bf.set_dtype(mx.bfloat16)
+        mx.eval(blk_bf.parameters())
+        x1 = (mx.random.normal((2, 20, 64)) * 0.25).astype(mx.bfloat16)
+        x2 = mx.concatenate([x1[:, :10], (mx.random.normal((2, 10, 64)) * 0.25).astype(mx.bfloat16)], axis=1)
+        y1, y2 = blk_bf(x1), blk_bf(x2)
+        gx = mx.grad(lambda inp: mx.sum(blk_bf(inp)[:, :10].astype(mx.float32)))(x1)
+        mx.eval(y1, y2, gx)
+        assert float(mx.max(mx.abs(y1[:, :10] - y2[:, :10])).item()) == 0.0
+        assert float(mx.max(mx.abs(gx[:, 10:])).item()) == 0.0
+
+        # Prefill vs fused Metal step & extend_with_snapshots parity
+        y_full, st_full = blk.prefill(x)
+        y_pre, st_cur = blk.prefill(x[:, :12])
+        ys = [y_pre]
+        for t in range(12, 20):
+            yt, st_cur = blk.step(x[:, t : t + 1], st_cur)
+            ys.append(yt)
+        y_stream = mx.concatenate(ys, axis=1)
+        _, st_ext = blk.prefill(x[:, :12])
+        y_ext, snaps = blk.extend_with_snapshots(x[:, 12:], st_ext)
+        mx.eval(y_full, y_stream, y_ext, st_full.ssm_state, st_cur.ssm_state, snaps[-1].ssm_state)
+        assert mx.allclose(y_full, y_stream, rtol=1e-4, atol=1e-4).item()
+        assert mx.allclose(y_full[:, 12:], y_ext, rtol=1e-4, atol=1e-4).item()
+        assert mx.allclose(st_full.ssm_state, st_cur.ssm_state, rtol=1e-4, atol=1e-4).item()
+        assert mx.allclose(st_full.ssm_state, snaps[-1].ssm_state, rtol=1e-4, atol=1e-4).item()
+

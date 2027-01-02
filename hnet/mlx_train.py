@@ -137,6 +137,8 @@ class HNetTrainingConfig:
     fallback_learning_rate: float = 3e-4
     weight_decay: float = 0.01
     warmup_steps: int = 50
+    lr_schedule: str = "cosine"
+    wsd_decay_ratio: float = 0.15
     grad_clip: float = 1.0
     log_every: int = 10
     seed: int = 0
@@ -290,10 +292,17 @@ def auto_checkpoint_policy(
 
 
 def learning_rate_at(step: int, config: HNetTrainingConfig) -> float:
-    """Linear warmup into cosine decay."""
+    """Linear warmup into cosine or WSD (Warmup-Stable-Decay) cooldown."""
     if step < config.warmup_steps:
         return config.learning_rate * (step + 1) / max(config.warmup_steps, 1)
     span = max(config.steps - config.warmup_steps, 1)
+    if config.lr_schedule == "wsd":
+        decay_steps = max(1, int(round(span * float(config.wsd_decay_ratio))))
+        stable_end = max(config.warmup_steps, config.steps - decay_steps)
+        if step < stable_end:
+            return float(config.learning_rate)
+        frac = min(max((step - stable_end) / max(decay_steps, 1), 0.0), 1.0)
+        return float(config.learning_rate) * (1.0 - frac)
     progress = min((step - config.warmup_steps) / span, 1.0)
     return config.learning_rate * 0.5 * (1.0 + math.cos(math.pi * progress))
 
@@ -1663,13 +1672,11 @@ def _build_cli_parser() -> argparse.ArgumentParser:
         default=0,
         help="Widen Infini-attention key-feature dim Dm (0 = head_dim; e.g. 128 or 256 for 32K-128K+ multi-flush capacity)",
     )
-    parser.add_argument(
-        "--infini-feature-map",
-        type=str,
-        choices=["elu", "favor"],
-        default="elu",
-        help="Infini-attention memory feature map (elu or favor)",
-    )
+    parser.add_argument("--infini-feature-map", type=str, choices=["elu", "favor"], default="elu", help="Infini-attention memory feature map (elu or favor)")
+    parser.add_argument("--infini-decay", action=argparse.BooleanOptionalAction, default=False, help="Enable learned per-head Infini memory decay gamma_h across window flushes")
+    parser.add_argument("--mamba-mimo-rank", type=int, default=None, help="Mamba-3 MIMO rank (1=SISO, 2=rank-2 MIMO default for BitLoom, 4=rank-4 MIMO)")
+    parser.add_argument("--lr-schedule", type=str, choices=["cosine", "wsd"], default="cosine", help="Learning rate schedule: cosine or wsd (Warmup-Stable-Decay)")
+    parser.add_argument("--wsd-decay-ratio", type=float, default=0.15, help="Fraction of post-warmup steps spent in WSD linear cooldown (default: 0.15)")
     parser.add_argument("--doc-sep-null", action="store_true", help="Split corpus on NUL (0x00) so long-context sequences stay single-document")
     parser.add_argument(
         "--bitnet-checkpoint",
@@ -1828,6 +1835,7 @@ def _resolve_cli_configs(args: argparse.Namespace) -> tuple[TernaryHNetConfig, i
         ),
         capacity_align=base_cfg.capacity_align,
         mixer=args.mixer,
+        mamba_mimo_rank=int(args.mamba_mimo_rank) if args.mamba_mimo_rank is not None else base_cfg.mamba_mimo_rank,
         router_calibrated=(
             False
             if args.no_router_calibrated
@@ -1907,6 +1915,7 @@ def main() -> None:
             path_window_size=(128 if (args.long_context and args.bitnet_path_window == 256) else args.bitnet_path_window),
             infini_memory_expand=int(args.infini_memory_expand),
             infini_feature_map=str(args.infini_feature_map),
+            infini_decay=bool(args.infini_decay),
             use_rfmoe=args.bitnet_rfmoe,
             rfmoe_num_experts=args.rfmoe_num_experts,
             rfmoe_expert_dim=args.rfmoe_expert_dim,
@@ -1996,6 +2005,8 @@ def main() -> None:
         seq_len_warmup_steps=int(round(args.steps * float(args.seq_len_warmup_ratio))),
         seq_len_schedule=seq_schedule,
         learning_rate=args.lr,
+        lr_schedule=args.lr_schedule,
+        wsd_decay_ratio=float(args.wsd_decay_ratio),
         mud_eight_bit=args.mud_eight_bit,
         mud_momentum_start=args.mud_momentum_start,
         mud_momentum_warmup=args.mud_momentum_warmup,

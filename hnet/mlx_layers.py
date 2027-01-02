@@ -184,16 +184,28 @@ class MLXTernaryMamba3Block(nn.Module):
         self.head_dim = config.mamba_head_dim
         self.num_heads = self.d_inner // self.head_dim
         self.chunk_size = config.mamba_chunk_size
+        self.mimo_rank = int(getattr(config, "mamba_mimo_rank", 1))
 
         self.norm = nn.RMSNorm(dim, eps=_TORCH_FLOAT32_EPS)
-        # Single fused ternary projection: [z, x, B, C, dt, lam, theta].
+        # Single fused ternary projection: [z, x, B (r*d_state), C (r*d_state), dt, lam, theta].
+        # For MIMO (r > 1), x stays d_inner and lightweight per-channel mimo_x / mimo_o
+        # expand/collapse the r streams without bloating in_proj (Dao & Gu, Mamba-3).
         proj_out = (
             2 * self.d_inner
-            + 2 * self.d_state
+            + 2 * self.mimo_rank * self.d_state
             + 2 * self.num_heads
             + self.half_state
         )
         self.in_proj = MLXHBitLinear(dim, proj_out, config=config)
+        if self.mimo_rank > 1:
+            self.mimo_x = (
+                mx.ones((self.mimo_rank, self.num_heads, self.head_dim))
+                + mx.random.normal((self.mimo_rank, self.num_heads, self.head_dim)) * 0.02
+            )
+            self.mimo_o = mx.full(
+                (self.mimo_rank, self.num_heads, self.head_dim),
+                1.0 / float(self.mimo_rank),
+            )
 
         # BC normalization + learned channel bias (replaces explicit short conv).
         self.b_norm = nn.RMSNorm(self.d_state, eps=_TORCH_FLOAT32_EPS)
@@ -231,6 +243,7 @@ class MLXTernaryMamba3Block(nn.Module):
         diag_skip: mx.array,
         *,
         return_state: bool = False,
+        mimo_rank: int = 1,
     ) -> tuple[mx.array, mx.array | None]:
         """Pure-MLX FP32 strictly-lower-triangular trapezoidal SSD fallback."""
         batch_size, seq_len, num_heads, head_dim = x_in.shape
@@ -261,7 +274,7 @@ class MLXTernaryMamba3Block(nn.Module):
         dA_cs = _safe_cumsum(dA, axis=-1)
 
         idx = mx.arange(q)
-        strict_causal = idx[:, None] > idx[None, :]
+        strict_causal = (idx[:, None] // mimo_rank) > (idx[None, :] // mimo_rank)
         diff = dA_cs[..., :, None] - dA_cs[..., None, :]
         seg_decay = mx.where(strict_causal, mx.exp(mx.where(strict_causal, diff, 0.0)), 0.0)
         cb = mx.matmul(c_c, b_c.swapaxes(-1, -2))
@@ -301,10 +314,11 @@ class MLXTernaryMamba3Block(nn.Module):
         return (mx.fast.rms_norm(g, None, _TORCH_FLOAT32_EPS) * w).reshape(y.shape)
 
     def _split_proj(self, proj: mx.array):
+        r = self.mimo_rank
         i0 = self.d_inner
         i1 = i0 + self.d_inner
-        i2 = i1 + self.d_state
-        i3 = i2 + self.d_state
+        i2 = i1 + r * self.d_state
+        i3 = i2 + r * self.d_state
         i4 = i3 + self.num_heads
         i5 = i4 + self.num_heads
         z = proj[..., :i0]
@@ -316,6 +330,180 @@ class MLXTernaryMamba3Block(nn.Module):
         theta_raw = proj[..., i5:]
         return z, x_raw, b_raw, c_raw, dt_raw, lam_raw, theta_raw
 
+    def _forward_mimo(
+        self,
+        x: mx.array,
+        proj: mx.array,
+        *,
+        attention_mask: mx.array | None = None,
+        return_state: bool = False,
+    ) -> tuple[mx.array, MLXMamba3State | None]:
+        """Strictly causal rank-r trapezoidal MIMO Mamba-3 via fused Metal prep, SSD, & post-norm."""
+        batch_size, seq_len, _ = x.shape
+        r = self.mimo_rank
+        use_fused = (
+            mlx_kernels.enabled()
+            and seq_len > 0
+            and r <= 4
+            and self.d_state <= 128
+            and self.num_heads <= 128
+            and self.head_dim <= 128
+            and self.d_state % 2 == 0
+        )
+        if use_fused and not return_state:
+            meta_dim = 2 * r * self.d_state + 2 * self.num_heads + self.half_state
+            z, x_act_flat, meta = mlx_kernels.mamba3_split_silu(proj, self.d_inner, meta_dim)
+            x_base = x_act_flat.reshape(batch_size, seq_len, self.num_heads, self.head_dim)
+            if attention_mask is not None:
+                x_base = mx.where(attention_mask.astype(mx.bool_)[..., None, None], x_base, 0.0)
+            b_inter, c_inter, dt_inter, w_inter, cb_self, gamma, _phase = (
+                mlx_kernels.mamba3_mimo_pre_ssd_prep(
+                    meta,
+                    self.b_norm.weight,
+                    self.c_norm.weight,
+                    self.b_bias,
+                    self.c_bias,
+                    self.dt_bias,
+                    self.lam_bias,
+                    d_state=self.d_state,
+                    num_heads=self.num_heads,
+                    mimo_rank=r,
+                    out_dtype=x.dtype,
+                    attention_mask=attention_mask,
+                    eps=_TORCH_FLOAT32_EPS,
+                )
+            )
+            x_inter = mlx_kernels.mamba3_mimo_x_expand(x_base, self.mimo_x)
+            diag_zero = mx.zeros((batch_size, seq_len * r, self.num_heads), dtype=mx.float32)
+            y_inter, _ = mlx_kernels.mamba3_ssd(
+                x_inter,
+                b_inter,
+                c_inter,
+                dt_inter,
+                w_inter,
+                self.A_log,
+                diag_zero,
+                self.chunk_size,
+                return_state=False,
+                mimo_rank=r,
+            )
+            y = mlx_kernels.mamba3_mimo_post_combine_norm(
+                y_inter,
+                x_base,
+                z,
+                cb_self,
+                gamma,
+                self.mimo_x,
+                self.mimo_o,
+                self.D,
+                self.out_norm.weight,
+                eps=_TORCH_FLOAT32_EPS,
+            )
+            out = x + self.out_proj(y)
+            if attention_mask is not None:
+                out = mx.where(attention_mask.astype(mx.bool_)[..., None], out, 0.0)
+            return out, None
+
+        z, x_raw, b_raw, c_raw, dt_raw, lam_raw, theta_raw = self._split_proj(proj)
+        x_base = nn.silu(x_raw).reshape(batch_size, seq_len, self.num_heads, self.head_dim)
+        b_r = (
+            self.b_norm(b_raw.reshape(batch_size, seq_len, r, self.d_state))
+            + self.b_bias.astype(b_raw.dtype)
+        ).astype(mx.float32)
+        c_r = (
+            self.c_norm(c_raw.reshape(batch_size, seq_len, r, self.d_state))
+            + self.c_bias.astype(c_raw.dtype)
+        ).astype(mx.float32)
+        dt = nn.softplus(dt_raw.astype(mx.float32) + self.dt_bias.astype(mx.float32))
+        lam = mx.sigmoid(lam_raw.astype(mx.float32) + self.lam_bias.astype(mx.float32))
+        if attention_mask is not None:
+            mask_bool = attention_mask.astype(mx.bool_)
+            dt = mx.where(mask_bool[..., None], dt, 0.0)
+            x_base = mx.where(mask_bool[..., None, None], x_base, 0.0)
+
+        x_r = x_base[:, :, None, :, :] * self.mimo_x.astype(x_base.dtype)[None, None, :, :, :]
+        gamma = lam * dt
+        boa = (1.0 - lam) * dt
+        boa_next = (
+            mx.concatenate(
+                [boa[:, 1:, :], mx.zeros((batch_size, 1, self.num_heads), dtype=mx.float32)],
+                axis=1,
+            )
+            if seq_len > 1
+            else mx.zeros_like(boa)
+        )
+        w_eff = gamma + boa_next
+
+        phi = mx.mean(dt, axis=-1, keepdims=True) * theta_raw.astype(mx.float32)
+        phase = _safe_cumsum(phi, axis=1)
+        ph_r = mx.broadcast_to(phase[:, :, None, :], (batch_size, seq_len, r, self.half_state))
+        b_tilde_r, c_tilde_r = _rot_neg_phase_pair(b_r, c_r, ph_r)
+
+        # Interleave r rank slots along time: slot 0 decays by dt_t, slots 1..r-1
+        # have dt=0 (alpha=1). The Metal SSD kernel masks lo < (hi & ~(r-1)), so
+        # strictly earlier tokens s < t contribute with trapezoidal w_eff_s and
+        # same-token slots never see boa_{t+1} (exact BF16 causality).
+        zeros_dt = mx.zeros((batch_size, seq_len, r - 1, self.num_heads), dtype=mx.float32)
+        dt_inter = mx.concatenate([dt[:, :, None, :], zeros_dt], axis=2).reshape(
+            batch_size, seq_len * r, self.num_heads
+        )
+        w_inter = mx.broadcast_to(w_eff[:, :, None, :], (batch_size, seq_len, r, self.num_heads)).reshape(
+            batch_size, seq_len * r, self.num_heads
+        )
+        x_inter = x_r.reshape(batch_size, seq_len * r, self.num_heads, self.head_dim)
+        b_inter = b_tilde_r.reshape(batch_size, seq_len * r, self.d_state)
+        c_inter = c_tilde_r.reshape(batch_size, seq_len * r, self.d_state)
+        diag_zero = mx.zeros((batch_size, seq_len * r, self.num_heads), dtype=mx.float32)
+
+        if mlx_kernels.enabled() and seq_len > 0:
+            y_inter, final_state = mlx_kernels.mamba3_ssd(
+                x_inter,
+                b_inter.astype(x.dtype),
+                c_inter.astype(x.dtype),
+                dt_inter,
+                w_inter,
+                self.A_log,
+                diag_zero,
+                self.chunk_size,
+                return_state=return_state,
+                mimo_rank=r,
+            )
+        else:
+            y_inter, final_state = self._ssd_reference_fp32(
+                x_inter,
+                b_inter,
+                c_inter,
+                dt_inter,
+                w_inter,
+                diag_zero,
+                return_state=return_state,
+                mimo_rank=r,
+            )
+        y_past = y_inter.astype(mx.float32).reshape(batch_size, seq_len, r, self.num_heads, self.head_dim)
+        # Exact same-token trapezoidal term: gamma_t * sum_j <b_{t,j}, c_{t,k}> * x_{t,j}
+        cb_self = mx.matmul(c_tilde_r, b_tilde_r.swapaxes(-1, -2))  # [B, L, r, r]
+        x_rf = x_r.astype(mx.float32).reshape(batch_size, seq_len, r, self.d_inner)
+        y_self = mx.matmul(cb_self, x_rf).reshape(batch_size, seq_len, r, self.num_heads, self.head_dim)
+        y_slots = y_past + y_self * gamma[:, :, None, :, None]
+        y_tot = (
+            mx.sum(y_slots * self.mimo_o.astype(mx.float32)[None, None, :, :, :], axis=2)
+            + x_base.astype(mx.float32) * self.D.astype(mx.float32)[None, None, :, None]
+        ).reshape(batch_size, seq_len, self.d_inner)
+        y = self._apply_out_norm(y_tot.astype(x.dtype), z, fused=mlx_kernels.enabled() and seq_len > 0)
+        out = x + self.out_proj(y)
+        if attention_mask is not None:
+            out = mx.where(attention_mask.astype(mx.bool_)[..., None], out, 0.0)
+        state = None
+        if return_state:
+            assert final_state is not None
+            state = MLXMamba3State(
+                ssm_state=final_state,
+                prev_x=x_base[:, -1].astype(mx.float32),
+                prev_b=b_tilde_r[:, -1],
+                phase=phase[:, -1],
+            )
+        return out, state
+
     def _forward_impl(
         self,
         x: mx.array,
@@ -325,6 +513,8 @@ class MLXTernaryMamba3Block(nn.Module):
     ) -> tuple[mx.array, MLXMamba3State | None]:
         batch_size, seq_len, _ = x.shape
         proj = self.in_proj(self.norm(x))
+        if self.mimo_rank > 1:
+            return self._forward_mimo(x, proj, attention_mask=attention_mask, return_state=return_state)
         use_fused_m3 = mlx_kernels.enabled() and seq_len > 0
         if use_fused_m3:
             meta_dim = 2 * self.d_state + 2 * self.num_heads + (self.d_state // 2)
@@ -465,8 +655,15 @@ class MLXTernaryMamba3Block(nn.Module):
                 self.dt_bias, self.lam_bias, self.A_log, self.D)
 
     def _use_metal(self, proj):
-        return (mlx_kernels.enabled() and 0 < self.d_state <= 1024
+        return (self.mimo_rank == 1 and mlx_kernels.enabled() and 0 < self.d_state <= 1024
                 and self.d_state % 2 == 0 and self.num_heads <= 1024
+                and proj.dtype in (mx.float32, mx.bfloat16, mx.float16)
+                and all(v.dtype == proj.dtype for v in self._metal_params()[:4]))
+
+    def _use_metal_mimo(self, proj):
+        return (2 <= self.mimo_rank <= 4 and mlx_kernels.enabled()
+                and 0 < self.d_state <= 256 and self.d_state % 2 == 0
+                and self.num_heads <= 1024
                 and proj.dtype in (mx.float32, mx.bfloat16, mx.float16)
                 and all(v.dtype == proj.dtype for v in self._metal_params()[:4]))
 
@@ -476,6 +673,49 @@ class MLXTernaryMamba3Block(nn.Module):
         state: MLXMamba3State,
     ) -> tuple[mx.array, mx.array, MLXMamba3State]:
         """Single-step Mamba-3 recurrence from ``proj_t`` [B, proj_out]."""
+        if self.mimo_rank > 1:
+            if self._use_metal_mimo(proj_t):
+                y, *cache = mlx_kernels.mamba3_mimo_step(
+                    proj_t[:, None], state.ssm_state, state.prev_x, state.prev_b,
+                    state.phase, *self._metal_params(), self.mimo_x, self.mimo_o,
+                )
+                return y, proj_t[:, :self.d_inner], MLXMamba3State(*cache)
+            batch = proj_t.shape[0]
+            r = self.mimo_rank
+            z, x_raw, b_raw, c_raw, dt_raw, lam_raw, theta_raw = self._split_proj(proj_t)
+            x_base = nn.silu(x_raw).reshape(batch, self.num_heads, self.head_dim).astype(mx.float32)
+            mx_w = self.mimo_x.astype(mx.float32)
+            mo_w = self.mimo_o.astype(mx.float32)
+            x_r = x_base[:, None, :, :] * mx_w[None, :, :, :]
+            prev_x_r = state.prev_x.astype(mx.float32)[:, None, :, :] * mx_w[None, :, :, :]
+            prev_b_r = state.prev_b.astype(mx.float32)
+            b_r = (self.b_norm(b_raw.reshape(batch, r, self.d_state)) + self.b_bias.astype(b_raw.dtype)).astype(mx.float32)
+            c_r = (self.c_norm(c_raw.reshape(batch, r, self.d_state)) + self.c_bias.astype(c_raw.dtype)).astype(mx.float32)
+            dt = nn.softplus(dt_raw.astype(mx.float32) + self.dt_bias.astype(mx.float32))
+            lam = mx.sigmoid(lam_raw.astype(mx.float32) + self.lam_bias.astype(mx.float32))
+            phi = mx.mean(dt, axis=-1, keepdims=True) * theta_raw.astype(mx.float32)
+            next_phase = state.phase.astype(mx.float32) + phi
+            ph_r = mx.broadcast_to(next_phase[:, None, :], (batch, r, self.half_state))
+            b_tilde_r, c_tilde_r = _rot_neg_phase_pair(b_r, c_r, ph_r)
+            alpha = mx.exp(dt * -mx.exp(self.A_log.astype(mx.float32)))
+            gamma = lam * dt
+            beta = (1.0 - lam) * dt * alpha
+            prev_upd = mx.zeros(state.ssm_state.shape, dtype=mx.float32)
+            curr_upd = mx.zeros(state.ssm_state.shape, dtype=mx.float32)
+            for j in range(r):
+                prev_upd = prev_upd + prev_x_r[:, j, :, :, None] * prev_b_r[:, j, None, None, :]
+                curr_upd = curr_upd + x_r[:, j, :, :, None] * b_tilde_r[:, j, None, None, :]
+            next_ssm = (
+                alpha[:, :, None, None] * state.ssm_state.astype(mx.float32)
+                + beta[:, :, None, None] * prev_upd
+                + gamma[:, :, None, None] * curr_upd
+            )
+            y_tot = mx.zeros((batch, self.num_heads, self.head_dim), dtype=mx.float32)
+            for k in range(r):
+                yk = mx.sum(next_ssm * c_tilde_r[:, k, None, None, :], axis=-1)
+                y_tot = y_tot + yk * mo_w[None, k, :, :]
+            y_t = (y_tot + x_base * self.D.astype(mx.float32)[None, :, None]).reshape(batch, self.d_inner)
+            return y_t, z, MLXMamba3State(ssm_state=next_ssm, prev_x=x_base, prev_b=b_tilde_r, phase=next_phase)
         if self._use_metal(proj_t):
             y, *cache = mlx_kernels.mamba3_step(
                 proj_t[:, None], state.ssm_state, state.prev_x, state.prev_b,
@@ -530,6 +770,13 @@ class MLXTernaryMamba3Block(nn.Module):
             y_all, *caches = mlx_kernels.mamba3_extend_snapshots(
                 proj_all, state.ssm_state, state.prev_x, state.prev_b,
                 state.phase, *self._metal_params(),
+            )
+            y_all = y_all.astype(x_chunk.dtype)
+            snaps = [MLXMamba3State(*(v[t] for v in caches)) for t in range(steps)]
+        elif self._use_metal_mimo(proj_all):
+            y_all, *caches = mlx_kernels.mamba3_mimo_extend_snapshots(
+                proj_all, state.ssm_state, state.prev_x, state.prev_b,
+                state.phase, *self._metal_params(), self.mimo_x, self.mimo_o,
             )
             y_all = y_all.astype(x_chunk.dtype)
             snaps = [MLXMamba3State(*(v[t] for v in caches)) for t in range(steps)]

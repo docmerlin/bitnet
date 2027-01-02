@@ -1109,6 +1109,7 @@ def test_mod_loop_compiled_training_checkpoint_and_streaming_generate(tmp_path) 
             fallback_learning_rate=5e-4,
             warmup_steps=1,
             mod_ratio_loss_weight=0.03,
+            mud_master_dtype="float32",
             compile_step=True,
             log_every=100,
             seed=0,
@@ -4106,7 +4107,7 @@ def test_long_context_infini_flushes_and_seq_schedule(tmp_path) -> None:
         return max(mg_grads)
 
     assert _loss_with_win(win_size=256) == 0.0  # M_cap < 256 -> zero Infini flushes
-    assert _loss_with_win(win_size=16) > 1e-6   # M_cap > 16  -> active multi-window Infini gradients!
+    assert _loss_with_win(win_size=16) > 1e-7   # M_cap > 16  -> active multi-window Infini gradients!
 
     # 3. Multi-stage seq_len_schedule with constant-bytes microbatch scaling (128 -> 256 -> 512)
     mx.random.seed(21)

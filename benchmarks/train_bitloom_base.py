@@ -416,6 +416,11 @@ def main() -> None:
         default="elu",
         help="Infini-attention memory feature map (elu or favor)",
     )
+    parser.add_argument("--infini-decay", action=argparse.BooleanOptionalAction, default=False, help="Enable learned per-head Infini memory decay gamma_h across window flushes")
+    parser.add_argument("--attn-res-mode", type=str, choices=["kimi", "sandwich"], default="kimi", help="Core residual mode: kimi (Block AttnRes) or sandwich (standard residual)")
+    parser.add_argument("--mamba-mimo-rank", type=int, default=2, help="Mamba-3 MIMO rank (default: 2=rank-2 MIMO; 1=SISO, 4=rank-4 MIMO)")
+    parser.add_argument("--lr-schedule", type=str, choices=["cosine", "wsd"], default="cosine", help="Learning rate schedule: cosine or wsd (Warmup-Stable-Decay)")
+    parser.add_argument("--wsd-decay-ratio", type=float, default=0.15, help="Fraction of post-warmup steps spent in WSD linear cooldown (default: 0.15)")
     parser.add_argument("--long-context", action="store_true", help="Long-context preset: seq_len=16384 (or explicit --seq-len up to 128K+), path_window=128, power-of-2 schedule, outer+inner ckpt, constant 64KB/step")
     parser.add_argument("--eval-passkey", action=argparse.BooleanOptionalAction, default=None, help="Run cross-window passkey NLL recall probe at eval points (auto-on when seq_len >= 2048)")
     parser.add_argument("--stage-capacity-factors", type=float, nargs="+", default=None, help="Optional per-stage capacity multipliers (default: (1.20, 1.02, 1.02))")
@@ -570,6 +575,7 @@ def main() -> None:
             num_stages=3,
             d_main=args.d_main,
             mixer=args.mixer,
+            mamba_mimo_rank=int(args.mamba_mimo_rank),
             n_layers_main=args.n_layers_main,
             per_tensor_weight_scale=args.per_tensor_weight_scale,
             **cfg_overrides,
@@ -580,6 +586,8 @@ def main() -> None:
             path_window_size=path_window_size,
             infini_memory_expand=int(args.infini_memory_expand),
             infini_feature_map=str(args.infini_feature_map),
+            infini_decay=bool(args.infini_decay),
+            attn_res_mode=str(args.attn_res_mode),
             ffn_subln=args.ffn_subln,
             per_tensor_weight_scale=args.per_tensor_weight_scale,
             use_rfmoe=args.use_rfmoe,
@@ -655,6 +663,8 @@ def main() -> None:
         seq_len_schedule=seq_schedule,
         learning_rate=args.lr,
         fallback_learning_rate=args.fallback_lr,
+        lr_schedule=args.lr_schedule,
+        wsd_decay_ratio=float(args.wsd_decay_ratio),
         weight_decay=args.weight_decay,
         warmup_steps=args.warmup_steps,
         grad_clip=1.0,

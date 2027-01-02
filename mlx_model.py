@@ -186,6 +186,7 @@ class MLXBitNetConfig:
     infini_memory_expand: int = 0  # Infini key-feature width; 0 = head_dim. See config.py.
     infini_feature_map: str = "elu"  # "elu" (paper) or "favor" (exp kernel). See config.py.
     infini_delta_rule: bool = True
+    infini_decay: bool = False  # Learned per-head decay gamma_h across Infini window flushes.
     # Optional block-granular top-k retrieval branch (training only). See config.py.
     use_topk_blocks: bool = False
     topk_blocks: int = 4
@@ -1615,6 +1616,10 @@ class MLXPaTHAttention(nn.Module):
         # -2.0 (sigmoid ~0.12) so Infini memory starts as a small residual nudge
         # rather than a 50/50 blend with untrained memory on context-ramp transitions.
         self.memory_gate = mx.full((config.num_attention_heads,), -2.0)
+        if config.infini_decay:
+            # 3.0 (sigmoid ~0.953) so heads start near-lossless and specialize into
+            # fast-forgetting vs long-horizon memory heads across window flushes.
+            self.memory_decay = mx.full((config.num_attention_heads,), 3.0)
         if config.use_topk_blocks:
             # -2.0 (sigmoid ~0.12) so retrieval starts as a nudge the model can grow
             # into. The memory gate's 0.0 init puts half the output into an untrained
@@ -1738,6 +1743,10 @@ class MLXPaTHAttention(nn.Module):
             base_m = memory_m
             base_z = memory_z
             init_base = memory_initialized
+        if self.config.infini_decay:
+            decay = mx.sigmoid(self.memory_decay.astype(mx.float32))
+            base_m = base_m * decay[None, :, None, None]
+            base_z = base_z * decay[None, :, None]
         sk_raw = self._memory_features(keys.astype(mx.float32))
         sk = sk_raw
         if key_mask is not None:

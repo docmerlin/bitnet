@@ -51,6 +51,7 @@ class TernaryHNetConfig:
     mamba_expand: int = 2
     mamba_head_dim: int = 64
     mamba_chunk_size: int = 64
+    mamba_mimo_rank: int = 1
 
     # Stage attention settings (used when mixer == "transformer").
     stage_heads: tuple[int, ...] | None = None
@@ -183,6 +184,13 @@ class TernaryHNetConfig:
             raise ValueError("mamba_d_state and mamba_expand must be positive")
         if self.mamba_head_dim <= 0 or self.mamba_chunk_size <= 0:
             raise ValueError("mamba_head_dim and mamba_chunk_size must be positive")
+        if int(self.mamba_mimo_rank) < 1 or (int(self.mamba_mimo_rank) & (int(self.mamba_mimo_rank) - 1)) != 0:
+            raise ValueError(f"mamba_mimo_rank must be a positive power of 2, got {self.mamba_mimo_rank}")
+        object.__setattr__(self, "mamba_mimo_rank", int(self.mamba_mimo_rank))
+        if self.mamba_chunk_size % self.mamba_mimo_rank != 0:
+            raise ValueError(
+                f"mamba_chunk_size ({self.mamba_chunk_size}) must be divisible by mamba_mimo_rank ({self.mamba_mimo_rank})"
+            )
         if self.mixer == "mamba3":
             if self.mamba_d_state % 2 != 0:
                 raise ValueError(
