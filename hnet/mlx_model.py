@@ -269,6 +269,16 @@ class MLXHNetMainTransformer(nn.Module):
         )
 
 
+def _normalize_stage_checkpoint(mode: bool | str) -> str:
+    if mode is False or mode == "none":
+        return "none"
+    if mode is True or mode == "all":
+        return "all"
+    if mode == "stage0":
+        return "stage0"
+    raise ValueError(f"checkpoint_stages must be False/'none', 'stage0', or True/'all', got {mode!r}")
+
+
 class MLXHNetStage(nn.Module):
     """One recursive H-Net dynamic chunking stage (arXiv:2507.07955 Fig. 2)."""
 
@@ -278,7 +288,7 @@ class MLXHNetStage(nn.Module):
         *,
         stage_idx: int = 0,
         main_network: nn.Module | None = None,
-        checkpoint_stages: bool = False,
+        checkpoint_stages: bool | str = False,
     ) -> None:
         super().__init__()
         self.config = config
@@ -286,7 +296,9 @@ class MLXHNetStage(nn.Module):
         self.dim = config.stage_dims[stage_idx]
         self.inner_dim = config.stage_dims[stage_idx + 1]
         self.target_ratio = config.target_ratios[stage_idx]
-        self.checkpoint_stages = bool(checkpoint_stages)
+        stage_ckpt_mode = _normalize_stage_checkpoint(checkpoint_stages)
+        self.checkpoint_stages = stage_ckpt_mode
+        ckpt_this = stage_ckpt_mode == "all" or (stage_ckpt_mode == "stage0" and stage_idx == 0)
 
         num_heads = config.stage_heads[stage_idx]
         self.encoder = _MLXIsotropicStack(
@@ -294,7 +306,7 @@ class MLXHNetStage(nn.Module):
             config.encoder_layers[stage_idx],
             num_heads=num_heads,
             config=config,
-            checkpoint_blocks=self.checkpoint_stages,
+            checkpoint_blocks=ckpt_this,
         )
         self.router = MLXRoutingModule(
             self.dim,
@@ -335,7 +347,7 @@ class MLXHNetStage(nn.Module):
             config.decoder_layers[stage_idx],
             num_heads=num_heads,
             config=config,
-            checkpoint_blocks=self.checkpoint_stages,
+            checkpoint_blocks=ckpt_this,
         )
         self._compiled_decode = False
         self._compiled_enc_route = None
@@ -1082,11 +1094,11 @@ class MLXTernaryHNetModel(nn.Module):
         config: TernaryHNetConfig,
         *,
         main_network: nn.Module | None = None,
-        checkpoint_stages: bool = False,
+        checkpoint_stages: bool | str = False,
     ) -> None:
         super().__init__()
         self.config = config
-        self.checkpoint_stages = bool(checkpoint_stages)
+        self.checkpoint_stages = _normalize_stage_checkpoint(checkpoint_stages)
         self.byte_embeddings = nn.Embedding(config.vocab_size, config.byte_dim)
         self.byte_ngrams = (
             MLXByteNgramEmbedding(
@@ -1138,15 +1150,16 @@ class MLXTernaryHNetModel(nn.Module):
         self._compiled_decode = False
         self._weights_pinned = False
 
-    def set_checkpoint_stages(self, enabled: bool) -> None:
-        """Enable or disable activation checkpointing across all outer H-Net stages."""
-        flag = bool(enabled)
-        self.checkpoint_stages = flag
+    def set_checkpoint_stages(self, mode: bool | str) -> None:
+        """Set outer H-Net stage activation checkpointing ('none'/False, 'stage0', or 'all'/True)."""
+        resolved = _normalize_stage_checkpoint(mode)
+        self.checkpoint_stages = resolved
         node = self.backbone
         while isinstance(node, MLXHNetStage):
-            node.checkpoint_stages = flag
-            node.encoder.checkpoint_blocks = flag
-            node.decoder.checkpoint_blocks = flag
+            ckpt_this = resolved == "all" or (resolved == "stage0" and node.stage_idx == 0)
+            node.checkpoint_stages = resolved
+            node.encoder.checkpoint_blocks = ckpt_this
+            node.decoder.checkpoint_blocks = ckpt_this
             node = node.main_network
 
     def enable_compiled_decode(self) -> None:

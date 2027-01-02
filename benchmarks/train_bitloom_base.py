@@ -42,6 +42,7 @@ from hnet.mlx_main import bitloom_config, build_bitloom, main_config_for
 from hnet.mlx_train import (
     HNetTrainingConfig,
     MLXHNetTrainer,
+    auto_checkpoint_policy,
     build_seq_len_schedule,
     default_long_context_schedule,
     load_hnet_model,
@@ -397,9 +398,10 @@ def main() -> None:
     )
     parser.add_argument(
         "--checkpoint-stages",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="Activation-checkpoint outer H-Net Mamba-3 stage blocks (auto-on when seq_len >= 16384)",
+        type=str,
+        choices=["auto", "none", "stage0", "all"],
+        default="auto",
+        help="Outer H-Net stage checkpointing: auto (memory-budget based, off when RAM fits), none, stage0, or all",
     )
     parser.add_argument(
         "--infini-memory-expand",
@@ -478,18 +480,10 @@ def main() -> None:
     )
     ckpt_mode: bool | str = (
         False
-        if args.bitnet_checkpoint == "none"
-        else (
-            args.bitnet_checkpoint
-            if args.bitnet_checkpoint is not None
-            else ("every2" if (args.long_context and args.seq_len >= 32768) else ("attn" if args.long_context else False))
-        )
+        if args.bitnet_checkpoint in (None, "none")
+        else args.bitnet_checkpoint
     )
-    ckpt_stages = (
-        bool(args.checkpoint_stages)
-        if args.checkpoint_stages is not None
-        else (args.seq_len >= 16384)
-    )
+    ckpt_stages = "none" if args.checkpoint_stages == "auto" else args.checkpoint_stages
     eval_passkey = bool(args.eval_passkey) if args.eval_passkey is not None else (args.seq_len >= 2048)
     seq_schedule = (
         build_seq_len_schedule(args.seq_len_schedule)
@@ -622,6 +616,22 @@ def main() -> None:
             mx.eval(model.parameters())
 
     n_params = _count_params(model)
+    auto_stage, auto_core, est_gib, budget_gib = auto_checkpoint_policy(
+        cfg,
+        batch_size=args.batch_size,
+        seq_len=args.seq_len,
+        num_params=n_params,
+        num_loops=args.num_loops,
+        mod_loop_capacity=mod_loop_cap,
+    )
+    eff_stage_ckpt = auto_stage if args.checkpoint_stages == "auto" else args.checkpoint_stages
+    eff_core_ckpt: bool | str = (
+        auto_core
+        if args.bitnet_checkpoint is None
+        else (False if args.bitnet_checkpoint == "none" else args.bitnet_checkpoint)
+    )
+    model.set_checkpoint_stages(eff_stage_ckpt)
+    model.inner_main_network.checkpoint_activations = eff_core_ckpt
     if args.distill_shard:
         from hnet.distill import DistillByteCorpus
 
@@ -690,6 +700,7 @@ def main() -> None:
         f"=== BitLoom-3S-{args.n_layers_main}L Base Training ===\n"
         f"params={n_params/1e6:.2f}M | stages={cfg.stage_dims} | ratios={cfg.target_ratios} | "
         f"B={args.batch_size}x{args.grad_accumulation_steps}x{args.seq_len} ({bytes_per_step} B/step) | "
+        f"ckpt=stages:{eff_stage_ckpt}/core:{eff_core_ckpt or 'none'} (est {est_gib:.1f}/{budget_gib:.1f} GiB) | "
         f"steps={args.steps} ({mb_target:.2f} MB) | "
         f"lr={args.lr} fallback_lr={args.fallback_lr} warmup={args.warmup_steps}",
         flush=True,

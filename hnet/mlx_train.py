@@ -220,6 +220,72 @@ def default_long_context_schedule(seq_len: int) -> tuple[tuple[float, int], ...]
     return build_seq_len_schedule(stages)
 
 
+def auto_checkpoint_policy(
+    hnet_cfg: TernaryHNetConfig,
+    *,
+    batch_size: int,
+    seq_len: int,
+    num_params: int | None = None,
+    num_loops: int = 1,
+    mod_loop_capacity: float | None = None,
+    budget_gib: float | None = None,
+) -> tuple[str, bool | str, float, float]:
+    """Select minimal activation checkpointing from the hardware GPU working-set budget.
+
+    Returns ``(stage_ckpt, core_ckpt, est_peak_gib, budget_gib)`` where
+    ``stage_ckpt`` is ``'none' | 'stage0' | 'all'`` and ``core_ckpt`` is
+    ``False | 'every2'``.
+
+    Calibrated on M1 Max (32 GiB, 24.96 GiB working-set limit) across 65M-600M
+    and 16K-128K contexts:
+    - ``< 62%`` budget: zero checkpointing (``+14-23%`` faster, e.g. 65M@64K = 63.5 KB/s)
+    - ``62-80%`` budget: ``('stage0', 'every2')`` (~35% RAM cut for ~5-6% speed cost)
+    - ``>= 80%`` budget: ``('all', 'every2')`` (avoids 4.2x macOS GPU paging cliff)
+    """
+    if budget_gib is None:
+        try:
+            info = mx.device_info()
+            ws = int(info.get("max_recommended_working_set_size") or 0)
+            mem = int(info.get("memory_size") or 0)
+            budget_bytes = ws if ws > 0 else int(mem * 0.75)
+            budget_gib = max(budget_bytes / (1024**3), 4.0)
+        except Exception:
+            budget_gib = 24.0
+
+    outer_ch_per_byte = 0.0
+    comp = 1.0
+    for s in range(hnet_cfg.num_stages):
+        n_stage_layers = int(hnet_cfg.encoder_layers[s]) + int(hnet_cfg.decoder_layers[s])
+        outer_ch_per_byte += (n_stage_layers * int(hnet_cfg.stage_dims[s])) / comp
+        comp *= float(hnet_cfg.target_ratios[s])
+
+    eff_loops = 1.0
+    if num_loops > 1:
+        cap = 1.0 if mod_loop_capacity is None else float(mod_loop_capacity)
+        eff_loops = 1.0 + (int(num_loops) - 1) * max(cap, 0.25)
+    core_ch_per_byte = (int(hnet_cfg.n_layers_main) * eff_loops * int(hnet_cfg.main_dim)) / comp
+
+    if num_params is None:
+        d_m = int(hnet_cfg.main_dim)
+        est_params = int(hnet_cfg.n_layers_main) * 14 * d_m * d_m
+    else:
+        est_params = int(num_params)
+    static_gib = (est_params * 11.5) / (1024**3) + 0.25
+    act_gib = (
+        int(batch_size)
+        * int(seq_len)
+        * (72.0 * outer_ch_per_byte + 285.0 * core_ch_per_byte)
+    ) / (1024**3)
+    est_gib = static_gib + act_gib
+    frac = est_gib / max(budget_gib, 1e-6)
+
+    if frac < 0.62:
+        return "none", False, est_gib, budget_gib
+    if frac < 0.80:
+        return "stage0", "every2", est_gib, budget_gib
+    return "all", "every2", est_gib, budget_gib
+
+
 def learning_rate_at(step: int, config: HNetTrainingConfig) -> float:
     """Linear warmup into cosine decay."""
     if step < config.warmup_steps:
@@ -311,8 +377,9 @@ class MLXHNetTrainer:
             else None
         )
         ckpt_val = getattr(inner_main, "checkpoint_activations", False)
-        has_ckpt = (bool(ckpt_val) and ckpt_val != "none") or bool(
-            getattr(self.model, "checkpoint_stages", False)
+        stage_ckpt_val = getattr(self.model, "checkpoint_stages", False)
+        has_ckpt = (bool(ckpt_val) and ckpt_val != "none") or (
+            bool(stage_ckpt_val) and stage_ckpt_val != "none"
         )
         use_step_ste = (
             bool(self.config.step_ste_weight_cache)
@@ -1544,9 +1611,10 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--bitnet-checkpoint-recurrent", action="store_true")
     parser.add_argument(
         "--checkpoint-stages",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="Activation-checkpoint outer H-Net Mamba-3 stage blocks (auto-on for seq_len >= 16384)",
+        type=str,
+        choices=["auto", "none", "stage0", "all"],
+        default="auto",
+        help="Outer H-Net stage checkpointing: auto (memory-budget based, off when RAM fits), none, stage0, or all",
     )
     parser.add_argument(
         "--infini-memory-expand",
@@ -1806,13 +1874,13 @@ def main() -> None:
             ffn_subln=bitloom_opts["ffn_subln"],
             per_tensor_weight_scale=args.per_tensor_weight_scale,
         )
-        ckpt_mode = (
-            args.bitnet_checkpoint
-            if args.bitnet_checkpoint is not None
+        ckpt_mode: bool | str = (
+            False
+            if args.bitnet_checkpoint == "none"
             else (
-                "every2"
-                if (args.long_context and seq_len >= 32768)
-                else ("attn" if args.long_context else ("recurrent" if args.bitnet_checkpoint_recurrent else False))
+                args.bitnet_checkpoint
+                if args.bitnet_checkpoint is not None
+                else ("recurrent" if args.bitnet_checkpoint_recurrent else False)
             )
         )
         main_network = MLXBitNetMainNetwork(
@@ -1830,12 +1898,25 @@ def main() -> None:
             mod_loop_threshold=args.mod_loop_threshold,
             hidden_loop_gate=bitloom_opts["hidden_loop_gate"],
         )
-    ckpt_stages = (
-        bool(args.checkpoint_stages)
-        if args.checkpoint_stages is not None
-        else (seq_len >= 16384)
+    init_stage_ckpt = "none" if args.checkpoint_stages == "auto" else args.checkpoint_stages
+    model = MLXTernaryHNetModel(cfg, main_network=main_network, checkpoint_stages=init_stage_ckpt)
+    n_params = int(sum(v.size for _, v in tree_flatten(model.trainable_parameters())))
+    auto_stage, auto_core, _, _ = auto_checkpoint_policy(
+        cfg,
+        batch_size=args.batch_size,
+        seq_len=seq_len,
+        num_params=n_params,
+        num_loops=bitloom_opts["bitnet_loops"],
+        mod_loop_capacity=bitloom_opts["mod_loop_capacity"],
     )
-    model = MLXTernaryHNetModel(cfg, main_network=main_network, checkpoint_stages=ckpt_stages)
+    if args.checkpoint_stages == "auto":
+        model.set_checkpoint_stages(auto_stage)
+    if (
+        args.main_backend == "bitnet"
+        and args.bitnet_checkpoint is None
+        and not args.bitnet_checkpoint_recurrent
+    ):
+        model.inner_main_network.checkpoint_activations = auto_core
     if args.init_from:
         load_hnet_weights_into(model, args.init_from, dtype=dtype)
     else:

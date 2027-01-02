@@ -4170,7 +4170,12 @@ def test_ultra_long_context_stage_checkpoint_and_doc_sep(tmp_path) -> None:
     from mlx.utils import tree_flatten
 
     from hnet.data import ByteCorpus, write_byte_corpus
-    from hnet.mlx_train import HNetTrainingConfig, MLXHNetTrainer, default_long_context_schedule
+    from hnet.mlx_train import (
+        HNetTrainingConfig,
+        MLXHNetTrainer,
+        auto_checkpoint_policy,
+        default_long_context_schedule,
+    )
 
     # 1. memory_gate initializes to -2.0 (sigmoid ~0.1192) to avoid ramp shock
     mx.random.seed(5)
@@ -4234,13 +4239,31 @@ def test_ultra_long_context_stage_checkpoint_and_doc_sep(tmp_path) -> None:
     )
     assert max_gdiff < 1e-4
 
-    # set_checkpoint_stages toggles all outer stages cleanly
+    # set_checkpoint_stages toggles 'none' / 'stage0' / 'all' cleanly
     ckpt_m.set_checkpoint_stages(False)
-    assert ckpt_m.checkpoint_stages is False
+    assert ckpt_m.checkpoint_stages == "none"
     assert ckpt_m.backbone.encoder.checkpoint_blocks is False
     assert ckpt_m.backbone.main_network.decoder.checkpoint_blocks is False
+    ckpt_m.set_checkpoint_stages("stage0")
+    assert ckpt_m.checkpoint_stages == "stage0"
+    assert ckpt_m.backbone.encoder.checkpoint_blocks is True
+    assert ckpt_m.backbone.decoder.checkpoint_blocks is True
+    assert ckpt_m.backbone.main_network.encoder.checkpoint_blocks is False
+    assert ckpt_m.backbone.main_network.decoder.checkpoint_blocks is False
     ckpt_m.set_checkpoint_stages(True)
+    assert ckpt_m.checkpoint_stages == "all"
     assert ckpt_m.backbone.main_network.encoder.checkpoint_blocks is True
+
+    # Hardware-aware auto_checkpoint_policy: zero checkpointing when RAM fits, surgical above 62%/80%
+    c65 = bitloom_config(num_stages=3, d_main=512, n_layers_main=6)
+    c600 = bitloom_config(num_stages=3, d_main=1024, n_layers_main=12)
+    assert auto_checkpoint_policy(c65, batch_size=1, seq_len=65536, num_params=64_600_000, budget_gib=24.96)[:2] == ("none", False)
+    assert auto_checkpoint_policy(c65, batch_size=1, seq_len=131072, num_params=64_600_000, budget_gib=24.96)[:2] == ("all", "every2")
+    assert auto_checkpoint_policy(c600, batch_size=1, seq_len=16384, num_params=492_000_000, budget_gib=24.96)[:2] == ("none", False)
+    assert auto_checkpoint_policy(c600, batch_size=1, seq_len=32768, num_params=492_000_000, budget_gib=24.96)[:2] == ("stage0", "every2")
+    assert auto_checkpoint_policy(c600, batch_size=1, seq_len=65536, num_params=492_000_000, budget_gib=24.96)[:2] == ("all", "every2")
+    # 256 GiB M5 Ultra (~192 GiB GPU budget): 600M @ 64K stays completely uncheckpointed!
+    assert auto_checkpoint_policy(c600, batch_size=1, seq_len=65536, num_params=492_000_000, budget_gib=192.0)[:2] == ("none", False)
 
     # 3. ByteCorpus(doc_sep=b"\x00") drops short docs and never crosses NUL boundaries
     doc_short = b"short"

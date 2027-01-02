@@ -776,7 +776,7 @@ def build_bitloom(
     num_stages: int = 3,
     backbone: MLXBitNet | None = None,
     checkpoint_activations: bool | str = False,
-    checkpoint_stages: bool = False,
+    checkpoint_stages: bool | str = False,
     recurrent_quantized_matmul: bool = False,
     span_conditioning: bool = True,
     adaptive_looping: bool = True,
