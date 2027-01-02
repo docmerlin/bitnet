@@ -38,7 +38,7 @@ from benchmarks.long_horizon_2v3 import (
     evaluate_passkey_recall,
 )
 from benchmarks.train_multidomain_curve import DualCanvas, _draw_panel, _ema, _load_val_slices
-from hnet.mlx_main import bitloom_config, build_bitloom, main_config_for
+from hnet.mlx_main import bitloom_config, bitloom_rfmoe_config, build_bitloom, main_config_for
 from hnet.mlx_train import (
     HNetTrainingConfig,
     MLXHNetTrainer,
@@ -451,10 +451,12 @@ def main() -> None:
     parser.add_argument("--clion-sparse-embeddings", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--clion-interval", type=int, default=1)
     parser.add_argument("--use-rfmoe", action="store_true")
-    parser.add_argument("--rfmoe-num-experts", type=int, default=8)
-    parser.add_argument("--rfmoe-expert-dim", type=int, default=512)
-    parser.add_argument("--rfmoe-rank", type=int, default=32)
-    parser.add_argument("--rfmoe-density-target", type=float, default=0.25)
+    parser.add_argument("--rfmoe-num-experts", type=int, default=None, help="RFMoE experts (default: scale-matched via bitloom_rfmoe_config: 12 for <2048, 40 for >=2048)")
+    parser.add_argument("--rfmoe-expert-dim", type=int, default=None, help="RFMoE expert width (default: scale-matched via bitloom_rfmoe_config)")
+    parser.add_argument("--rfmoe-rank", type=int, default=None, help="RFMoE score/gate rank (default: scale-matched via bitloom_rfmoe_config)")
+    parser.add_argument("--rfmoe-latent-dim", type=int, default=None, help="Latent-RFMoE bottleneck width (default: None for d_main<2048, d_main//4 for >=2048; pass 0 to disable)")
+    parser.add_argument("--rfmoe-shared-expert-dim", type=int, default=None, help="Full-width SwiGLU shared expert width (default: 0 for d_main<2048, d_main//4 for >=2048)")
+    parser.add_argument("--rfmoe-density-target", type=float, default=None, help="RFMoE density target (default: 0.25 for <2048, 0.20 for >=2048 Latent-RFMoE)")
     parser.add_argument("--rfmoe-bias-lr", type=float, default=0.05)
     parser.add_argument("--rfmoe-use-zipf-bias", action="store_true", default=True)
     parser.add_argument("--no-rfmoe-use-zipf-bias", action="store_false", dest="rfmoe_use_zipf_bias")
@@ -592,11 +594,40 @@ def main() -> None:
             per_tensor_weight_scale=args.per_tensor_weight_scale,
             use_rfmoe=args.use_rfmoe,
         )
+        rf_defaults = bitloom_rfmoe_config(args.d_main)
+        rfmoe_density_target = (
+            float(args.rfmoe_density_target)
+            if args.rfmoe_density_target is not None
+            else float(rf_defaults["rfmoe_density_target"])
+        )
         if args.use_rfmoe:
+            lat_dim = (
+                (int(args.rfmoe_latent_dim) or None)
+                if args.rfmoe_latent_dim is not None
+                else rf_defaults["rfmoe_latent_dim"]
+            )
             main_kwargs.update(
-                rfmoe_num_experts=args.rfmoe_num_experts,
-                rfmoe_expert_dim=args.rfmoe_expert_dim,
-                rfmoe_rank=args.rfmoe_rank,
+                rfmoe_num_experts=(
+                    int(args.rfmoe_num_experts)
+                    if args.rfmoe_num_experts is not None
+                    else int(rf_defaults["rfmoe_num_experts"])
+                ),
+                rfmoe_expert_dim=(
+                    int(args.rfmoe_expert_dim)
+                    if args.rfmoe_expert_dim is not None
+                    else int(rf_defaults["rfmoe_expert_dim"])
+                ),
+                rfmoe_rank=(
+                    int(args.rfmoe_rank)
+                    if args.rfmoe_rank is not None
+                    else int(rf_defaults["rfmoe_rank"])
+                ),
+                rfmoe_latent_dim=lat_dim,
+                rfmoe_shared_expert_dim=(
+                    int(args.rfmoe_shared_expert_dim)
+                    if args.rfmoe_shared_expert_dim is not None
+                    else int(rf_defaults["rfmoe_shared_expert_dim"])
+                ),
                 rfmoe_theta=0.01,
                 rfmoe_backend="metal",
                 rfmoe_norm_scores=True,
@@ -682,7 +713,11 @@ def main() -> None:
         mod_ratio_loss_weight=mod_ratio_loss_weight,
         loop_gate_coef=loop_gate_coef,
         mtp_loss_coef=args.mtp_loss_coef,
-        rfmoe_density_target=args.rfmoe_density_target,
+        rfmoe_density_target=(
+            float(args.rfmoe_density_target)
+            if args.rfmoe_density_target is not None
+            else float(bitloom_rfmoe_config(cfg.main_dim)["rfmoe_density_target"])
+        ),
         rfmoe_bias_controller=True,
         rfmoe_bias_lr=args.rfmoe_bias_lr,
         rfmoe_use_zipf_bias=args.rfmoe_use_zipf_bias,

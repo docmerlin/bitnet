@@ -4538,6 +4538,122 @@ def test_fused_ngram_and_mamba3_pre_ssd_prep_parity() -> None:
             assert err < 2e-3, f"grad[{idx_g}] mismatch (mask={use_mask}): {err}"
 
 
+def test_latent_rfmoe_parity_cold_append_checkpoint_and_scaling_rule(tmp_path) -> None:
+    """Latent-RFMoE + shared expert matches host/packed/M1, supports latent cold append, & scales at >=2048."""
+    import mlx.nn as nn
+    from hnet.mlx_main import bitloom_rfmoe_config
+    from mlx_model import MLXRFMoE
+
+    # 1. Scale-aware rule: full-width <2048, 4x Latent-RFMoE >=2048
+    small = bitloom_rfmoe_config(512)
+    mid = bitloom_rfmoe_config(1024)
+    large = bitloom_rfmoe_config(2048)
+    xlarge = bitloom_rfmoe_config(4096)
+    assert small["rfmoe_latent_dim"] is None and small["rfmoe_num_experts"] == 12
+    assert mid["rfmoe_latent_dim"] is None and mid["rfmoe_num_experts"] == 12
+    assert large["rfmoe_latent_dim"] == 512 and large["rfmoe_shared_expert_dim"] == 512 and large["rfmoe_num_experts"] == 40
+    assert xlarge["rfmoe_latent_dim"] == 1024 and xlarge["rfmoe_shared_expert_dim"] == 1024 and xlarge["rfmoe_num_experts"] == 40
+
+    # 2. Metal packed vs host vs M=1 fused decode parity + gradients + Phase-4 latent cold append
+    mx.random.seed(31)
+    cfg = MLXBitNetConfig(
+        hidden_size=128,
+        num_attention_heads=4,
+        intermediate_size=256,
+        vocab_size=64,
+        num_prelude_layers=1,
+        num_recurrent_layers=1,
+        num_coda_layers=1,
+        num_loops=1,
+        block_size=1,
+        path_window_size=32,
+        use_engram=False,
+        use_rfmoe=True,
+        rfmoe_num_experts=8,
+        rfmoe_expert_dim=64,
+        rfmoe_rank=32,
+        rfmoe_latent_dim=64,
+        rfmoe_shared_expert_dim=64,
+        rfmoe_backend="metal",
+        rfmoe_norm_scores=True,
+    )
+    moe = MLXRFMoE(cfg)
+    moe.set_dtype(mx.bfloat16)
+    mx.eval(moe.parameters())
+
+    x = (mx.random.normal((2, 80, 128)) * 0.5).astype(mx.bfloat16)
+    _, grads = nn.value_and_grad(moe, lambda m, inp: mx.mean(m(inp).astype(mx.float32) ** 2))(moe, x)
+    mx.eval(grads)
+    gflat = dict(tree_flatten(grads))
+    for k in ("latent_down.weight", "latent_up.weight", "shared_up.weight", "shared_down.weight", "bank.a_gate", "bank.w_up", "bank.w_down"):
+        assert float(mx.max(mx.abs(gflat[k])).item()) > 0.0, f"zero grad on {k}"
+
+    moe.eval()
+    y_metal = moe(x)
+    moe.backend = "host"
+    y_host = moe(x)
+    moe.backend = "metal"
+    mx.eval(y_metal, y_host)
+    assert float(mx.max(mx.abs(y_metal.astype(mx.float32) - y_host.astype(mx.float32))).item()) < 5e-2
+
+    x1 = x[:1, :1]
+    moe.backend = "host"
+    y1_host = moe(x1)
+    moe.backend = "metal"
+    moe.pin_stacked_weights(mx.bfloat16, prefer_packed=False)
+    y1_m1 = moe(x1)
+    mx.eval(y1_host, y1_m1)
+    assert float(mx.max(mx.abs(y1_host.astype(mx.float32) - y1_m1.astype(mx.float32))).item()) < 5e-2
+    moe.clear_pinned_stacked_weights()
+
+    cold = moe.add_expert(bias=0.01)
+    assert cold.w_up.weight.shape == (64, 64)
+    assert cold.w_down.weight.shape == (64, 64)
+    mx.eval(moe(x1))
+
+    # 3. Full BitLoom checkpoint save/load round-trip
+    hcfg = bitloom_config(
+        num_stages=3,
+        d_main=128,
+        n_layers_main=4,
+        mtp_depth=4,
+        mamba_d_state=16,
+        mamba_head_dim=32,
+        mamba_chunk_size=16,
+    )
+    mcfg = main_config_for(
+        hcfg,
+        num_loops=2,
+        path_window_size=32,
+        use_rfmoe=True,
+        rfmoe_num_experts=12,
+        rfmoe_expert_dim=64,
+        rfmoe_rank=32,
+        rfmoe_latent_dim=64,
+        rfmoe_shared_expert_dim=64,
+        rfmoe_backend="metal",
+    )
+    model = build_bitloom(hcfg, mcfg, mod_loop_capacity=0.5, hidden_loop_gate=True)
+    model.set_dtype(mx.bfloat16)
+    mx.eval(model.parameters())
+    cp = write_byte_corpus(tmp_path / "latent.bin", b"latent rfmoe bitloom checkpoint test\n" * 64)
+    tr = MLXHNetTrainer(
+        model,
+        ByteCorpus(cp, seq_len=64, offset=hcfg.offset),
+        HNetTrainingConfig(steps=2, batch_size=2, compile_step=True, log_every=100),
+    )
+    tr.train(log_fn=lambda *_: None)
+    cdir = tr.save(tmp_path / "ckpt")
+    reloaded = load_hnet_model(cdir, dtype=mx.bfloat16)
+    assert reloaded.inner_main_network.main_config.rfmoe_latent_dim == 64
+    assert reloaded.inner_main_network.main_config.rfmoe_shared_expert_dim == 64
+    toks = _tokens(1, 32, seed=9)
+    o1, o2 = model(toks).logits, reloaded(toks).logits
+    mx.eval(o1, o2)
+    assert float(mx.max(mx.abs(o1 - o2)).item()) == 0.0
+
+
+
 
 
 

@@ -222,6 +222,12 @@ class MLXBitNetConfig:
     rfmoe_theta: float = 0.01
     rfmoe_backend: str = "auto"
     rfmoe_norm_scores: bool = False
+    # Latent-RFMoE (NVIDIA LatentMoE arXiv:2601.18089 + RFMoE):
+    # Project hidden -> rfmoe_latent_dim before routed experts, then project back.
+    # None or 0 disables latent projection (full-width experts).
+    rfmoe_latent_dim: int | None = None
+    # Optional full-width ternary SwiGLU shared expert in parallel with routed experts (0 disables).
+    rfmoe_shared_expert_dim: int = 0
     mtp_depth: int = 0
     # Residual path: "kimi" = Block AttnRes (arXiv:2603.15031); "sandwich" = legacy scale residual.
     attn_res_mode: str = "kimi"
@@ -268,6 +274,14 @@ class MLXBitNetConfig:
             raise ValueError("invalid Engram table or N-gram size")
         if self.rfmoe_num_experts < 1:
             raise ValueError("rfmoe_num_experts must be positive")
+        if self.rfmoe_latent_dim is not None:
+            ld = int(self.rfmoe_latent_dim)
+            if ld < 0:
+                raise ValueError("rfmoe_latent_dim must be non-negative or None")
+            object.__setattr__(self, "rfmoe_latent_dim", None if ld == 0 else ld)
+        if int(self.rfmoe_shared_expert_dim) < 0:
+            raise ValueError("rfmoe_shared_expert_dim must be non-negative")
+        object.__setattr__(self, "rfmoe_shared_expert_dim", int(self.rfmoe_shared_expert_dim))
         if self.rfmoe_backend not in {"auto", "metal", "hybrid", "host"}:
             raise ValueError("rfmoe_backend must be auto, metal, hybrid, or host")
         if not 0.0 <= float(self.engram_param_fraction) <= 1.0:
@@ -942,14 +956,22 @@ def _identity_mid_weight(layer: MLXHBitLinear) -> mx.array:
 
 
 class MLXRFMoEExpert(nn.Module):
-    def __init__(self, config: MLXBitNetConfig, expert_dim: int, rank: int):
+    def __init__(
+        self,
+        config: MLXBitNetConfig,
+        expert_dim: int,
+        rank: int,
+        *,
+        hidden_size: int | None = None,
+        down_scale: float = 0.01,
+    ):
         super().__init__()
-        hidden = config.hidden_size
+        hidden = int(config.hidden_size if hidden_size is None else hidden_size)
         self.a_gate = MLXHBitLinear(hidden, rank, config)
         self.b_gate = MLXHBitLinear(rank, expert_dim, config)
         self.w_up = MLXHBitLinear(hidden, expert_dim, config)
         self.w_down = MLXHBitLinear(expert_dim, hidden, config)
-        self.w_down.weight = self.w_down.weight * 0.01
+        self.w_down.weight = self.w_down.weight * float(down_scale)
         self.bias = mx.array([1e-6])
 
     def __call__(self, x: mx.array):
@@ -968,11 +990,20 @@ class MLXRFMoEBank(nn.Module):
     computing paper-faithful ``W_down(sigmoid(z B_gate) * (x W_up))``.
     """
 
-    def __init__(self, config: MLXBitNetConfig, num_experts: int, expert_dim: int, rank: int):
+    def __init__(
+        self,
+        config: MLXBitNetConfig,
+        num_experts: int,
+        expert_dim: int,
+        rank: int,
+        *,
+        hidden_size: int | None = None,
+        down_scale: float = 0.01,
+    ):
         super().__init__()
         self._config = config
         self.num_experts = int(num_experts)
-        self.hidden_size = int(config.hidden_size)
+        self.hidden_size = int(config.hidden_size if hidden_size is None else hidden_size)
         self.expert_dim = int(expert_dim)
         self.rank = int(rank)
 
@@ -988,7 +1019,7 @@ class MLXRFMoEBank(nn.Module):
         self.a_gate = _u(self.rank, self.hidden_size)
         self.b_gate = _u(self.expert_dim, self.rank)
         self.w_up = _u(self.expert_dim, self.hidden_size)
-        self.w_down = _u(self.hidden_size, self.expert_dim, scale=0.01)
+        self.w_down = _u(self.hidden_size, self.expert_dim, scale=float(down_scale))
         self.bias = mx.full((self.num_experts,), 1e-6, dtype=mx.float32)
 
     def uses_hadamard(self, in_dim: int) -> bool:
@@ -1052,7 +1083,35 @@ class MLXRFMoE(nn.Module):
             if config.rfmoe_backend == "auto"
             else config.rfmoe_backend
         )
-        self.bank = MLXRFMoEBank(config, config.rfmoe_num_experts, expert_dim, rank)
+        latent_dim = int(config.rfmoe_latent_dim) if config.rfmoe_latent_dim else 0
+        if latent_dim > 0 and latent_dim != config.hidden_size:
+            self._latent_dim = latent_dim
+            self.latent_down = MLXHBitLinear(config.hidden_size, latent_dim, config)
+            self.latent_up = MLXHBitLinear(latent_dim, config.hidden_size, config)
+            self.latent_up.weight = self.latent_up.weight * 0.1
+            self._bank_down_scale = 0.1
+        else:
+            self._latent_dim = None
+            self.latent_down = None
+            self.latent_up = None
+            self._bank_down_scale = 0.01
+        shared_dim = int(config.rfmoe_shared_expert_dim)
+        if shared_dim > 0:
+            self.shared_up = MLXHBitLinear(config.hidden_size, shared_dim * 2, config)
+            self.shared_down = MLXHBitLinear(shared_dim, config.hidden_size, config)
+            self.shared_down.weight = self.shared_down.weight * 0.01
+        else:
+            self.shared_up = None
+            self.shared_down = None
+        expert_hidden = self._latent_dim or config.hidden_size
+        self.bank = MLXRFMoEBank(
+            config,
+            config.rfmoe_num_experts,
+            expert_dim,
+            rank,
+            hidden_size=expert_hidden,
+            down_scale=self._bank_down_scale,
+        )
         self.cold_experts: list[MLXRFMoEExpert] = []
         self.usage_ema = mx.full((config.rfmoe_num_experts,), 1.0 / config.rfmoe_num_experts)
         self.last_usage = mx.zeros((config.rfmoe_num_experts,))
@@ -1134,7 +1193,13 @@ class MLXRFMoE(nn.Module):
     def add_expert(self, bias: float = 10.0) -> MLXRFMoEExpert:
         """Append a cold expert while keeping the stacked base bank natively freezable."""
         ref_dtype = self.bank.w_up.dtype
-        expert = MLXRFMoEExpert(self._config, self._expert_dim, self._rank)
+        expert = MLXRFMoEExpert(
+            self._config,
+            self._expert_dim,
+            self._rank,
+            hidden_size=self.bank.hidden_size,
+            down_scale=self._bank_down_scale,
+        )
         if ref_dtype != expert.w_up.weight.dtype:
             expert.set_dtype(ref_dtype)
         expert.bias = mx.array([float(bias)], dtype=mx.float32)
@@ -1364,7 +1429,7 @@ class MLXRFMoE(nn.Module):
         self.clear_pinned_stacked_weights()
         if not mx.metal.is_available():
             return []
-        hidden = self._config.hidden_size
+        hidden = self.bank.hidden_size
         if max(hidden, self._expert_dim, self._rank) > M1_PREP_MAX_DIM:
             return []
         weights = self._stacked_weights()
@@ -1438,7 +1503,7 @@ class MLXRFMoE(nn.Module):
             biases,
             float(self.theta),
             num_experts=self.num_experts,
-            hidden_dim=self._config.hidden_size,
+            hidden_dim=self.bank.hidden_size,
             expert_dim=self._expert_dim,
             rank=self._rank,
             packed=packed,
@@ -1452,20 +1517,34 @@ class MLXRFMoE(nn.Module):
         )
         return out.reshape(x.shape), gate_stack, hard_density, raw_score
 
+    def _shared_expert_forward(self, x: mx.array) -> mx.array:
+        if self.shared_up.can_fuse_decode(x) and self.shared_down.can_fuse_decode(x):
+            h = self.shared_up.fused_decode(x, epilogue="swiglu")
+            return self.shared_down.fused_decode(h)
+        gate, val = mx.split(self.shared_up(x), 2, axis=-1)
+        return self.shared_down(nn.silu(gate) * val)
+
     def forward_arrays(self, x: mx.array):
-        if self._can_fused_m1(x):
+        u = self.latent_down(x) if self.latent_down is not None else x
+        if self._can_fused_m1(u):
             cache = _effective_weight_cache.get()
             if not _in_compiled_decode.get() and cache is not None:
-                key = (("rfmoe_m1_fused", id(self), self._pin_generation, float(self.theta), self._bias_sig()), str(x.dtype))
+                key = (("rfmoe_m1_fused", id(self), self._pin_generation, float(self.theta), self._bias_sig()), str(u.dtype))
                 if key not in cache:
                     cache[key] = mx.compile(self._fused_m1_forward)
-                return cache[key](x)
-            return self._fused_m1_forward(x)
-        if self.backend == "metal":
-            return self._metal_forward_arrays(x)
-        if self.backend == "hybrid":
-            return self._hybrid_forward_arrays(x)
-        return self._host_forward_arrays(x)
+                out_lat, gate_stack, hard_density, raw_score = cache[key](u)
+            else:
+                out_lat, gate_stack, hard_density, raw_score = self._fused_m1_forward(u)
+        elif self.backend == "metal":
+            out_lat, gate_stack, hard_density, raw_score = self._metal_forward_arrays(u)
+        elif self.backend == "hybrid":
+            out_lat, gate_stack, hard_density, raw_score = self._hybrid_forward_arrays(u)
+        else:
+            out_lat, gate_stack, hard_density, raw_score = self._host_forward_arrays(u)
+        out = self.latent_up(out_lat) if self.latent_up is not None else out_lat
+        if self.shared_up is not None:
+            out = out + self._shared_expert_forward(x)
+        return out, gate_stack, hard_density, raw_score
 
     def _finalize_loop_stats(self, entries: list) -> None:
         total_toks = mx.maximum(sum(e[3] for e in entries), mx.array(1.0, dtype=mx.float32))

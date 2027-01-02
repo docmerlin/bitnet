@@ -1645,6 +1645,8 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--rfmoe-num-experts", type=int, default=8)
     parser.add_argument("--rfmoe-expert-dim", type=int, default=None)
     parser.add_argument("--rfmoe-rank", type=int, default=None)
+    parser.add_argument("--rfmoe-latent-dim", type=int, default=0)
+    parser.add_argument("--rfmoe-shared-expert-dim", type=int, default=0)
     parser.add_argument("--rfmoe-theta", type=float, default=0.01)
     parser.add_argument("--rfmoe-backend", choices=("auto", "metal", "hybrid", "host"), default="auto")
     parser.add_argument("--rfmoe-density-target", type=float, default=0.25)
@@ -1925,6 +1927,8 @@ def main() -> None:
             rfmoe_num_experts=args.rfmoe_num_experts,
             rfmoe_expert_dim=args.rfmoe_expert_dim,
             rfmoe_rank=args.rfmoe_rank,
+            rfmoe_latent_dim=(int(args.rfmoe_latent_dim) or None),
+            rfmoe_shared_expert_dim=int(args.rfmoe_shared_expert_dim),
             rfmoe_theta=args.rfmoe_theta,
             rfmoe_backend=bitloom_opts["rfmoe_backend"],
             rfmoe_norm_scores=not args.no_rfmoe_norm_scores,
