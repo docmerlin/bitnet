@@ -31,12 +31,19 @@ from mlx.utils import tree_flatten, tree_unflatten
 import numpy as np
 
 from hnet.data import ByteCorpus
-from benchmarks.long_horizon_2v3 import _decode_bytes, _visualize_hierarchy, evaluate_domains_detailed
+from benchmarks.long_horizon_2v3 import (
+    _decode_bytes,
+    _visualize_hierarchy,
+    evaluate_domains_detailed,
+    evaluate_passkey_recall,
+)
 from benchmarks.train_multidomain_curve import DualCanvas, _draw_panel, _ema, _load_val_slices
 from hnet.mlx_main import bitloom_config, build_bitloom, main_config_for
 from hnet.mlx_train import (
     HNetTrainingConfig,
     MLXHNetTrainer,
+    build_seq_len_schedule,
+    default_long_context_schedule,
     load_hnet_model,
     load_hnet_weights_into,
 )
@@ -367,18 +374,48 @@ def main() -> None:
     parser.add_argument("--corpus-dir", type=str, default="runs/corpora/bitloom_mix_v1")
     parser.add_argument("--out-dir", type=str, default="runs/bitloom_56m_base")
     parser.add_argument("--steps", type=int, default=4000)
-    parser.add_argument("--batch-size", type=int, default=16)
+    parser.add_argument("--batch-size", type=int, default=None, help="Microbatch size (default: 16, auto-scaled to maintain 64 KB/step with --long-context)")
     parser.add_argument(
         "--grad-accumulation-steps",
         "--grad-accum",
         dest="grad_accumulation_steps",
         type=int,
-        default=4,
-        help="Microbatches accumulated per optimizer step (default: 4; amortizes CMUD Newton-Schulz)",
+        default=None,
+        help="Microbatches accumulated per optimizer step (default: 4, auto-scaled with --long-context)",
     )
-    parser.add_argument("--seq-len", type=int, default=1024)
+    parser.add_argument("--seq-len", type=int, default=None, help="Training sequence length (default: 16384 with --long-context, else 1024; supports up to 128K+)")
     parser.add_argument("--seq-len-start", type=int, default=None, help="Optional shorter seq_len during early warmup (e.g. 512 -> 1024)")
     parser.add_argument("--seq-len-warmup-ratio", type=float, default=0.0)
+    parser.add_argument("--seq-len-schedule", type=int, nargs="+", default=None, help="Multi-stage context curriculum (e.g. 1024 4096 16384 32768) with constant-bytes microbatch scaling")
+    parser.add_argument("--path-window-size", type=int, default=None, help="PaTH local window in core chunks before Infini flush (default: 128 with --long-context, else 256)")
+    parser.add_argument(
+        "--bitnet-checkpoint",
+        type=str,
+        default=None,
+        choices=["none", "recurrent", "all", "attn", "moe", "mlp", "every2", "recurrent_attn", "recurrent_moe", "recurrent_every2"],
+        help="Selective activation checkpointing scope for inner BitNet core",
+    )
+    parser.add_argument(
+        "--checkpoint-stages",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Activation-checkpoint outer H-Net Mamba-3 stage blocks (auto-on when seq_len >= 16384)",
+    )
+    parser.add_argument(
+        "--infini-memory-expand",
+        type=int,
+        default=0,
+        help="Widen Infini-attention key-feature dim Dm (0 = head_dim; e.g. 128 or 256 for 32K-128K+ capacity)",
+    )
+    parser.add_argument(
+        "--infini-feature-map",
+        type=str,
+        choices=["elu", "favor"],
+        default="elu",
+        help="Infini-attention memory feature map (elu or favor)",
+    )
+    parser.add_argument("--long-context", action="store_true", help="Long-context preset: seq_len=16384 (or explicit --seq-len up to 128K+), path_window=128, power-of-2 schedule, outer+inner ckpt, constant 64KB/step")
+    parser.add_argument("--eval-passkey", action=argparse.BooleanOptionalAction, default=None, help="Run cross-window passkey NLL recall probe at eval points (auto-on when seq_len >= 2048)")
     parser.add_argument("--stage-capacity-factors", type=float, nargs="+", default=None, help="Optional per-stage capacity multipliers (default: (1.20, 1.02, 1.02))")
     parser.add_argument("--d-main", type=int, default=512, help="Power-of-2 main core width (auto-sizes stage_dims & n_heads_main)")
     parser.add_argument("--n-layers-main", type=int, default=6)
@@ -426,6 +463,39 @@ def main() -> None:
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--replot-only", action="store_true")
     args = parser.parse_args()
+    if args.seq_len is None:
+        args.seq_len = 16384 if args.long_context else 1024
+    if args.batch_size is None:
+        args.batch_size = max(1, 16384 // args.seq_len) if args.long_context else 16
+    if args.grad_accumulation_steps is None:
+        args.grad_accumulation_steps = (
+            max(1, 65536 // max(args.batch_size * args.seq_len, 1)) if args.long_context else 4
+        )
+    path_window_size = (
+        int(args.path_window_size)
+        if args.path_window_size is not None
+        else (128 if args.long_context else 256)
+    )
+    ckpt_mode: bool | str = (
+        False
+        if args.bitnet_checkpoint == "none"
+        else (
+            args.bitnet_checkpoint
+            if args.bitnet_checkpoint is not None
+            else ("every2" if (args.long_context and args.seq_len >= 32768) else ("attn" if args.long_context else False))
+        )
+    )
+    ckpt_stages = (
+        bool(args.checkpoint_stages)
+        if args.checkpoint_stages is not None
+        else (args.seq_len >= 16384)
+    )
+    eval_passkey = bool(args.eval_passkey) if args.eval_passkey is not None else (args.seq_len >= 2048)
+    seq_schedule = (
+        build_seq_len_schedule(args.seq_len_schedule)
+        if args.seq_len_schedule
+        else (default_long_context_schedule(args.seq_len) if args.long_context and args.seq_len >= 2048 else None)
+    )
     if args.grad_accumulation_steps < 1:
         raise ValueError(f"--grad-accumulation-steps must be >= 1, got {args.grad_accumulation_steps}")
 
@@ -443,7 +513,16 @@ def main() -> None:
         return
 
     manifest = json.loads((Path(args.corpus_dir) / "manifest.json").read_text(encoding="utf-8"))
-    val_slices = _load_val_slices(manifest, seq_len=args.seq_len, seqs_per_domain=24)
+    doc_sep = bytes.fromhex(str(manifest["doc_sep_hex"])) if manifest.get("doc_sep_hex") else None
+    val_seqs_per_dom = (
+        2 if args.seq_len >= 65536 else (4 if args.seq_len >= 16384 else (8 if args.seq_len >= 4096 else 24))
+    )
+    val_slices = _load_val_slices(
+        manifest,
+        seq_len=args.seq_len,
+        seqs_per_domain=val_seqs_per_dom,
+        doc_sep=doc_sep,
+    )
     train_files = manifest["train_files"]
 
     mx.random.seed(args.seed)
@@ -478,6 +557,7 @@ def main() -> None:
     if args.resume and (latest_dir / "model.safetensors").exists():
         print(f"[resume] Loading checkpoint from {latest_dir} ...", flush=True)
         model = load_hnet_model(latest_dir, dtype=mx.bfloat16)
+        model.set_checkpoint_stages(ckpt_stages)
         cfg = model.config
     else:
         cfg_overrides = {}
@@ -499,7 +579,9 @@ def main() -> None:
         main_kwargs = dict(
             num_loops=args.num_loops,
             block_size=1,
-            path_window_size=256,
+            path_window_size=path_window_size,
+            infini_memory_expand=int(args.infini_memory_expand),
+            infini_feature_map=str(args.infini_feature_map),
             ffn_subln=args.ffn_subln,
             per_tensor_weight_scale=args.per_tensor_weight_scale,
             use_rfmoe=args.use_rfmoe,
@@ -517,6 +599,8 @@ def main() -> None:
         model = build_bitloom(
             cfg,
             main_cfg,
+            checkpoint_activations=ckpt_mode,
+            checkpoint_stages=ckpt_stages,
             span_conditioning=True,
             adaptive_looping=True,
             loop_skip_threshold=loop_skip_threshold,
@@ -544,7 +628,7 @@ def main() -> None:
         corpus = DistillByteCorpus(args.distill_shard, seq_len=args.seq_len, offset=cfg.offset)
         distill_alpha = float(args.distill_alpha)
     else:
-        corpus = ByteCorpus(train_files, seq_len=args.seq_len, offset=cfg.offset)
+        corpus = ByteCorpus(train_files, seq_len=args.seq_len, offset=cfg.offset, doc_sep=doc_sep)
         distill_alpha = 0.0
     train_cfg = HNetTrainingConfig(
         steps=args.steps,
@@ -554,6 +638,7 @@ def main() -> None:
         distill_temperature=float(args.distill_temperature),
         seq_len_start=args.seq_len_start,
         seq_len_warmup_steps=int(round(args.steps * float(args.seq_len_warmup_ratio))),
+        seq_len_schedule=seq_schedule,
         learning_rate=args.lr,
         fallback_learning_rate=args.fallback_lr,
         weight_decay=args.weight_decay,
@@ -677,12 +762,12 @@ def main() -> None:
         else start_step * bytes_per_step
     )
     for s in range(start_step, end_step):
-        step_bytes = args.batch_size * trainer.active_seq_len_at(s) * args.grad_accumulation_steps
         t0 = time.perf_counter()
         row = trainer.step(s)
         dt = time.perf_counter() - t0
         train_wall += dt
         step_num = s + 1
+        step_bytes = int(round(row["step_bytes"]))
         bytes_seen_total += step_bytes
         mb_seen = bytes_seen_total / 1e6
         bps = step_bytes / max(dt, 1e-9)
@@ -691,6 +776,8 @@ def main() -> None:
             "step": step_num,
             "mb_seen": mb_seen,
             "wall_s": train_wall,
+            "active_seq_len": int(round(row["active_seq_len"])),
+            "infini_gate_mean": row["infini_gate_mean"],
             "train_ce": row["ce_loss"],
             "train_bpb": row["ce_loss"] / math.log(2.0),
             "ratio_loss": row["ratio_loss"],
@@ -715,16 +802,23 @@ def main() -> None:
                 if trainer._use_rfmoe
                 else ""
             )
+            lc_s = (
+                f" L={entry['active_seq_len']} inf_g={entry['infini_gate_mean']:.3f}"
+                if (args.seq_len >= 2048 or seq_schedule is not None)
+                else ""
+            )
             print(
                 f"[step {step_num:5d}/{args.steps}] ({mb_seen:6.2f} MB, {train_wall/60:5.1f}m, ETA {eta_h:4.2f}h) | "
                 f"tr_bpb={entry['train_bpb']:.3f} comp={entry['compression_ratio']:.1f}x "
                 f"gate={entry['loop_gate_mean']:.2f} ovf={entry['overflow_fraction']*100:.1f}%/{entry['mod_overflow_fraction']*100:.1f}% "
-                f"gn={entry['grad_norm']:.2f} lr={entry['lr']:.1e}{rf_s} | {bps/1e3:.1f} KB/s",
+                f"gn={entry['grad_norm']:.2f} lr={entry['lr']:.1e}{lc_s}{rf_s} | {bps/1e3:.1f} KB/s",
                 flush=True,
             )
 
         if step_num in eval_points:
             v = evaluate_domains_detailed(model, val_slices)
+            if eval_passkey:
+                v["passkey"] = evaluate_passkey_recall(model, val_slices, seq_len=args.seq_len)
             rf_eval_str = ""
             if trainer._use_rfmoe:
                 profs = []
@@ -751,12 +845,17 @@ def main() -> None:
                 for _, val in tree_flatten(model.trainable_parameters())
                 if val.size > 0
             )
+            pk_str = (
+                f" | passkey({v['passkey']['seq_len']})={v['passkey']['recall_gain_bpb']:+.3f}"
+                if "passkey" in v
+                else ""
+            )
             print(
                 f"  >>> EVAL step {step_num:5d} ({mb_seen:6.2f} MB) | "
                 f"VAL={v['overall_bpb']:.3f}{'*' if is_best else ' '} "
                 f"(T={d['text']['bpb']:.3f} M={d['math']['bpb']:.3f} C={d['code']['bpb']:.3f}) | "
                 f"early={v['early_bpb']:.3f} late={v['late_bpb']:.3f} (gain={v['context_gain_bpb']:+.3f}) | "
-                f"comp={v['overall_total_comp']:.2f}x ({sc}) | max_w={max_w:.2f}{rf_eval_str}",
+                f"comp={v['overall_total_comp']:.2f}x ({sc}) | max_w={max_w:.2f}{rf_eval_str}{pk_str}",
                 flush=True,
             )
 

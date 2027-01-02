@@ -175,7 +175,49 @@ class HNetTrainingConfig:
     distill_temperature: float = 1.0
     seq_len_start: int | None = None
     seq_len_warmup_steps: int = 0
+    seq_len_schedule: tuple[tuple[float, int], ...] | None = None
+    constant_bytes_per_step: bool | None = None
     step_ste_weight_cache: bool | None = None
+
+
+def build_seq_len_schedule(
+    lengths: list[int] | tuple[int, ...],
+    fracs: list[float] | tuple[float, ...] | None = None,
+) -> tuple[tuple[float, int], ...]:
+    """Build a monotonic ``((start_frac, seq_len), ...)`` curriculum schedule.
+
+    When ``fracs`` is omitted, divides training evenly across the stages
+    (e.g. ``[1024, 2048, 4096] -> ((0.0, 1024), (0.333, 2048), (0.667, 4096))``).
+    """
+    seq = [int(x) for x in lengths]
+    if not seq or any(x < 16 for x in seq):
+        raise ValueError(f"seq_len_schedule lengths must be >= 16, got {lengths}")
+    if fracs is None:
+        n = len(seq)
+        return tuple((i / n, L) for i, L in enumerate(seq))
+    if len(fracs) != len(seq):
+        raise ValueError(f"fracs length ({len(fracs)}) must match lengths ({len(seq)})")
+    pairs = sorted((float(f), L) for f, L in zip(fracs, seq))
+    return tuple(pairs)
+
+
+def default_long_context_schedule(seq_len: int) -> tuple[tuple[float, int], ...]:
+    """Build a power-of-2 context ramp from 1024 up to ``seq_len`` (supports 4K..128K+)."""
+    target = int(seq_len)
+    if target <= 2048:
+        return build_seq_len_schedule([min(1024, target), target] if target > 1024 else [target])
+    stages: list[int] = []
+    cur = 1024
+    while cur * 4 <= target:
+        stages.append(cur)
+        cur *= 4
+    if cur < target:
+        stages.append(cur)
+    half = target // 2
+    if half > stages[-1] and half < target and len(stages) < 4:
+        stages.append(half)
+    stages.append(target)
+    return build_seq_len_schedule(stages)
 
 
 def learning_rate_at(step: int, config: HNetTrainingConfig) -> float:
@@ -269,7 +311,9 @@ class MLXHNetTrainer:
             else None
         )
         ckpt_val = getattr(inner_main, "checkpoint_activations", False)
-        has_ckpt = bool(ckpt_val) and ckpt_val != "none"
+        has_ckpt = (bool(ckpt_val) and ckpt_val != "none") or bool(
+            getattr(self.model, "checkpoint_stages", False)
+        )
         use_step_ste = (
             bool(self.config.step_ste_weight_cache)
             if self.config.step_ste_weight_cache is not None
@@ -441,7 +485,8 @@ class MLXHNetTrainer:
             )
 
         self._raw_loss_and_grad = nn.value_and_grad(self.model, loss_fn)
-        self._compiled_steps: dict[tuple[int | None, int | None, float | None], object] = {}
+        self._compiled_steps: dict[tuple[int | None, int | None, float | None, int | None, int | None, bool], object] = {}
+        self._last_compiled_seq_batch: tuple[int, int] | None = None
 
         def _scale_and_clip(gradients, inv_accum: mx.array):
             """Fuse gradient averaging (1/accum) with global-norm clipping in one pass."""
@@ -487,7 +532,7 @@ class MLXHNetTrainer:
             )
             self._compiled_grad_add = (
                 mx.compile(lambda a, b: tree_map(lambda x, y: x + y, a, b))
-                if self.config.grad_accumulation_steps > 1
+                if (self.config.grad_accumulation_steps > 1 or self.config.seq_len_schedule)
                 else None
             )
         else:
@@ -574,8 +619,15 @@ class MLXHNetTrainer:
         return float(self.config.capacity_anneal_factor)
 
     def active_seq_len_at(self, step_index: int) -> int:
-        """Optional shorter sequence length during early warmup steps (e.g. 512 -> 1024)."""
+        """Active sequence length at ``step_index`` from ``seq_len_schedule`` or warmup."""
         full_len = int(self.corpus.seq_len)
+        if self.config.seq_len_schedule:
+            progress = step_index / max(self.config.steps, 1)
+            chosen = self.config.seq_len_schedule[0][1]
+            for start_frac, length in sorted(self.config.seq_len_schedule, key=lambda p: p[0]):
+                if progress >= float(start_frac):
+                    chosen = int(length)
+            return min(max(int(chosen), 16), full_len)
         if (
             self.config.seq_len_start is not None
             and self.config.seq_len_warmup_steps > 0
@@ -584,12 +636,39 @@ class MLXHNetTrainer:
             return min(max(int(self.config.seq_len_start), 16), full_len)
         return full_len
 
+    def active_batch_config_at(self, step_index: int) -> tuple[int, int, int]:
+        """Return ``(seq_len, micro_batch_size, grad_accum)`` for ``step_index``.
+
+        When ``constant_bytes_per_step`` is enabled (default True when
+        ``seq_len_schedule`` is set), scales ``micro_batch_size`` inversely with
+        ``seq_len`` so both microbatch activation RAM (``B * L``) and effective
+        step bytes (``B * accum * L``) stay constant across context ramps
+        (e.g. ``16x4x1024 -> 8x4x2048 -> 4x4x4096``).
+        """
+        full_len = int(self.corpus.seq_len)
+        cur_len = self.active_seq_len_at(step_index)
+        base_b = int(self.config.batch_size)
+        base_acc = int(self.config.grad_accumulation_steps)
+        keep_const = (
+            bool(self.config.constant_bytes_per_step)
+            if self.config.constant_bytes_per_step is not None
+            else bool(self.config.seq_len_schedule)
+        )
+        if not keep_const or cur_len >= full_len:
+            return cur_len, base_b, base_acc
+        target_step_bytes = base_b * base_acc * full_len
+        max_micro_b = max(base_b, 16)
+        cur_batch = min(max_micro_b, max(1, int(round(base_b * (full_len / cur_len)))))
+        cur_accum = max(1, int(round(target_step_bytes / max(cur_batch * cur_len, 1))))
+        return cur_len, cur_batch, cur_accum
+
     def _get_grad_step(
         self,
         mtp_index: int | None,
         active_loops: int | None,
         cap_factor: float | None,
         seq_len: int | None = None,
+        batch_size: int | None = None,
     ):
         use_ste = bool(self._ste_cache_keys)
         ste_keys = self._ste_cache_keys
@@ -681,9 +760,18 @@ class MLXHNetTrainer:
                 ),
                 cached_ste,
             )
-        key = (mtp_index, active_loops, cap_factor, seq_len, use_ste)
+        key = (mtp_index, active_loops, cap_factor, seq_len, batch_size, use_ste)
         fn = self._compiled_steps.get(key)
         if fn is None:
+            if seq_len is not None and batch_size is not None:
+                sb = (int(seq_len), int(batch_size))
+                if self._last_compiled_seq_batch is not None and self._last_compiled_seq_batch != sb:
+                    # Evict old seq_len/batch compiled graphs so curriculum stages don't leak RAM.
+                    self._compiled_steps.clear()
+                    inner_main = self.model.inner_main_network
+                    if hasattr(inner_main, "backbone") and hasattr(inner_main.backbone, "reset_memory"):
+                        inner_main.backbone.reset_memory(int(batch_size))
+                self._last_compiled_seq_batch = sb
             if use_ste:
                 def _step(tokens, mask, gate_coef, rfmoe_lam, rfmoe_s, rfmoe_alpha, cached_ste):
                     return _call_with_ste(
@@ -718,28 +806,56 @@ class MLXHNetTrainer:
             self._compiled_steps[key] = fn
         return fn
 
-    def sample_batch(self, *, seq_len: int | None = None) -> tuple[mx.array, ...]:
-        indices = self._rng.integers(0, len(self.corpus), size=self.config.batch_size)
+    def sample_batch(
+        self,
+        *,
+        seq_len: int | None = None,
+        batch_size: int | None = None,
+    ) -> tuple[mx.array, ...]:
+        bsz = int(self.config.batch_size) if batch_size is None else int(batch_size)
+        indices = self._rng.integers(0, len(self.corpus), size=bsz)
         raw = self.corpus.batch(indices)
-        cur_len = int(self.corpus.seq_len) if seq_len is None else min(int(seq_len), int(self.corpus.seq_len))
+        full_len = int(self.corpus.seq_len)
+        cur_len = full_len if seq_len is None else min(int(seq_len), full_len)
+        if cur_len < full_len:
+            # Random crop offset inside each window so short-context warmup covers the entire corpus.
+            offset = int(self._rng.integers(0, full_len - cur_len + 1))
+            sl = slice(offset, offset + cur_len)
+        else:
+            sl = slice(0, full_len)
         if self._use_distill:
             return (
-                mx.array(raw["tokens"][:, :cur_len], dtype=mx.int32),
-                mx.array(raw["mask"][:, :cur_len], dtype=mx.bool_),
-                mx.array(raw["teacher_ids"][:, :cur_len], dtype=mx.int32),
-                mx.array(raw["teacher_probs"][:, :cur_len], dtype=mx.float32),
+                mx.array(raw["tokens"][:, sl], dtype=mx.int32),
+                mx.array(raw["mask"][:, sl], dtype=mx.bool_),
+                mx.array(raw["teacher_ids"][:, sl], dtype=mx.int32),
+                mx.array(raw["teacher_probs"][:, sl], dtype=mx.float32),
             )
         return (
-            mx.array(raw["tokens"][:, :cur_len], dtype=mx.int32),
-            mx.array(raw["mask"][:, :cur_len], dtype=mx.bool_),
+            mx.array(raw["tokens"][:, sl], dtype=mx.int32),
+            mx.array(raw["mask"][:, sl], dtype=mx.bool_),
         )
 
+    def _mean_infini_gate(self) -> float:
+        inner_main = self.model.inner_main_network
+        if not hasattr(inner_main, "backbone") or not hasattr(inner_main.backbone, "blocks"):
+            return 0.0
+        gates = []
+        for blk in inner_main.backbone.blocks:
+            attn = getattr(blk, "attn", None)
+            mg = getattr(attn, "memory_gate", None)
+            if mg is not None:
+                gates.append(mx.mean(mx.sigmoid(mg.astype(mx.float32))))
+        if not gates:
+            return 0.0
+        mean_g = mx.mean(mx.stack(gates))
+        mx.eval(mean_g)
+        return float(mean_g.item())
+
     def step(self, step_index: int) -> dict[str, float]:
-        accum = self.config.grad_accumulation_steps
+        cur_seq_len, cur_batch, accum = self.active_batch_config_at(step_index)
         mtp_depth = self.model.config.mtp_depth
         active_loops = self.active_loops_at(step_index)
         cap_factor = self.active_capacity_factor_at(step_index)
-        cur_seq_len = self.active_seq_len_at(step_index)
         gate_coef_val = self.loop_gate_coef_at(step_index)
         gate_coef_arr = mx.array(gate_coef_val, dtype=mx.float32)
         rf_s_val, rf_alpha_val = self.rfmoe_schedule_at(step_index)
@@ -784,13 +900,13 @@ class MLXHNetTrainer:
 
         try:
             for micro in range(accum):
-                batch_tup = self.sample_batch(seq_len=cur_seq_len)
+                batch_tup = self.sample_batch(seq_len=cur_seq_len, batch_size=cur_batch)
                 mtp_idx = (
                     mtp_head_index(step_index, micro, accum, mtp_depth)
                     if mtp_depth > 0 and self.config.mtp_loss_coef > 0.0
                     else None
                 )
-                grad_fn = self._get_grad_step(mtp_idx, active_loops, cap_factor, cur_seq_len)
+                grad_fn = self._get_grad_step(mtp_idx, active_loops, cap_factor, cur_seq_len, cur_batch)
                 if self._use_distill:
                     tokens, mask, t_ids, t_probs = batch_tup
                     if cached_ste is not None:
@@ -1007,6 +1123,11 @@ class MLXHNetTrainer:
             "rfmoe_locality": rf_locality_val,
             "rfmoe_diversity": rf_diversity_val,
             "active_loops": float(active_loops or 1),
+            "active_seq_len": float(cur_seq_len),
+            "active_batch_size": float(cur_batch),
+            "active_grad_accum": float(accum),
+            "step_bytes": float(cur_batch * accum * cur_seq_len),
+            "infini_gate_mean": self._mean_infini_gate(),
             "mud_momentum": float(mud_mom),
             "grad_norm": float(grad_norm.item()),
             "lr": lr,
@@ -1015,13 +1136,10 @@ class MLXHNetTrainer:
     def train(self, *, log_fn=print) -> list[dict[str, float]]:
         history: list[dict[str, float]] = []
         for step_index in range(self.config.steps):
-            bytes_per_step = (
-                self.config.batch_size * self.active_seq_len_at(step_index) * self.config.grad_accumulation_steps
-            )
             t0 = time.perf_counter()
             metrics = self.step(step_index)
             elapsed = time.perf_counter() - t0
-            metrics["bytes_per_second"] = bytes_per_step / max(elapsed, 1e-9)
+            metrics["bytes_per_second"] = metrics["step_bytes"] / max(elapsed, 1e-9)
             history.append(metrics)
             if (
                 step_index == 0
@@ -1425,6 +1543,26 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mud-max-row-rms", type=float, default=None)
     parser.add_argument("--bitnet-checkpoint-recurrent", action="store_true")
     parser.add_argument(
+        "--checkpoint-stages",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Activation-checkpoint outer H-Net Mamba-3 stage blocks (auto-on for seq_len >= 16384)",
+    )
+    parser.add_argument(
+        "--infini-memory-expand",
+        type=int,
+        default=0,
+        help="Widen Infini-attention key-feature dim Dm (0 = head_dim; e.g. 128 or 256 for 32K-128K+ multi-flush capacity)",
+    )
+    parser.add_argument(
+        "--infini-feature-map",
+        type=str,
+        choices=["elu", "favor"],
+        default="elu",
+        help="Infini-attention memory feature map (elu or favor)",
+    )
+    parser.add_argument("--doc-sep-null", action="store_true", help="Split corpus on NUL (0x00) so long-context sequences stay single-document")
+    parser.add_argument(
         "--bitnet-checkpoint",
         type=str,
         default=None,
@@ -1463,6 +1601,8 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--stage-capacity-factors", type=float, nargs="+", default=None, help="Optional per-stage capacity multipliers (avoids cubic factor^S padding)")
     parser.add_argument("--seq-len-start", type=int, default=None, help="Optional shorter seq_len for early warmup (e.g. 512 -> 1024)")
     parser.add_argument("--seq-len-warmup-ratio", type=float, default=0.0, help="Fraction of steps to train at --seq-len-start before switching to --seq-len")
+    parser.add_argument("--seq-len-schedule", type=int, nargs="+", default=None, help="Multi-stage context curriculum (e.g. 1024 2048 4096) with constant-bytes microbatch scaling")
+    parser.add_argument("--long-context", action="store_true", help="Long-context preset: seq_len=16384 (or explicit --seq-len up to 128K+), path_window=128, power-of-2 schedule, outer+inner ckpt")
     parser.add_argument("--router-calibrated", action="store_true", default=None)
     parser.add_argument("--no-router-calibrated", action="store_true")
     parser.add_argument("--dechunk-offset-conditioning", action="store_true", default=None)
@@ -1514,7 +1654,7 @@ def _resolve_cli_configs(args: argparse.Namespace) -> tuple[TernaryHNetConfig, i
         from hnet.mlx_main import bitloom_config
 
         base_cfg = bitloom_config(num_stages=args.bitloom_stages)
-        seq_len = 1024 if args.seq_len is None else int(args.seq_len)
+        seq_len = (16384 if args.long_context else 1024) if args.seq_len is None else int(args.seq_len)
         bitnet_loops = 4 if args.bitnet_loops is None else int(args.bitnet_loops)
         if args.no_mod_loop:
             mod_cap = None
@@ -1653,7 +1793,9 @@ def main() -> None:
             cfg,
             num_loops=bitloom_opts["bitnet_loops"],
             block_size=args.bitnet_block_size,
-            path_window_size=args.bitnet_path_window,
+            path_window_size=(128 if (args.long_context and args.bitnet_path_window == 256) else args.bitnet_path_window),
+            infini_memory_expand=int(args.infini_memory_expand),
+            infini_feature_map=str(args.infini_feature_map),
             use_rfmoe=args.bitnet_rfmoe,
             rfmoe_num_experts=args.rfmoe_num_experts,
             rfmoe_expert_dim=args.rfmoe_expert_dim,
@@ -1667,7 +1809,11 @@ def main() -> None:
         ckpt_mode = (
             args.bitnet_checkpoint
             if args.bitnet_checkpoint is not None
-            else ("recurrent" if args.bitnet_checkpoint_recurrent else False)
+            else (
+                "every2"
+                if (args.long_context and seq_len >= 32768)
+                else ("attn" if args.long_context else ("recurrent" if args.bitnet_checkpoint_recurrent else False))
+            )
         )
         main_network = MLXBitNetMainNetwork(
             cfg,
@@ -1684,7 +1830,12 @@ def main() -> None:
             mod_loop_threshold=args.mod_loop_threshold,
             hidden_loop_gate=bitloom_opts["hidden_loop_gate"],
         )
-    model = MLXTernaryHNetModel(cfg, main_network=main_network)
+    ckpt_stages = (
+        bool(args.checkpoint_stages)
+        if args.checkpoint_stages is not None
+        else (seq_len >= 16384)
+    )
+    model = MLXTernaryHNetModel(cfg, main_network=main_network, checkpoint_stages=ckpt_stages)
     if args.init_from:
         load_hnet_weights_into(model, args.init_from, dtype=dtype)
     else:
@@ -1697,10 +1848,20 @@ def main() -> None:
         corpus = DistillByteCorpus(args.distill_shard, seq_len=seq_len, offset=cfg.offset)
         distill_alpha = float(args.distill_alpha)
     elif args.corpus:
-        corpus = ByteCorpus(args.corpus, seq_len=seq_len, offset=cfg.offset)
+        corpus = ByteCorpus(
+            args.corpus,
+            seq_len=seq_len,
+            offset=cfg.offset,
+            doc_sep=(b"\x00" if args.doc_sep_null else None),
+        )
         distill_alpha = 0.0
     else:
         raise ValueError("Either --corpus or --distill-shard must be specified")
+    seq_schedule = (
+        build_seq_len_schedule(args.seq_len_schedule)
+        if args.seq_len_schedule
+        else (default_long_context_schedule(seq_len) if args.long_context and seq_len >= 2048 else None)
+    )
     train_cfg = HNetTrainingConfig(
         steps=args.steps,
         batch_size=args.batch_size,
@@ -1709,6 +1870,7 @@ def main() -> None:
         distill_temperature=float(args.distill_temperature),
         seq_len_start=args.seq_len_start,
         seq_len_warmup_steps=int(round(args.steps * float(args.seq_len_warmup_ratio))),
+        seq_len_schedule=seq_schedule,
         learning_rate=args.lr,
         mud_eight_bit=args.mud_eight_bit,
         mud_momentum_start=args.mud_momentum_start,

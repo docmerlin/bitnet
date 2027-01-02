@@ -102,9 +102,14 @@ def _stream_source(
     out_dir: Path,
     scale: float,
     val_scale: float,
+    min_chars: int | None = None,
+    max_chars: int | None = None,
+    doc_sep: bytes = _DOC_SEP,
 ) -> dict:
     val_target = int(spec.val_mb * val_scale * 1024 * 1024)
     train_target = int(spec.train_mb * scale * 1024 * 1024)
+    eff_min_chars = spec.min_chars if min_chars is None else int(min_chars)
+    eff_max_chars = spec.max_chars if max_chars is None else int(max_chars)
     val_path = out_dir / f"val_{spec.name}.txt"
     train_path = out_dir / f"train_{spec.name}.txt"
 
@@ -124,12 +129,15 @@ def _stream_source(
                 skipped += 1
                 continue
             text = raw.strip()
-            if len(text) < spec.min_chars:
+            if len(text) < eff_min_chars:
                 skipped += 1
                 continue
-            if len(text) > spec.max_chars:
-                text = text[: spec.max_chars]
-            encoded = text.encode("utf-8", errors="ignore") + _DOC_SEP
+            if len(text) > eff_max_chars:
+                text = text[:eff_max_chars]
+            encoded = text.encode("utf-8", errors="ignore")
+            if doc_sep == b"\x00":
+                encoded = encoded.replace(b"\x00", b" ")
+            encoded = encoded + doc_sep
 
             # Disjoint split: first val_target bytes go strictly to val, rest to train.
             if val_bytes < val_target:
@@ -165,9 +173,17 @@ def _stream_source(
     return info
 
 
-def _stream_source_task(task: tuple[SourceSpec, str, float, float]) -> dict:
-    spec, out_dir_str, scale, val_scale = task
-    return _stream_source(spec, out_dir=Path(out_dir_str), scale=scale, val_scale=val_scale)
+def _stream_source_task(task: tuple[SourceSpec, str, float, float, int | None, int | None, bytes]) -> dict:
+    spec, out_dir_str, scale, val_scale, min_chars, max_chars, doc_sep = task
+    return _stream_source(
+        spec,
+        out_dir=Path(out_dir_str),
+        scale=scale,
+        val_scale=val_scale,
+        min_chars=min_chars,
+        max_chars=max_chars,
+        doc_sep=doc_sep,
+    )
 
 
 def main() -> None:
@@ -186,12 +202,23 @@ def main() -> None:
         help="Multiplier on default validation sizes (1.0 = ~10 MB val)",
     )
     parser.add_argument(
+        "--long-context",
+        action="store_true",
+        help="Filter for long single documents (min_chars=16384, max_chars=262144, null doc separator for ByteCorpus)",
+    )
+    parser.add_argument("--min-chars", type=int, default=None, help="Minimum document length in characters")
+    parser.add_argument("--max-chars", type=int, default=None, help="Maximum document length in characters")
+    parser.add_argument("--doc-sep-null", action="store_true", help="Separate documents with NUL (0x00) for single-document ByteCorpus windowing")
+    parser.add_argument(
         "--workers",
         type=int,
         default=1,
         help="Number of parallel download worker processes (1..len(DEFAULT_SOURCES))",
     )
     args = parser.parse_args()
+    min_chars = args.min_chars if args.min_chars is not None else (16384 if args.long_context else None)
+    max_chars = args.max_chars if args.max_chars is not None else (262144 if args.long_context else None)
+    doc_sep = b"\x00" if (args.doc_sep_null or args.long_context) else _DOC_SEP
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -199,13 +226,24 @@ def main() -> None:
 
     workers = max(1, min(int(args.workers), len(DEFAULT_SOURCES)))
     if workers > 1:
-        tasks = [(spec, str(out_dir), args.scale, args.val_scale) for spec in DEFAULT_SOURCES]
+        tasks = [
+            (spec, str(out_dir), args.scale, args.val_scale, min_chars, max_chars, doc_sep)
+            for spec in DEFAULT_SOURCES
+        ]
         pool = ProcessPoolExecutor(max_workers=workers)
         records = list(pool.map(_stream_source_task, tasks))
         pool.shutdown(wait=False, cancel_futures=True)
     else:
         records = [
-            _stream_source(spec, out_dir=out_dir, scale=args.scale, val_scale=args.val_scale)
+            _stream_source(
+                spec,
+                out_dir=out_dir,
+                scale=args.scale,
+                val_scale=args.val_scale,
+                min_chars=min_chars,
+                max_chars=max_chars,
+                doc_sep=doc_sep,
+            )
             for spec in DEFAULT_SOURCES
         ]
 
@@ -219,6 +257,9 @@ def main() -> None:
         "out_dir": str(out_dir),
         "scale": args.scale,
         "val_scale": args.val_scale,
+        "min_chars": min_chars,
+        "max_chars": max_chars,
+        "doc_sep_hex": doc_sep.hex() if len(doc_sep) == 1 else None,
         "total_train_bytes": total_train,
         "total_val_bytes": total_val,
         "train_domain_shares": {

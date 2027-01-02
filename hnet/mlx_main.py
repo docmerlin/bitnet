@@ -776,6 +776,7 @@ def build_bitloom(
     num_stages: int = 3,
     backbone: MLXBitNet | None = None,
     checkpoint_activations: bool | str = False,
+    checkpoint_stages: bool = False,
     recurrent_quantized_matmul: bool = False,
     span_conditioning: bool = True,
     adaptive_looping: bool = True,
@@ -833,7 +834,11 @@ def build_bitloom(
         mod_capacity_align=mod_capacity_align,
         hidden_loop_gate=resolved_hidden_gate,
     )
-    return MLXTernaryHNetModel(resolved_hnet, main_network=main_network)
+    return MLXTernaryHNetModel(
+        resolved_hnet,
+        main_network=main_network,
+        checkpoint_stages=checkpoint_stages,
+    )
 
 
 def append_bitloom_rfmoe_experts(

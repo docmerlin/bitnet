@@ -3582,8 +3582,9 @@ def test_stage_capacity_factors_and_seq_len_warmup(tmp_path) -> None:
     hist = tr.train(log_fn=lambda _: None)
     assert len(hist) == 4
     assert all(np.isfinite(r["loss"]) for r in hist)
-    # Compiled both L=32 and L=64 keys cleanly
-    assert len(tr._compiled_steps) == 2
+    # Stale L=32 compiled graph was evicted after transitioning to L=64
+    assert tr._last_compiled_seq_batch == (64, 2)
+    assert len(tr._compiled_steps) == 1
 
     ckpt = tr.save(tmp_path / "scf_ckpt")
     reloaded = load_hnet_model(ckpt, dtype=mx.float32)
@@ -4018,6 +4019,273 @@ def test_fused_training_kernels_parity() -> None:
                 assert rel < 1e-3, f"{mode} E_dim={E_dim} grad {k} rel={rel}"
         finally:
             _rfmoe_defer_ema.reset(tok)
+
+
+def test_long_context_infini_flushes_and_seq_schedule(tmp_path) -> None:
+    """Long-context training trains Infini memory across window flushes and ramps seq_len at constant bytes/step."""
+    import math
+    import mlx.nn as nn
+    from benchmarks.long_horizon_2v3 import evaluate_passkey_recall
+    from hnet.mlx_train import build_seq_len_schedule
+    from mlx_model import MLXBitNetConfig, MLXPaTHAttention
+
+    # 1. Leading full-window batching + trailing remainder exact FP32 parity (128+128+72 style -> 16+16+8)
+    mx.random.seed(11)
+    pcfg = MLXBitNetConfig(
+        hidden_size=64,
+        num_attention_heads=4,
+        path_window_size=16,
+        use_hadamard=True,
+    )
+    attn = MLXPaTHAttention(pcfg)
+    mx.eval(attn.parameters())
+    x = mx.random.normal((2, 40, 64)).astype(mx.float32)  # bounds: (0,16), (16,32), (32,40)
+    seg = mx.zeros((2, 40), dtype=mx.int32)
+    z_m = mx.zeros((2, 4, 16, 16), dtype=mx.float32)
+    z_z = mx.zeros((2, 4, 16), dtype=mx.float32)
+    z_i = mx.zeros((2,), dtype=mx.bool_)
+    out_batched, *_ = attn.forward_arrays(
+        x, seg, z_m, z_z, z_i, update_memory=True, skip_empty_first=True, skip_final_update=True
+    )
+    # Force unbatched via non-None token_gate=ones (identical algebra, bypasses _batched_path_chunks)
+    out_unbatched, *_ = attn.forward_arrays(
+        x,
+        seg,
+        z_m,
+        z_z,
+        z_i,
+        update_memory=True,
+        token_gate=mx.ones((2, 40), dtype=mx.float32),
+        skip_empty_first=True,
+        skip_final_update=True,
+    )
+    mx.eval(out_batched, out_unbatched)
+    assert float(mx.max(mx.abs(out_batched - out_unbatched)).item()) < 1e-4
+
+    # 2. Infini memory_gate gets non-zero gradients when M > path_window_size, zero when M <= path_window_size
+    def _loss_with_win(win_size: int) -> float:
+        mx.random.seed(17)
+        c = bitloom_config(
+            num_stages=2,
+            stage_dims=(32, 48, 64),
+            encoder_layers=(1, 1),
+            decoder_layers=(1, 1),
+            target_ratios=(2.0, 2.0),
+            stage_capacity_factors=(1.25, 1.05),
+            capacity_align=8,
+            mamba_d_state=8,
+            mamba_head_dim=16,
+            mamba_chunk_size=16,
+            n_layers_main=3,
+            n_heads_main=4,
+            ffn_multiplier_main=2.0,
+            byte_ngram_embeddings=False,
+            core_engram=False,
+        )
+        mc = main_config_for(c, num_loops=1, path_window_size=win_size)
+        m = build_bitloom(c, mc, adaptive_looping=False, mod_loop_capacity=None, hidden_loop_gate=False)
+        mx.eval(m.parameters())
+        toks = _tokens(2, 256, seed=31)
+        _, grads = nn.value_and_grad(
+            m, lambda t: mx.mean(nn.losses.cross_entropy(m(t[:, :-1], use_static_capacity=True).logits, t[:, 1:]))
+        )(toks)
+        mx.eval(grads)
+        mg_grads = [
+            float(mx.max(mx.abs(v)).item())
+            for k, v in tree_flatten(grads)
+            if k.endswith("memory_gate")
+        ]
+        assert mg_grads
+        return max(mg_grads)
+
+    assert _loss_with_win(win_size=256) == 0.0  # M_cap < 256 -> zero Infini flushes
+    assert _loss_with_win(win_size=16) > 1e-6   # M_cap > 16  -> active multi-window Infini gradients!
+
+    # 3. Multi-stage seq_len_schedule with constant-bytes microbatch scaling (128 -> 256 -> 512)
+    mx.random.seed(21)
+    sched = build_seq_len_schedule([128, 256, 512])
+    cfg = bitloom_config(
+        num_stages=2,
+        stage_dims=(32, 48, 64),
+        encoder_layers=(1, 1),
+        decoder_layers=(1, 1),
+        target_ratios=(2.0, 2.0),
+        stage_capacity_factors=(1.25, 1.05),
+        capacity_align=8,
+        mamba_d_state=8,
+        mamba_head_dim=16,
+        mamba_chunk_size=16,
+        n_layers_main=3,
+        n_heads_main=4,
+        ffn_multiplier_main=2.0,
+        byte_ngram_embeddings=False,
+        core_engram=False,
+    )
+    mcfg = main_config_for(cfg, num_loops=1, path_window_size=16)
+    model = build_bitloom(
+        cfg,
+        mcfg,
+        checkpoint_activations="attn",
+        adaptive_looping=False,
+        mod_loop_capacity=None,
+        hidden_loop_gate=False,
+    )
+    model.set_dtype(mx.bfloat16)
+    mx.eval(model.parameters())
+    raw = (b"Long context training with Infini-attention flushes across PaTH windows.\n" * 64)
+    cpath = write_byte_corpus(tmp_path / "long_ctx.txt", raw)
+    corpus = ByteCorpus([cpath], seq_len=512, offset=cfg.offset)
+    tr = MLXHNetTrainer(
+        model,
+        corpus,
+        HNetTrainingConfig(
+            steps=6,
+            batch_size=1,
+            grad_accumulation_steps=2,
+            seq_len_schedule=sched,
+            learning_rate=1e-3,
+            fallback_learning_rate=3e-4,
+            mud_eight_bit=True,
+            compile_step=True,
+            log_every=10,
+            seed=7,
+        ),
+    )
+    hist = tr.train(log_fn=lambda _: None)
+    assert [int(r["active_seq_len"]) for r in hist] == [128, 128, 256, 256, 512, 512]
+    assert [int(r["active_batch_size"]) for r in hist] == [4, 4, 2, 2, 1, 1]
+    assert all(int(r["step_bytes"]) == 1024 for r in hist)
+    assert all(0.0 < r["infini_gate_mean"] < 1.0 for r in hist)
+    assert all(math.isfinite(r["loss"]) for r in hist)
+
+    # 4. Cross-window passkey recall helper runs cleanly
+    val_slices = {"text": [_tokens(2, 512, seed=99)]}
+    pk = evaluate_passkey_recall(model, val_slices, seq_len=320, num_trials=2)
+    assert pk["seq_len"] == 320 and math.isfinite(pk["recall_gain_bpb"])
+
+
+def test_ultra_long_context_stage_checkpoint_and_doc_sep(tmp_path) -> None:
+    """Verify -2.0 memory_gate init, outer stage checkpointing parity, doc_sep windowing, and 64K/128K schedules."""
+    import mlx.nn as nn
+    from mlx.utils import tree_flatten
+
+    from hnet.data import ByteCorpus, write_byte_corpus
+    from hnet.mlx_train import HNetTrainingConfig, MLXHNetTrainer, default_long_context_schedule
+
+    # 1. memory_gate initializes to -2.0 (sigmoid ~0.1192) to avoid ramp shock
+    mx.random.seed(5)
+    cfg = bitloom_config(
+        num_stages=2,
+        stage_dims=(32, 32, 64),
+        encoder_layers=(2, 1),
+        decoder_layers=(1, 1),
+        target_ratios=(2.0, 2.0),
+        stage_capacity_factors=(1.25, 1.05),
+        capacity_align=8,
+        mamba_d_state=8,
+        mamba_head_dim=16,
+        mamba_chunk_size=16,
+        n_layers_main=3,
+        n_heads_main=4,
+        ffn_multiplier_main=2.0,
+        byte_ngram_embeddings=False,
+        core_engram=False,
+    )
+    mcfg = main_config_for(cfg, num_loops=1, path_window_size=16, infini_memory_expand=32)
+    ref = build_bitloom(
+        cfg,
+        mcfg,
+        checkpoint_stages=False,
+        adaptive_looping=False,
+        mod_loop_capacity=None,
+        hidden_loop_gate=False,
+    )
+    mx.eval(ref.parameters())
+    for blk in ref.inner_main_network.backbone.blocks:
+        mg = blk.attn.memory_gate
+        mx.eval(mg)
+        assert float(mx.max(mx.abs(mg + 2.0)).item()) < 1e-6
+        assert blk.attn.memory_dim == 32
+
+    # 2. checkpoint_stages=True matches checkpoint_stages=False exact loss and gradients
+    ckpt_m = build_bitloom(
+        cfg,
+        mcfg,
+        checkpoint_stages=True,
+        adaptive_looping=False,
+        mod_loop_capacity=None,
+        hidden_loop_gate=False,
+    )
+    ckpt_m.update(ref.parameters())
+    mx.eval(ckpt_m.parameters())
+    toks = _tokens(2, 128, seed=19)
+
+    def _loss(model, x):
+        return mx.mean(nn.losses.cross_entropy(model(x[:, :-1], use_static_capacity=True).logits, x[:, 1:]))
+
+    l_ref, g_ref = nn.value_and_grad(ref, lambda x: _loss(ref, x))(toks)
+    l_ck, g_ck = nn.value_and_grad(ckpt_m, lambda x: _loss(ckpt_m, x))(toks)
+    mx.eval(l_ref, l_ck, g_ref, g_ck)
+    assert abs(float(l_ref.item()) - float(l_ck.item())) < 1e-5
+    ref_flat = dict(tree_flatten(g_ref))
+    ck_flat = dict(tree_flatten(g_ck))
+    max_gdiff = max(
+        float(mx.max(mx.abs(ref_flat[k] - ck_flat[k])).item()) for k in ref_flat
+    )
+    assert max_gdiff < 1e-4
+
+    # set_checkpoint_stages toggles all outer stages cleanly
+    ckpt_m.set_checkpoint_stages(False)
+    assert ckpt_m.checkpoint_stages is False
+    assert ckpt_m.backbone.encoder.checkpoint_blocks is False
+    assert ckpt_m.backbone.main_network.decoder.checkpoint_blocks is False
+    ckpt_m.set_checkpoint_stages(True)
+    assert ckpt_m.backbone.main_network.encoder.checkpoint_blocks is True
+
+    # 3. ByteCorpus(doc_sep=b"\x00") drops short docs and never crosses NUL boundaries
+    doc_short = b"short"
+    doc_a = b"A" * 80
+    doc_b = b"B" * 130
+    sep_file = write_byte_corpus(tmp_path / "docs.bin", doc_short + b"\x00" + doc_a + b"\x00" + doc_b + b"\x00")
+    dc = ByteCorpus([sep_file], seq_len=64, offset=4, doc_sep=b"\x00")
+    # doc_short (5B) -> 0 windows; doc_a (80B) -> 1 window; doc_b (130B) -> 2 windows
+    assert len(dc) == 3
+    batch = dc.batch([0, 1, 2])["tokens"]
+    assert int(batch.min()) >= 4 + ord("A")  # zero NUL (0x00) bytes leaked
+    assert set(batch[0].tolist()) == {4 + ord("A")}
+    assert set(batch[1].tolist()) == {4 + ord("B")}
+    assert set(batch[2].tolist()) == {4 + ord("B")}
+
+    # 4. Ultra-long default schedules (32K, 64K, 128K) and cur_batch <= 16 cap
+    s32 = default_long_context_schedule(32768)
+    s64 = default_long_context_schedule(65536)
+    s128 = default_long_context_schedule(131072)
+    assert [L for _, L in s32] == [1024, 4096, 16384, 32768]
+    assert [L for _, L in s64] == [1024, 4096, 16384, 32768, 65536]
+    assert [L for _, L in s128] == [1024, 4096, 16384, 65536, 131072]
+
+    # Verify active_batch_config_at caps cur_batch <= 16 and preserves target step bytes
+    raw_big = b"X" * 131072
+    big_file = write_byte_corpus(tmp_path / "big.txt", raw_big)
+    big_corpus = ByteCorpus([big_file], seq_len=65536, offset=cfg.offset)
+    tr = MLXHNetTrainer(
+        ckpt_m,
+        big_corpus,
+        HNetTrainingConfig(
+            steps=50,
+            batch_size=1,
+            grad_accumulation_steps=1,
+            seq_len_schedule=s64,
+            compile_step=False,
+        ),
+    )
+    assert tr.active_batch_config_at(0) == (1024, 16, 4)
+    assert tr.active_batch_config_at(15) == (4096, 16, 1)
+    assert tr.active_batch_config_at(25) == (16384, 4, 1)
+    assert tr.active_batch_config_at(35) == (32768, 2, 1)
+    assert tr.active_batch_config_at(45) == (65536, 1, 1)
+
+
 
 
 

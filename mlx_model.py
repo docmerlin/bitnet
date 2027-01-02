@@ -1606,7 +1606,9 @@ class MLXPaTHAttention(nn.Module):
         self.path_forget = nn.Linear(hidden, config.num_attention_heads)
         self.q_norm = nn.RMSNorm(self.head_dim, eps=config.rms_norm_eps)
         self.k_norm = nn.RMSNorm(self.head_dim, eps=config.rms_norm_eps)
-        self.memory_gate = mx.zeros((config.num_attention_heads,))
+        # -2.0 (sigmoid ~0.12) so Infini memory starts as a small residual nudge
+        # rather than a 50/50 blend with untrained memory on context-ramp transitions.
+        self.memory_gate = mx.full((config.num_attention_heads,), -2.0)
         if config.use_topk_blocks:
             # -2.0 (sigmoid ~0.12) so retrieval starts as a nudge the model can grow
             # into. The memory gate's 0.0 init puts half the output into an untrained
@@ -2618,18 +2620,32 @@ class MLXPaTHAttention(nn.Module):
             else None
         )
         memory_seg = None if segment_ids is None else segment_ids[:, 0]
-        # Local attention is chunk-independent, so run every chunk in one batched
-        # call; only the Infini carry below has to stay sequential.
-        widths = {end - start for start, end in bounds}
-        stacked = (
-            self._batched_path_chunks(q, k, v, w, beta, log_forget, segment_ids, len(bounds))
-            if len(widths) == 1 and len(bounds) > 1 and token_gate is None
-            else None
-        )
+        # Local attention is chunk-independent, so batch all leading equal-width
+        # full chunks in one call (matching prefill()); only a shorter tail chunk
+        # and the sequential Infini carry run outside the batched call.
+        first_w = bounds[0][1] - bounds[0][0] if bounds else 0
+        n_full = 0
+        while n_full < len(bounds) and (bounds[n_full][1] - bounds[n_full][0]) == first_w:
+            n_full += 1
+        stacked = None
+        if n_full > 1 and token_gate is None:
+            full_end = bounds[n_full - 1][1]
+            stacked = self._batched_path_chunks(
+                q[:, :, :full_end],
+                k[:, :, :full_end],
+                v[:, :, :full_end],
+                w[:, :full_end],
+                beta[:, :full_end],
+                log_forget[:, :full_end],
+                None if segment_ids is None else segment_ids[:, :full_end],
+                n_full,
+            )
         for index, (start, end) in enumerate(bounds):
             chunk_segments = segment_ids[:, start:end] if segment_ids is not None else None
             chunk_gate = token_gate[:, start:end] if token_gate is not None else None
-            if stacked is None:
+            if stacked is not None and index < n_full:
+                local = stacked[:, index]
+            else:
                 local = self.path_chunk(
                     q[:, :, start:end],
                     k[:, :, start:end],
@@ -2640,8 +2656,6 @@ class MLXPaTHAttention(nn.Module):
                     chunk_segments,
                     key_gate=chunk_gate,
                 )
-            else:
-                local = stacked[:, index]
             if not (skip_empty_first and index == 0):
                 memory_context = self._retrieve_memory(
                     q[:, :, start:end], memory_m, memory_z

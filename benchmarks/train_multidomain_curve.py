@@ -34,22 +34,30 @@ from hnet.mlx_train import HNetTrainingConfig, MLXHNetTrainer
 # Evaluation helpers (disjoint per-domain Val BPB, compression, loop depth)
 # ---------------------------------------------------------------------------
 
-def _load_val_slices(manifest: dict, seq_len: int, seqs_per_domain: int = 12) -> dict[str, list[mx.array]]:
+def _load_val_slices(
+    manifest: dict,
+    seq_len: int,
+    seqs_per_domain: int = 12,
+    doc_sep: bytes | None = None,
+) -> dict[str, list[mx.array]]:
     by_domain: dict[str, list[Path]] = {"text": [], "math": [], "code": []}
     for src in manifest["sources"]:
         by_domain[src["domain"]].append(Path(src["val_path"]))
 
+    if doc_sep is None and manifest.get("doc_sep_hex"):
+        doc_sep = bytes.fromhex(str(manifest["doc_sep_hex"]))
+    eval_bs = 1 if seq_len >= 16384 else (2 if seq_len >= 8192 else 4)
+
     slices: dict[str, list[mx.array]] = {}
     for domain, paths in by_domain.items():
-        corpus = ByteCorpus(paths, seq_len=seq_len, offset=4)
+        corpus = ByteCorpus(paths, seq_len=seq_len, offset=4, doc_sep=doc_sep)
         total = len(corpus)
         step = max(1, total // max(seqs_per_domain, 1))
         idxs = [min(i * step, total - 1) for i in range(min(seqs_per_domain, total))]
         batch = corpus.batch(idxs)["tokens"]
-        # Pack into mini-batches of 4 for fast Metal evaluation
         batches = []
-        for s in range(0, len(idxs), 4):
-            batches.append(mx.array(batch[s : s + 4], dtype=mx.int32))
+        for s in range(0, len(idxs), eval_bs):
+            batches.append(mx.array(batch[s : s + eval_bs], dtype=mx.int32))
         slices[domain] = batches
     return slices
 

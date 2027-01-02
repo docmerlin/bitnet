@@ -30,6 +30,7 @@ def _cached_offset_arr(val: int) -> mx.array:
 
 import mlx.core as mx
 import mlx.nn as nn
+from mlx.nn.utils import checkpoint as activation_checkpoint
 
 from hnet.mlx_blocks import MLXHBitLinear, MLXHNetMTPTransform, MLXTransformerBlock
 from hnet.config import TernaryHNetConfig
@@ -112,10 +113,12 @@ class _MLXIsotropicStack(nn.Module):
         *,
         num_heads: int,
         config: TernaryHNetConfig,
+        checkpoint_blocks: bool = False,
     ) -> None:
         super().__init__()
         self.dim = dim
         self.mixer = config.mixer
+        self.checkpoint_blocks = bool(checkpoint_blocks)
         if config.mixer == "mamba3":
             self.blocks = [MLXTernaryMamba3Block(dim, config=config) for _ in range(num_layers)]
         else:
@@ -133,8 +136,17 @@ class _MLXIsotropicStack(nn.Module):
 
     def __call__(self, x: mx.array, *, attention_mask: mx.array | None = None) -> mx.array:
         hidden = x
+        use_ckpt = self.checkpoint_blocks and self.training
         for block in self.blocks:
-            hidden = block(hidden, attention_mask=attention_mask)
+            if use_ckpt:
+                if attention_mask is None:
+                    hidden = activation_checkpoint(block)(hidden)
+                else:
+                    hidden = activation_checkpoint(
+                        block, lambda h, m, _b=block: _b(h, attention_mask=m)
+                    )(hidden, attention_mask)
+            else:
+                hidden = block(hidden, attention_mask=attention_mask)
         return hidden
 
     def prefill(self, x: mx.array) -> tuple[mx.array, list]:
@@ -266,6 +278,7 @@ class MLXHNetStage(nn.Module):
         *,
         stage_idx: int = 0,
         main_network: nn.Module | None = None,
+        checkpoint_stages: bool = False,
     ) -> None:
         super().__init__()
         self.config = config
@@ -273,6 +286,7 @@ class MLXHNetStage(nn.Module):
         self.dim = config.stage_dims[stage_idx]
         self.inner_dim = config.stage_dims[stage_idx + 1]
         self.target_ratio = config.target_ratios[stage_idx]
+        self.checkpoint_stages = bool(checkpoint_stages)
 
         num_heads = config.stage_heads[stage_idx]
         self.encoder = _MLXIsotropicStack(
@@ -280,6 +294,7 @@ class MLXHNetStage(nn.Module):
             config.encoder_layers[stage_idx],
             num_heads=num_heads,
             config=config,
+            checkpoint_blocks=self.checkpoint_stages,
         )
         self.router = MLXRoutingModule(
             self.dim,
@@ -308,6 +323,7 @@ class MLXHNetStage(nn.Module):
                 config,
                 stage_idx=stage_idx + 1,
                 main_network=main_network,
+                checkpoint_stages=self.checkpoint_stages,
             )
         else:
             self.main_network = (
@@ -319,6 +335,7 @@ class MLXHNetStage(nn.Module):
             config.decoder_layers[stage_idx],
             num_heads=num_heads,
             config=config,
+            checkpoint_blocks=self.checkpoint_stages,
         )
         self._compiled_decode = False
         self._compiled_enc_route = None
@@ -1065,9 +1082,11 @@ class MLXTernaryHNetModel(nn.Module):
         config: TernaryHNetConfig,
         *,
         main_network: nn.Module | None = None,
+        checkpoint_stages: bool = False,
     ) -> None:
         super().__init__()
         self.config = config
+        self.checkpoint_stages = bool(checkpoint_stages)
         self.byte_embeddings = nn.Embedding(config.vocab_size, config.byte_dim)
         self.byte_ngrams = (
             MLXByteNgramEmbedding(
@@ -1093,7 +1112,12 @@ class MLXTernaryHNetModel(nn.Module):
         self.cold_engrams: list[MLXColdByteEngramAdapter] = []
         self._history_len = 0
         self._update_history_len()
-        self.backbone = MLXHNetStage(config, stage_idx=0, main_network=main_network)
+        self.backbone = MLXHNetStage(
+            config,
+            stage_idx=0,
+            main_network=main_network,
+            checkpoint_stages=self.checkpoint_stages,
+        )
         self.output_norm = nn.RMSNorm(config.byte_dim, eps=_TORCH_FLOAT32_EPS)
         self.output_head = nn.Linear(config.byte_dim, config.vocab_size, bias=False)
         if config.mtp_depth > 0 and config.mtp_mode == "sequential":
@@ -1113,6 +1137,17 @@ class MLXTernaryHNetModel(nn.Module):
         self._compiled_ext_dec_head: dict[int, object] = {}
         self._compiled_decode = False
         self._weights_pinned = False
+
+    def set_checkpoint_stages(self, enabled: bool) -> None:
+        """Enable or disable activation checkpointing across all outer H-Net stages."""
+        flag = bool(enabled)
+        self.checkpoint_stages = flag
+        node = self.backbone
+        while isinstance(node, MLXHNetStage):
+            node.checkpoint_stages = flag
+            node.encoder.checkpoint_blocks = flag
+            node.decoder.checkpoint_blocks = flag
+            node = node.main_network
 
     def enable_compiled_decode(self) -> None:
         """Enable compiled streaming decode for outer Mamba-3 stages and main network."""

@@ -48,7 +48,7 @@ def _count_trainable_params(model: nn.Module) -> int:
 
 
 def evaluate_domains_detailed(model, val_slices: dict[str, list[mx.array]]) -> dict:
-    """Disjoint per-domain evaluation with early vs late position BPB breakdown."""
+    """Disjoint per-domain evaluation with early/late & multi-bin long-context BPB."""
     domain_stats: dict[str, dict] = {}
     all_nll = 0.0
     all_toks = 0
@@ -58,6 +58,18 @@ def evaluate_domains_detailed(model, val_slices: dict[str, list[mx.array]]) -> d
     all_late_toks = 0
     all_total_comps: list[float] = []
     all_stage_comps: list[list[float]] = []
+    bin_specs = [
+        ("0-512", 0, 512),
+        ("512-2K", 512, 2048),
+        ("2K-4K", 2048, 4096),
+        ("4K-8K", 4096, 8192),
+        ("8K-16K", 8192, 16384),
+        ("16K-32K", 16384, 32768),
+        ("32K-64K", 32768, 65536),
+        ("64K-128K", 65536, 131072),
+    ]
+    bin_nll = {name: 0.0 for name, _, _ in bin_specs}
+    bin_toks = {name: 0 for name, _, _ in bin_specs}
 
     for domain, batches in val_slices.items():
         dom_nll = 0.0
@@ -75,17 +87,25 @@ def evaluate_domains_detailed(model, val_slices: dict[str, list[mx.array]]) -> d
             logits = out.logits[:, :-1].astype(mx.float32)
             targets = batch[:, 1:]
             per_tok = nn.losses.cross_entropy(logits, targets, reduction="none")  # [B, L-1]
+            seq_m1 = int(per_tok.shape[1])
+            early_end = min(256, max(1, seq_m1 // 4))
+            late_start = max(early_end, seq_m1 // 2)
             loss_sum = mx.sum(per_tok)
-            early_sum = mx.sum(per_tok[:, :256])
-            late_sum = mx.sum(per_tok[:, 512:])
-            mx.eval(loss_sum, early_sum, late_sum)
+            early_sum = mx.sum(per_tok[:, :early_end])
+            late_sum = mx.sum(per_tok[:, late_start:])
+            active_bins = [(name, lo, min(hi, seq_m1)) for name, lo, hi in bin_specs if lo < seq_m1]
+            b_sums = [mx.sum(per_tok[:, lo:hi]) for _, lo, hi in active_bins]
+            mx.eval(loss_sum, early_sum, late_sum, *b_sums)
 
             dom_nll += float(loss_sum.item())
             dom_toks += int(targets.size)
             dom_early_nll += float(early_sum.item())
-            dom_early_toks += int(per_tok[:, :256].size)
+            dom_early_toks += int(per_tok[:, :early_end].size)
             dom_late_nll += float(late_sum.item())
-            dom_late_toks += int(per_tok[:, 512:].size)
+            dom_late_toks += int(per_tok[:, late_start:].size)
+            for (bname, lo, hi), bs in zip(active_bins, b_sums):
+                bin_nll[bname] += float(bs.item())
+                bin_toks[bname] += int(per_tok.shape[0] * (hi - lo))
 
             total_comp, stage_comps, depth = _measure_multistage_inner(model, batch)
             t_comps.append(total_comp)
@@ -123,15 +143,106 @@ def evaluate_domains_detailed(model, val_slices: dict[str, list[mx.array]]) -> d
     overall_stage_comps = [
         float(np.mean([sc[i] for sc in all_stage_comps])) for i in range(len(all_stage_comps[0]))
     ]
+    position_bins_bpb = {
+        name: round((bin_nll[name] / bin_toks[name]) / math.log(2.0), 4)
+        for name, _, _ in bin_specs
+        if bin_toks[name] > 0
+    }
     return {
         "overall_ce": overall_ce,
         "overall_bpb": overall_ce / math.log(2.0),
         "early_bpb": overall_early_bpb,
         "late_bpb": overall_late_bpb,
         "context_gain_bpb": overall_early_bpb - overall_late_bpb,
+        "position_bins_bpb": position_bins_bpb,
         "overall_total_comp": float(np.mean(all_total_comps)),
         "overall_stage_comps": overall_stage_comps,
         "domains": domain_stats,
+    }
+
+
+def evaluate_passkey_recall(
+    model,
+    val_slices: dict[str, list[mx.array]],
+    *,
+    seq_len: int = 4096,
+    num_trials: int = 6,
+    seed: int = 123,
+) -> dict[str, float]:
+    """Measure cross-window passkey NLL recall gain (matched vs mismatched distractor).
+
+    Embeds a random 6-digit passkey near byte ~64 of real text filler and queries
+    it at the end of ``seq_len`` bytes (crossing Infini-attention flush boundaries).
+    Positive ``recall_gain_bpb`` means the model retrieves the earlier passkey.
+    """
+    offset = int(model.config.offset)
+    rng = np.random.default_rng(seed)
+    filler_batches = val_slices.get("text") or next(iter(val_slices.values()))
+    filler_flat = np.concatenate([np.asarray(b).reshape(-1) for b in filler_batches])
+    filler_bytes = bytes(int(t) - offset for t in filler_flat if offset <= int(t) < offset + 256)
+    if len(filler_bytes) < seq_len:
+        filler_bytes = (filler_bytes * ((seq_len // max(len(filler_bytes), 1)) + 2))[:seq_len]
+
+    was_training = model.training
+    model.eval()
+    match_bpbs: list[float] = []
+    mismatch_bpbs: list[float] = []
+    try:
+        for i in range(num_trials):
+            key = f"{int(rng.integers(100000, 999999))}"
+            wrong = f"{(int(key) + 371829) % 900000 + 100000}"
+            needle = f"\nThe secret passkey is {key}.\n".encode("utf-8")
+            query_prefix = b"\nRecall the secret passkey from earlier: "
+            key_b = key.encode("utf-8")
+            wrong_b = wrong.encode("utf-8")
+
+            prefix_len = 64
+            mid_len = max(64, seq_len - prefix_len - len(needle) - len(query_prefix) - len(key_b))
+            start = (i * 517) % max(1, len(filler_bytes) - (prefix_len + mid_len))
+            head = filler_bytes[start : start + prefix_len]
+            mid = filler_bytes[start + prefix_len : start + prefix_len + mid_len]
+
+            seq_match = head + needle + mid + query_prefix + key_b
+            seq_wrong = head + needle + mid + query_prefix + wrong_b
+            klen = len(key_b)
+            if seq_len >= 16384:
+                # Run B=1 per candidate at 16K-128K+ to halve eval peak RAM.
+                pair_bpbs = []
+                for seq_cand in (seq_match, seq_wrong):
+                    ids_1 = mx.array([[offset + b for b in seq_cand]], dtype=mx.int32)
+                    out_1 = model(ids_1, use_static_capacity=False)
+                    logits_1 = out_1.logits[:, -(klen + 1) : -1].astype(mx.float32)
+                    targets_1 = ids_1[:, -klen:]
+                    ce_1 = mx.mean(nn.losses.cross_entropy(logits_1, targets_1, reduction="none"))
+                    mx.eval(ce_1)
+                    pair_bpbs.append(float(ce_1.item()) / math.log(2.0))
+                match_bpbs.append(pair_bpbs[0])
+                mismatch_bpbs.append(pair_bpbs[1])
+            else:
+                ids = mx.array(
+                    [
+                        [offset + b for b in seq_match],
+                        [offset + b for b in seq_wrong],
+                    ],
+                    dtype=mx.int32,
+                )
+                out = model(ids, use_static_capacity=False)
+                logits = out.logits[:, -(klen + 1) : -1].astype(mx.float32)
+                targets = ids[:, -klen:]
+                ce = mx.mean(nn.losses.cross_entropy(logits, targets, reduction="none"), axis=-1)
+                mx.eval(ce)
+                match_bpbs.append(float(ce[0].item()) / math.log(2.0))
+                mismatch_bpbs.append(float(ce[1].item()) / math.log(2.0))
+    finally:
+        model.train(was_training)
+
+    m_bpb = float(np.mean(match_bpbs))
+    w_bpb = float(np.mean(mismatch_bpbs))
+    return {
+        "seq_len": int(seq_len),
+        "match_bpb": round(m_bpb, 4),
+        "mismatch_bpb": round(w_bpb, 4),
+        "recall_gain_bpb": round(w_bpb - m_bpb, 4),
     }
 
 
