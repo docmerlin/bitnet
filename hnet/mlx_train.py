@@ -137,7 +137,7 @@ class HNetTrainingConfig:
     fallback_learning_rate: float = 3e-4
     weight_decay: float = 0.01
     warmup_steps: int = 50
-    lr_schedule: str = "cosine"
+    lr_schedule: str = "wsd"
     wsd_decay_ratio: float = 0.15
     grad_clip: float = 1.0
     log_every: int = 10
@@ -292,12 +292,17 @@ def auto_checkpoint_policy(
 
 
 def learning_rate_at(step: int, config: HNetTrainingConfig) -> float:
-    """Linear warmup into cosine or WSD (Warmup-Stable-Decay) cooldown."""
+    """Linear warmup into WSD (Warmup-Stable-Decay) or cosine cooldown."""
+    if config.lr_schedule not in ("wsd", "cosine"):
+        raise ValueError(f"unsupported lr_schedule: {config.lr_schedule!r} (expected 'wsd' or 'cosine')")
     if step < config.warmup_steps:
         return config.learning_rate * (step + 1) / max(config.warmup_steps, 1)
     span = max(config.steps - config.warmup_steps, 1)
     if config.lr_schedule == "wsd":
-        decay_steps = max(1, int(round(span * float(config.wsd_decay_ratio))))
+        ratio = float(config.wsd_decay_ratio)
+        if ratio <= 0.0:
+            return float(config.learning_rate)
+        decay_steps = max(1, int(round(span * ratio)))
         stable_end = max(config.warmup_steps, config.steps - decay_steps)
         if step < stable_end:
             return float(config.learning_rate)
@@ -1675,7 +1680,7 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--infini-feature-map", type=str, choices=["elu", "favor"], default="elu", help="Infini-attention memory feature map (elu or favor)")
     parser.add_argument("--infini-decay", action=argparse.BooleanOptionalAction, default=False, help="Enable learned per-head Infini memory decay gamma_h across window flushes")
     parser.add_argument("--mamba-mimo-rank", type=int, default=None, help="Mamba-3 MIMO rank (1=SISO, 2=rank-2 MIMO default for BitLoom, 4=rank-4 MIMO)")
-    parser.add_argument("--lr-schedule", type=str, choices=["cosine", "wsd"], default="cosine", help="Learning rate schedule: cosine or wsd (Warmup-Stable-Decay)")
+    parser.add_argument("--lr-schedule", type=str, choices=["wsd", "cosine"], default="wsd", help="Learning rate schedule: wsd (Warmup-Stable-Decay, default) or cosine")
     parser.add_argument("--wsd-decay-ratio", type=float, default=0.15, help="Fraction of post-warmup steps spent in WSD linear cooldown (default: 0.15)")
     parser.add_argument("--doc-sep-null", action="store_true", help="Split corpus on NUL (0x00) so long-context sequences stay single-document")
     parser.add_argument(

@@ -359,14 +359,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--lr-schedule",
-        choices=("cosine", "wsd"),
-        default="cosine",
-        help="wsd = warmup, flat at peak, then linear decay over --cooldown-ratio "
-        "(set that to ~0.4) down to --min-lr-ratio, not to zero.",
+        choices=("wsd", "cosine"),
+        default="wsd",
+        help="wsd (default) = warmup, flat at peak, then linear decay over --cooldown-ratio "
+        "down to --min-lr-ratio, not to zero.",
     )
     parser.add_argument("--min-lr-ratio", type=float, default=0.1)
     parser.add_argument("--warmup-ratio", type=float, default=0.08)
-    parser.add_argument("--cooldown-ratio", type=float, default=0.05)
+    parser.add_argument("--cooldown-ratio", type=float, default=0.15)
     parser.add_argument("--warmup-steps", type=int, default=0)
     parser.add_argument("--cooldown-steps", type=int, default=0)
     parser.add_argument("--grad-clip", type=float, default=1.0)

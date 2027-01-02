@@ -37,3 +37,26 @@ def test_cosine_still_decays_from_the_first_post_warmup_step() -> None:
 
 def test_wsd_holds_the_floor_past_the_end() -> None:
     assert _wsd(TOTAL * 2) == pytest.approx(0.1)
+
+
+def test_hnet_learning_rate_at_defaults_to_wsd() -> None:
+    from hnet.mlx_train import HNetTrainingConfig, learning_rate_at
+
+    cfg = HNetTrainingConfig(steps=1000, warmup_steps=100, learning_rate=1e-3, wsd_decay_ratio=0.15)
+    assert cfg.lr_schedule == "wsd"
+    # Warmup
+    assert learning_rate_at(0, cfg) == pytest.approx(1e-5)
+    assert learning_rate_at(99, cfg) == pytest.approx(1e-3)
+    # Stable plateau (steps 100..864)
+    stable_end = 1000 - round(900 * 0.15)
+    assert all(learning_rate_at(s, cfg) == pytest.approx(1e-3) for s in range(100, stable_end))
+    # Linear cooldown to 0
+    assert learning_rate_at(stable_end + (1000 - stable_end) // 2, cfg) < 1e-3
+    assert learning_rate_at(1000, cfg) == pytest.approx(0.0)
+    # Pure stable plateau when wsd_decay_ratio == 0
+    flat_cfg = HNetTrainingConfig(steps=1000, warmup_steps=100, learning_rate=1e-3, wsd_decay_ratio=0.0)
+    assert learning_rate_at(999, flat_cfg) == pytest.approx(1e-3)
+    # Explicit cosine still decays immediately after warmup
+    cos_cfg = HNetTrainingConfig(steps=1000, warmup_steps=100, learning_rate=1e-3, lr_schedule="cosine")
+    assert learning_rate_at(101, cos_cfg) < 1e-3
+

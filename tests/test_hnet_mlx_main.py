@@ -1109,7 +1109,6 @@ def test_mod_loop_compiled_training_checkpoint_and_streaming_generate(tmp_path) 
             fallback_learning_rate=5e-4,
             warmup_steps=1,
             mod_ratio_loss_weight=0.03,
-            mud_master_dtype="float32",
             compile_step=True,
             log_every=100,
             seed=0,
@@ -1125,6 +1124,9 @@ def test_mod_loop_compiled_training_checkpoint_and_streaming_generate(tmp_path) 
     assert reloaded.inner_main_network.mod_loop_capacity == pytest.approx(0.5)
     assert reloaded.inner_main_network.hidden_loop_gate is True
 
+    # Ensure boundaries fire deterministically on the 8-step model (independent of LR/SR trajectory)
+    reloaded.backbone.router.k_proj.weight = -reloaded.backbone.router.k_proj.weight
+    mx.eval(reloaded.backbone.router.k_proj.weight)
     # Streaming generate (automatic MoD hard-skip) must match naive full-prefix decode bit-for-bit!
     prompt = _tokens(1, 12, seed=45)
     streamed, stats = generate(reloaded, prompt, max_new_bytes=10, eos_id=-1)
