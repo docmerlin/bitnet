@@ -1063,6 +1063,7 @@ class MLXRFMoE(nn.Module):
         self._pinned_rfmoe_packed = None
         self._pinned_rfmoe_dense = None
         self._pinned_rfmoe_dtype = None
+        self.packed_cap_factor: float | None = None
         self.freeze(
             keys=[
                 "usage_ema",
@@ -1287,6 +1288,10 @@ class MLXRFMoE(nn.Module):
             bw = self.bank.effective_weight(b_gate_w, dt, (id(self), "b_gate", id(b_gate_w), self._pin_generation))
             uw = self.bank.effective_weight(w_up_w, dt, (id(self), "w_up", id(w_up_w), self._pin_generation))
             dw = self.bank.effective_weight(w_down_w, dt, (id(self), "w_down", id(w_down_w), self._pin_generation))
+            packed_cap = None
+            if self.packed_cap_factor is not None and 0.0 < float(self.packed_cap_factor) < 1.0:
+                raw_cap = int(math.ceil(float(self.packed_cap_factor) * self.num_experts * tokens))
+                packed_cap = min(self.num_experts * tokens, max(64, ((raw_cap + 63) // 64) * 64))
             output = rfmoe_packed_forward(
                 x_prep,
                 z,
@@ -1298,6 +1303,7 @@ class MLXRFMoE(nn.Module):
                 hadamard_z=self.bank.uses_hadamard(self._rank),
                 hadamard_exp=self.bank.uses_hadamard(self._expert_dim),
                 routes=routes,
+                packed_cap=packed_cap,
             )
             return output.reshape(x.shape), gate_stack, mx.mean(active), raw_score
         gate = mx.sigmoid(self._metal_grouped_linear(z, b_gate_w, self._rank, active, routes, "b_gate"))
@@ -2365,38 +2371,54 @@ class MLXPaTHAttention(nn.Module):
         path vectors — but old query outputs are not formed and thrown away.
         """
         length = q.shape[2]
-        qf, kf = q.astype(mx.float32), k.astype(mx.float32)
-        wf = w.transpose(0, 2, 1, 3)
+        use_fast_bf16 = (
+            self.config.use_path_kernel
+            and q.dtype in (mx.bfloat16, mx.float16)
+            and k.dtype == q.dtype
+            and mx.metal.is_available()
+            and mx.default_device() == mx.gpu
+        )
         beta_h = beta.transpose(0, 2, 1)
-        gram = wf @ wf.transpose(0, 1, 3, 2)
-        if self.config.use_path_kernel:
+        if use_fast_bf16:
+            wt = w.transpose(0, 2, 1, 3).astype(q.dtype)
+            gram = (wt @ wt.transpose(0, 1, 3, 2)).astype(mx.float32)
             t_inverse = path_triangular_solve_unit_diag(beta_h[..., None] * gram, beta_h)
+            wk = mx.tril(wt @ k.transpose(0, 1, 3, 2), k=-1)
+            q_used = q if query_start <= 0 else q[:, :, query_start:]
+            qk = q_used @ k.transpose(0, 1, 3, 2)
+            qw = q_used @ wt.transpose(0, 1, 3, 2)
         else:
-            eye = mx.eye(length, dtype=mx.float32)
-            system = eye + mx.tril(beta_h[..., None] * gram, k=-1)
-            t_inverse = self._path_solve(system, eye * beta_h[..., :, None], compile_friendly=False)
-        wk = mx.tril(wf @ kf.transpose(0, 1, 3, 2), k=-1)
-        q_used = qf if query_start <= 0 else qf[:, :, query_start:]
-        qk = q_used @ kf.transpose(0, 1, 3, 2)
-        qw = q_used @ wf.transpose(0, 1, 3, 2)
+            qf, kf = q.astype(mx.float32), k.astype(mx.float32)
+            wf = w.transpose(0, 2, 1, 3)
+            gram = wf @ wf.transpose(0, 1, 3, 2)
+            if self.config.use_path_kernel:
+                t_inverse = path_triangular_solve_unit_diag(beta_h[..., None] * gram, beta_h)
+            else:
+                eye = mx.eye(length, dtype=mx.float32)
+                system = eye + mx.tril(beta_h[..., None] * gram, k=-1)
+                t_inverse = self._path_solve(system, eye * beta_h[..., :, None], compile_friendly=False)
+            wk = mx.tril(wf @ kf.transpose(0, 1, 3, 2), k=-1)
+            q_used = qf if query_start <= 0 else qf[:, :, query_start:]
+            qk = q_used @ kf.transpose(0, 1, 3, 2)
+            qw = q_used @ wf.transpose(0, 1, 3, 2)
         lf_t = mx.contiguous(log_forget.transpose(0, 2, 1))
         prefix = lf_t if length <= 1 else mx.cumsum(lf_t, axis=-1)
         if query_start <= 0:
             qw = mx.tril(qw)
-            corr = (qw @ t_inverse) @ wk
+            t_for_corr = t_inverse.astype(qw.dtype) if use_fast_bf16 else t_inverse
+            corr = (qw @ t_for_corr) @ wk
             if (
                 self.config.use_path_kernel
-                and segment_ids is None
                 and key_gate is None
                 and mx.metal.is_available()
                 and mx.default_device() == mx.gpu
             ):
                 probs = path_causal_softmax(
-                    qk, corr, prefix, self.head_dim**-0.5, v.dtype
+                    qk, corr, prefix, self.head_dim**-0.5, v.dtype, segment_ids=segment_ids
                 )
                 return probs @ v, t_inverse, wk
             keep = mx.tril(mx.ones((length, length), dtype=mx.bool_))
-            logits = (qk - corr) * self.head_dim**-0.5
+            logits = (qk.astype(mx.float32) - corr.astype(mx.float32)) * self.head_dim**-0.5
             logits = logits + prefix[..., :, None] - prefix[..., None, :]
             if segment_ids is not None:
                 keep = keep & (segment_ids[:, None, :, None] == segment_ids[:, None, None, :])
@@ -2411,7 +2433,9 @@ class MLXPaTHAttention(nn.Module):
             k_pos = mx.arange(length)[None, :]
             keep = q_pos >= k_pos
             qw = mx.where(keep, qw, mx.array(0.0, dtype=qw.dtype))
-            logits = (qk - (qw @ t_inverse) @ wk) * self.head_dim**-0.5
+            t_for_corr = t_inverse.astype(qw.dtype) if use_fast_bf16 else t_inverse
+            corr = (qw @ t_for_corr) @ wk
+            logits = (qk.astype(mx.float32) - corr.astype(mx.float32)) * self.head_dim**-0.5
             logits = logits + prefix[:, :, query_start:, None] - prefix[:, :, None, :]
             if segment_ids is not None:
                 keep = keep & (
@@ -2510,7 +2534,7 @@ class MLXPaTHAttention(nn.Module):
         qw_last = q_last @ wf.transpose(0, 1, 3, 2)
         if wk is None:
             wk = mx.tril(wf @ kf.transpose(0, 1, 3, 2), k=-1)
-        corrected = (qw_last @ t_inverse) @ wk
+        corrected = (qw_last @ t_inverse) @ wk.astype(mx.float32)
         logits = (qk - corrected) * self.head_dim**-0.5
         lf_t = mx.contiguous(log_forget.transpose(0, 2, 1).astype(mx.float32))
         prefix = lf_t if length <= 1 else mx.cumsum(lf_t, axis=-1)

@@ -1443,42 +1443,59 @@ class MLXSequentialByteDrafter(nn.Module):
         distill_alpha: float = 0.0,
         self_draft_mix: float = 0.0,
         decay: float = 0.85,
+        stride: int = 1,
     ) -> mx.array:
         """Multi-step EAGLE-3 / DeepSeek-V3 sequential rollout loss across ``steps`` horizons.
 
         ``labels[:, t]`` is the byte predicted by ``dec_hidden[:, t]``; step ``k``
-        conditions on byte ``t + k`` and predicts byte ``t + k + 1``. When
-        ``target_logits`` is provided with ``distill_alpha > 0``, blends KL
-        distillation from the target's shifted logits with ground-truth CE.
-        When ``self_draft_mix > 0``, mixes self-drafted greedy tokens into
-        ``k >= 1`` (EAGLE-3 training-time testing) to prevent exposure bias.
+        conditions on byte ``t + k`` and predicts byte ``t + k + 1``. Setting
+        ``stride = steps`` partitions the sequence into non-overlapping ``steps``-byte
+        windows so every byte is predicted once across the ``steps`` horizons at
+        ``1/steps`` the compute and logit memory.
         """
         seq_len = dec_hidden.shape[1]
         max_k = min(int(steps), max(seq_len - 1, 0))
         if max_k <= 0:
             return mx.array(0.0, dtype=mx.float32)
 
-        cur_h = dec_hidden
-        cur_tok = mx.maximum(labels, mx.array(0, dtype=labels.dtype))
+        step_stride = max(1, int(stride))
+        if step_stride > 1 and seq_len <= max_k + step_stride:
+            step_stride = 1
+        base_end = seq_len - max_k if step_stride > 1 else seq_len
+
+        cur_h = dec_hidden[:, :base_end:step_stride] if step_stride > 1 else dec_hidden
+        cur_tok = mx.maximum(
+            labels[:, :base_end:step_stride] if step_stride > 1 else labels,
+            mx.array(0, dtype=labels.dtype),
+        )
         total_loss = mx.array(0.0, dtype=mx.float32)
         total_w = 0.0
 
         for k in range(max_k):
             shift = k + 1
-            valid_len = seq_len - shift
-            # Slice active prefix [:, :valid_len] where target labels[:, shift:] exist
-            h_in = cur_h[:, :valid_len]
-            tok_in = cur_tok[:, :valid_len]
+            if step_stride > 1:
+                h_in = cur_h
+                tok_in = cur_tok
+                tgt_sl = slice(shift, base_end + shift, step_stride)
+                tgt_y = labels[:, tgt_sl]
+                tgt_m = loss_mask[:, tgt_sl].astype(mx.float32)
+                t_log_slice = target_logits[:, tgt_sl] if target_logits is not None else None
+            else:
+                valid_len = seq_len - shift
+                h_in = cur_h[:, :valid_len]
+                tok_in = cur_tok[:, :valid_len]
+                tgt_y = labels[:, shift:]
+                tgt_m = loss_mask[:, shift:].astype(mx.float32)
+                t_log_slice = target_logits[:, shift:] if target_logits is not None else None
+
             next_h, out = self.step(h_in, tok_in, byte_embeddings)
             d_logits = output_head(out).astype(mx.float32)
 
-            tgt_y = labels[:, shift:]
-            tgt_m = loss_mask[:, shift:].astype(mx.float32)
             denom = mx.maximum(mx.sum(tgt_m), mx.array(1.0, dtype=mx.float32))
             ce = mx.sum(nn.losses.cross_entropy(d_logits, tgt_y, reduction="none") * tgt_m) / denom
 
-            if target_logits is not None and distill_alpha > 0.0:
-                t_log = mx.stop_gradient(target_logits[:, shift:].astype(mx.float32))
+            if t_log_slice is not None and distill_alpha > 0.0:
+                t_log = mx.stop_gradient(t_log_slice.astype(mx.float32))
                 t_log_p = t_log - mx.logsumexp(t_log, axis=-1, keepdims=True)
                 d_log_p = d_logits - mx.logsumexp(d_logits, axis=-1, keepdims=True)
                 t_p = mx.exp(t_log_p)

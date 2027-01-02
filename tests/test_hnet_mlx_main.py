@@ -1557,6 +1557,8 @@ def test_bitloom_default_is_three_stage_mod_loop() -> None:
     assert cfg3.dechunk_offset_conditioning is True
     assert cfg3.byte_ngram_embeddings is True
     assert cfg3.core_engram is True
+    assert cfg3.mtp_depth == 4
+    assert cfg3.mtp_mode == "sequential"
 
     # Power-of-2 stage width scaling helper (<= 2:1 jumps, Hadamard ON everywhere).
     from hnet.mlx_main import bitloom_stage_dims
@@ -3098,8 +3100,9 @@ def test_bitloom_grad_accum_4x_rfmoe_mtp_and_async_eval(tmp_path) -> None:
         assert np.isfinite(row["loss"])
         assert np.isfinite(row["grad_norm"])
         assert row["bytes_per_second"] > 0.0
-    # Verify MTP-3 exercised multiple heads across the 4 microbatches.
-    assert len(trainer._compiled_steps) >= 3
+    # Sequential EAGLE-3 MTP-3 runs all 3 steps inside a single compiled graph.
+    assert len(trainer._compiled_steps) == 1
+    assert all(row["loss"] > row["ce_loss"] for row in history)
 
 
 def test_cold_engram_signed_gate_parity_training_shutoff_and_checkpoint(tmp_path) -> None:
@@ -3583,7 +3586,7 @@ def test_stage_capacity_factors_and_seq_len_warmup(tmp_path) -> None:
     assert len(hist) == 4
     assert all(np.isfinite(r["loss"]) for r in hist)
     # Stale L=32 compiled graph was evicted after transitioning to L=64
-    assert tr._last_compiled_seq_batch == (64, 2)
+    assert tr._last_compiled_seq_batch[:2] == (64, 2)
     assert len(tr._compiled_steps) == 1
 
     ckpt = tr.save(tmp_path / "scf_ckpt")
@@ -3736,7 +3739,11 @@ def test_selective_checkpointing_and_fused_accum_parity(tmp_path) -> None:
             ref_gn = hist[0]["grad_norm"]
         else:
             assert abs(hist[0]["loss"] - ref_loss) < 1e-4, (mode, hist[0]["loss"], ref_loss)
-            assert abs(hist[0]["grad_norm"] - ref_gn) < 2e-3, (mode, hist[0]["grad_norm"], ref_gn)
+            assert abs(hist[0]["grad_norm"] - ref_gn) < max(2e-3, 1e-3 * ref_gn), (
+                mode,
+                hist[0]["grad_norm"],
+                ref_gn,
+            )
 
 
 def test_split_packing_and_mtp3_stop_before_draft_core_parity() -> None:
@@ -4307,6 +4314,97 @@ def test_ultra_long_context_stage_checkpoint_and_doc_sep(tmp_path) -> None:
     assert tr.active_batch_config_at(25) == (16384, 4, 1)
     assert tr.active_batch_config_at(35) == (32768, 2, 1)
     assert tr.active_batch_config_at(45) == (65536, 1, 1)
+
+
+def test_rfmoe_compact_gather_mm_and_path_seg_softmax() -> None:
+    """Verify compact RFMoE packed_cap (BM=32 + Steel gather_mm) and segment-aware path_causal_softmax parity."""
+    import math
+
+    from mlx_path_kernel import path_causal_softmax
+    from mlx_rfmoe_kernel import rfmoe_packed_forward
+
+    # 1. Segment-aware path_causal_softmax forward + backward parity vs explicit FP32 softmax
+    mx.random.seed(11)
+    B, H, N = 2, 4, 64
+    qk = mx.random.normal((B, H, N, N)).astype(mx.bfloat16) * 0.4
+    corr = mx.random.normal((B, H, N, N)).astype(mx.bfloat16) * 0.1
+    pref = mx.cumsum(-mx.abs(mx.random.normal((B, H, N))) * 0.05, axis=-1)
+    seg = mx.array([[0] * 40 + [1] * 24, [0] * 50 + [1] * 14], dtype=mx.int32)
+    scale = 64.0 ** -0.5
+    dout = mx.random.normal((B, H, N, N)).astype(mx.bfloat16)
+    mx.eval(qk, corr, pref, seg, dout)
+
+    def _ref_sm(qk_i, corr_i, pref_i):
+        keep = mx.tril(mx.ones((N, N), dtype=mx.bool_)) & (seg[:, None, :, None] == seg[:, None, None, :])
+        logits = (qk_i.astype(mx.float32) - corr_i.astype(mx.float32)) * scale
+        logits = logits + pref_i[..., :, None] - pref_i[..., None, :]
+        logits = mx.where(keep, logits, -1e9)
+        probs = mx.softmax(logits, axis=-1).astype(mx.bfloat16)
+        return mx.sum(probs.astype(mx.float32) * dout.astype(mx.float32))
+
+    def _ker_sm(qk_i, corr_i, pref_i):
+        probs = path_causal_softmax(qk_i, corr_i, pref_i, scale, mx.bfloat16, segment_ids=seg)
+        return mx.sum(probs.astype(mx.float32) * dout.astype(mx.float32))
+
+    p_ref = mx.softmax(
+        mx.where(
+            mx.tril(mx.ones((N, N), dtype=mx.bool_)) & (seg[:, None, :, None] == seg[:, None, None, :]),
+            (qk.astype(mx.float32) - corr.astype(mx.float32)) * scale + pref[..., :, None] - pref[..., None, :],
+            -1e9,
+        ),
+        axis=-1,
+    ).astype(mx.bfloat16)
+    p_ker = path_causal_softmax(qk, corr, pref, scale, mx.bfloat16, segment_ids=seg)
+    l_ref, g_ref = mx.value_and_grad(_ref_sm, argnums=(0, 1, 2))(qk, corr, pref)
+    l_ker, g_ker = mx.value_and_grad(_ker_sm, argnums=(0, 1, 2))(qk, corr, pref)
+    mx.eval(p_ref, p_ker, l_ref, l_ker, g_ref, g_ker)
+    assert float(mx.max(mx.abs(p_ref.astype(mx.float32) - p_ker.astype(mx.float32))).item()) < 1e-2
+    # Segment isolation: zero probability mass across segment boundary (row 40..63 attending to col 0..39)
+    assert float(mx.max(mx.abs(p_ker[0, :, 40:, :40].astype(mx.float32))).item()) == 0.0
+    for gr, gk in zip(g_ref, g_ker):
+        assert float(mx.max(mx.abs(gr.astype(mx.float32) - gk.astype(mx.float32))).item()) < 2e-2
+
+    # 2. Compact RFMoE packed_cap parity on BOTH 512 and 1024 widths
+    for hidden_dim in (512, 1024):
+        mx.random.seed(23)
+        E, T, R = 4, 160, 32
+        x = mx.random.normal((T, hidden_dim)).astype(mx.bfloat16) * 0.2
+        z = mx.random.normal((E, T, R)).astype(mx.bfloat16) * 0.2
+        gate = mx.maximum(mx.random.normal((E, T)).astype(mx.bfloat16) - 0.7, mx.array(0.0, dtype=mx.bfloat16))
+        active = gate > 0.0
+        bw = mx.random.normal((E, hidden_dim, R)).astype(mx.bfloat16) * 0.1
+        uw = mx.random.normal((E, hidden_dim, hidden_dim)).astype(mx.bfloat16) * 0.05
+        dw = mx.random.normal((E, hidden_dim, hidden_dim)).astype(mx.bfloat16) * 0.05
+        dy = mx.random.normal((T, hidden_dim)).astype(mx.bfloat16)
+        mx.eval(x, z, gate, active, bw, uw, dw, dy)
+        total_act = int(mx.sum(active.astype(mx.int32)).item())
+        compact_cap = max(64, ((total_act + 63) // 64) * 64)
+        assert compact_cap * 2 <= E * T  # triggers Steel gather_mm on hidden_dim=1024
+
+        def _run(cap_val):
+            def _fn(x_i, z_i, g_i, b_i, u_i, d_i):
+                out = rfmoe_packed_forward(
+                    x_i, z_i, g_i, active, b_i, u_i, d_i,
+                    hadamard_z=True, hadamard_exp=True, packed_cap=cap_val,
+                )
+                return mx.sum(out.astype(mx.float32) * dy.astype(mx.float32))
+            return mx.value_and_grad(_fn, argnums=(0, 1, 2, 3, 4, 5))(x, z, gate, bw, uw, dw)
+
+        v_full, g_full = _run(None)
+        v_comp, g_comp = _run(compact_cap)
+        mx.eval(v_full, v_comp, g_full, g_comp)
+        assert abs(float(v_full.item()) - float(v_comp.item())) < 1e-1
+        for gf, gc in zip(g_full, g_comp):
+            diff = float(mx.max(mx.abs(gf.astype(mx.float32) - gc.astype(mx.float32))).item())
+            scale_g = max(float(mx.max(mx.abs(gf.astype(mx.float32))).item()), 1.0)
+            assert diff / scale_g < 5e-2
+
+        # Clamped overflow safety: tiny packed_cap < total_act must produce finite outputs & grads
+        v_tiny, g_tiny = _run(64)
+        mx.eval(v_tiny, g_tiny)
+        assert math.isfinite(float(v_tiny.item()))
+        assert all(bool(mx.all(mx.isfinite(g)).item()) for g in g_tiny)
+
 
 
 

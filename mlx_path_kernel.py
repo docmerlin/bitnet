@@ -243,7 +243,7 @@ def reference_triangular_solve_transpose(matrix: mx.array, rhs: mx.array) -> mx.
 
 _PATH_CAUSAL_SOFTMAX_FWD = mx.fast.metal_kernel(
     name="path_causal_softmax_fwd",
-    input_names=["qk", "corr", "prefix", "scale_arr"],
+    input_names=["qk", "corr", "prefix", "scale_arr", "seg_ids"],
     output_names=["probs"],
     source=r"""
     constexpr uint N = SIZE;
@@ -252,6 +252,8 @@ _PATH_CAUSAL_SOFTMAX_FWD = mx.fast.metal_kernel(
     uint bh = threadgroup_position_in_grid.y;
     ulong row_base = (ulong(bh) * N + row) * N;
     ulong p_base = ulong(bh) * N;
+    ulong seg_base = ulong(bh / HEADS) * N;
+    int seg_i = HAS_SEG ? seg_ids[seg_base + row] : 0;
     float sc = float(scale_arr[0]);
     float pi = float(prefix[p_base + row]);
 
@@ -261,6 +263,12 @@ _PATH_CAUSAL_SOFTMAX_FWD = mx.fast.metal_kernel(
         float m = -INFINITY;
         uint cnt = 0;
         for (uint j = lane; j <= row; j += 32) {
+            if constexpr (HAS_SEG) {
+                if (seg_ids[seg_base + j] != seg_i) {
+                    vals[cnt++] = -INFINITY;
+                    continue;
+                }
+            }
             float l = (float(qk[row_base + j]) - float(corr[row_base + j])) * sc
                       + (pi - float(prefix[p_base + j]));
             vals[cnt++] = l;
@@ -269,7 +277,7 @@ _PATH_CAUSAL_SOFTMAX_FWD = mx.fast.metal_kernel(
         m = simd_max(m);
         float s = 0.0f;
         for (uint k = 0; k < cnt; ++k) {
-            float e = exp(vals[k] - m);
+            float e = (vals[k] == -INFINITY) ? 0.0f : exp(vals[k] - m);
             vals[k] = e;
             s += e;
         }
@@ -282,6 +290,9 @@ _PATH_CAUSAL_SOFTMAX_FWD = mx.fast.metal_kernel(
     } else {
         float m = -INFINITY;
         for (uint j = lane; j <= row; j += 32) {
+            if constexpr (HAS_SEG) {
+                if (seg_ids[seg_base + j] != seg_i) continue;
+            }
             float l = (float(qk[row_base + j]) - float(corr[row_base + j])) * sc
                       + (pi - float(prefix[p_base + j]));
             m = max(m, l);
@@ -289,6 +300,9 @@ _PATH_CAUSAL_SOFTMAX_FWD = mx.fast.metal_kernel(
         m = simd_max(m);
         float s = 0.0f;
         for (uint j = lane; j <= row; j += 32) {
+            if constexpr (HAS_SEG) {
+                if (seg_ids[seg_base + j] != seg_i) continue;
+            }
             float l = (float(qk[row_base + j]) - float(corr[row_base + j])) * sc
                       + (pi - float(prefix[p_base + j]));
             s += exp(l - m);
@@ -296,7 +310,7 @@ _PATH_CAUSAL_SOFTMAX_FWD = mx.fast.metal_kernel(
         s = simd_sum(s);
         float inv_s = (s > 0.0f) ? (1.0f / s) : 0.0f;
         for (uint j = lane; j < N; j += 32) {
-            if (j <= row) {
+            if (j <= row && (!HAS_SEG || seg_ids[seg_base + j] == seg_i)) {
                 float l = (float(qk[row_base + j]) - float(corr[row_base + j])) * sc
                           + (pi - float(prefix[p_base + j]));
                 probs[row_base + j] = T_OUT(exp(l - m) * inv_s);
@@ -366,17 +380,36 @@ def path_causal_softmax(
     prefix: mx.array,
     scale: float,
     out_dtype,
+    segment_ids: mx.array | None = None,
 ) -> mx.array:
-    """Fused causal ``softmax((qk - corr) * scale + prefix_i - prefix_j)`` -> ``out_dtype``."""
+    """Fused causal ``softmax((qk - corr) * scale + prefix_i - prefix_j)`` -> ``out_dtype``.
+
+    Optionally enforces per-batch ``segment_ids`` (``[B, N]`` int32) inside the
+    same Metal pass so padded/packed H-Net sequences never fall back to unfused
+    FP32 softmax.
+    """
     scale_arr = mx.array([float(scale)], dtype=mx.float32)
+    has_seg = segment_ids is not None
+    seg_in = (
+        mx.contiguous(segment_ids.astype(mx.int32))
+        if has_seg
+        else mx.zeros((1,), dtype=mx.int32)
+    )
+    heads = int(qk.shape[1]) if qk.ndim >= 4 else 1
 
     @mx.custom_function
     def _op(qk_in: mx.array, corr_in: mx.array, pref_in: mx.array) -> mx.array:
         n = qk_in.shape[-1]
         bh = qk_in.size // (n * n)
         return _PATH_CAUSAL_SOFTMAX_FWD(
-            inputs=[qk_in, corr_in, pref_in.astype(mx.float32), scale_arr],
-            template=[("T_IN", qk_in.dtype), ("T_OUT", out_dtype), ("SIZE", n)],
+            inputs=[qk_in, corr_in, pref_in.astype(mx.float32), scale_arr, seg_in],
+            template=[
+                ("T_IN", qk_in.dtype),
+                ("T_OUT", out_dtype),
+                ("SIZE", n),
+                ("HEADS", heads),
+                ("HAS_SEG", has_seg),
+            ],
             grid=(n * 32, bh, 1),
             threadgroup=(32, 1, 1),
             output_shapes=[qk_in.shape],

@@ -201,6 +201,8 @@ def bitloom_config(*, num_stages: int = 3, d_main: int | None = None, **override
         dechunk_offset_conditioning=True,
         byte_ngram_embeddings=True,
         core_engram=True,
+        mtp_depth=4,
+        mtp_mode="sequential",
     )
     if d_main is not None:
         if "stage_dims" not in overrides:

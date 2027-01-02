@@ -434,7 +434,7 @@ def main() -> None:
     parser.add_argument("--per-tensor-weight-scale", action="store_true")
     parser.add_argument("--byte-ngram-embeddings", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--core-engram", action=argparse.BooleanOptionalAction, default=None)
-    parser.add_argument("--mtp-depth", type=int, default=0)
+    parser.add_argument("--mtp-depth", type=int, default=4, help="EAGLE-3 sequential joint MTP depth (default: 4; pass 0 to disable)")
     parser.add_argument("--mtp-loss-coef", type=float, default=0.3)
     parser.add_argument("--init-from", type=str, default=None, help="Optional checkpoint dir to warm-start weights into a fresh schedule")
     parser.add_argument("--distill-shard", type=str, default=None, help="Optional Byte-Trie KL teacher .npz shard")

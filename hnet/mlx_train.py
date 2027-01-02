@@ -171,6 +171,7 @@ class HNetTrainingConfig:
     rfmoe_zipf_s: float = 1.0
     rfmoe_uniform_alpha: float = 0.1
     rfmoe_curriculum_ratio: float = 0.0
+    rfmoe_packed_cap_buckets: tuple[float, ...] | None = (0.35, 0.45, 0.65, 1.0)
     distill_alpha: float = 0.0
     distill_temperature: float = 1.0
     seq_len_start: int | None = None
@@ -366,6 +367,8 @@ class MLXHNetTrainer:
         self._rng = np.random.default_rng(self.config.seed)
         self._recent_max_boundaries: deque[int] = deque(maxlen=16)
         self._recent_overflows: deque[float] = deque(maxlen=8)
+        self._recent_rfmoe_densities: deque[float] = deque(maxlen=8)
+        self._active_rfmoe_cap_factor: float | None = None
         self._base_lrs = [
             float(self.optimizer.mud_learning_rate),
             float(self.optimizer.embedding_learning_rate),
@@ -499,6 +502,7 @@ class MLXHNetTrainer:
                     self.model.byte_embeddings,
                     self.model.output_head,
                     steps=self.model.config.mtp_depth,
+                    stride=self.model.config.mtp_depth,
                 )
                 total = total + self.config.mtp_loss_coef * mtp_loss
             elif mtp_index is not None and self.config.mtp_loss_coef > 0.0:
@@ -552,8 +556,8 @@ class MLXHNetTrainer:
             )
 
         self._raw_loss_and_grad = nn.value_and_grad(self.model, loss_fn)
-        self._compiled_steps: dict[tuple[int | None, int | None, float | None, int | None, int | None, bool], object] = {}
-        self._last_compiled_seq_batch: tuple[int, int] | None = None
+        self._compiled_steps: dict[tuple, object] = {}
+        self._last_compiled_seq_batch: tuple[int, int, float | None] | None = None
 
         def _scale_and_clip(gradients, inv_accum: mx.array):
             """Fuse gradient averaging (1/accum) with global-norm clipping in one pass."""
@@ -729,6 +733,33 @@ class MLXHNetTrainer:
         cur_accum = max(1, int(round(target_step_bytes / max(cur_batch * cur_len, 1))))
         return cur_len, cur_batch, cur_accum
 
+    def active_rfmoe_cap_factor_at(self, step_index: int) -> float | None:
+        """Select a safe compact RFMoE packed-buffer capacity bucket from live density.
+
+        Starts at full ``1.0`` (zero truncation during initial bias warmup), then
+        tightens to the smallest bucket with ``>= 1.30x + 0.02`` headroom above
+        recent peak density (e.g. ``0.35`` at ``d=0.25`` → ~2.86x smaller RFMoE
+        packed activation buffers and Apple Steel ``gather_mm`` on 600M+).
+        """
+        if not self._use_rfmoe or not self.config.rfmoe_packed_cap_buckets:
+            return None
+        buckets = tuple(sorted(float(b) for b in self.config.rfmoe_packed_cap_buckets))
+        if step_index < 8 or len(self._recent_rfmoe_densities) < 4:
+            return None
+        need = max(self._recent_rfmoe_densities) * 1.25 + 0.02
+        for b in buckets:
+            if b >= need:
+                return None if b >= 0.999 else b
+        return None
+
+    def _apply_rfmoe_cap_factor(self, cap_factor: float | None) -> None:
+        if not self._use_rfmoe or cap_factor == self._active_rfmoe_cap_factor:
+            return
+        for blk in self.model.inner_main_network.backbone.blocks:
+            if blk.moe is not None:
+                blk.moe.packed_cap_factor = cap_factor
+        self._active_rfmoe_cap_factor = cap_factor
+
     def _get_grad_step(
         self,
         mtp_index: int | None,
@@ -736,6 +767,7 @@ class MLXHNetTrainer:
         cap_factor: float | None,
         seq_len: int | None = None,
         batch_size: int | None = None,
+        rfmoe_cap: float | None = None,
     ):
         use_ste = bool(self._ste_cache_keys)
         ste_keys = self._ste_cache_keys
@@ -770,7 +802,7 @@ class MLXHNetTrainer:
                         cached_ste,
                     )
                 )
-            key = ("distill", mtp_index, active_loops, cap_factor, seq_len, use_ste)
+            key = ("distill", mtp_index, active_loops, cap_factor, seq_len, batch_size, rfmoe_cap, use_ste)
             fn = self._compiled_steps.get(key)
             if fn is None:
                 if use_ste:
@@ -827,17 +859,18 @@ class MLXHNetTrainer:
                 ),
                 cached_ste,
             )
-        key = (mtp_index, active_loops, cap_factor, seq_len, batch_size, use_ste)
+        key = (mtp_index, active_loops, cap_factor, seq_len, batch_size, rfmoe_cap, use_ste)
         fn = self._compiled_steps.get(key)
         if fn is None:
             if seq_len is not None and batch_size is not None:
-                sb = (int(seq_len), int(batch_size))
+                sb = (int(seq_len), int(batch_size), rfmoe_cap)
                 if self._last_compiled_seq_batch is not None and self._last_compiled_seq_batch != sb:
-                    # Evict old seq_len/batch compiled graphs so curriculum stages don't leak RAM.
+                    # Evict old seq_len/batch/rfmoe_cap compiled graphs so transitions don't leak RAM.
                     self._compiled_steps.clear()
-                    inner_main = self.model.inner_main_network
-                    if hasattr(inner_main, "backbone") and hasattr(inner_main.backbone, "reset_memory"):
-                        inner_main.backbone.reset_memory(int(batch_size))
+                    if self._last_compiled_seq_batch[:2] != (int(seq_len), int(batch_size)):
+                        inner_main = self.model.inner_main_network
+                        if hasattr(inner_main, "backbone") and hasattr(inner_main.backbone, "reset_memory"):
+                            inner_main.backbone.reset_memory(int(batch_size))
                 self._last_compiled_seq_batch = sb
             if use_ste:
                 def _step(tokens, mask, gate_coef, rfmoe_lam, rfmoe_s, rfmoe_alpha, cached_ste):
@@ -923,6 +956,8 @@ class MLXHNetTrainer:
         mtp_depth = self.model.config.mtp_depth
         active_loops = self.active_loops_at(step_index)
         cap_factor = self.active_capacity_factor_at(step_index)
+        rfmoe_cap = self.active_rfmoe_cap_factor_at(step_index)
+        self._apply_rfmoe_cap_factor(rfmoe_cap)
         gate_coef_val = self.loop_gate_coef_at(step_index)
         gate_coef_arr = mx.array(gate_coef_val, dtype=mx.float32)
         rf_s_val, rf_alpha_val = self.rfmoe_schedule_at(step_index)
@@ -970,10 +1005,10 @@ class MLXHNetTrainer:
                 batch_tup = self.sample_batch(seq_len=cur_seq_len, batch_size=cur_batch)
                 mtp_idx = (
                     mtp_head_index(step_index, micro, accum, mtp_depth)
-                    if mtp_depth > 0 and self.config.mtp_loss_coef > 0.0
+                    if mtp_depth > 0 and self.model.mtp_drafter is None and self.config.mtp_loss_coef > 0.0
                     else None
                 )
-                grad_fn = self._get_grad_step(mtp_idx, active_loops, cap_factor, cur_seq_len, cur_batch)
+                grad_fn = self._get_grad_step(mtp_idx, active_loops, cap_factor, cur_seq_len, cur_batch, rfmoe_cap)
                 if self._use_distill:
                     tokens, mask, t_ids, t_probs = batch_tup
                     if cached_ste is not None:
@@ -1147,6 +1182,8 @@ class MLXHNetTrainer:
         rf_diversity_val = float(rf_diversity_acc.item())
         self._recent_overflows.append(overflow_val)
         self._recent_max_boundaries.append(max_b_val)
+        if self._use_rfmoe:
+            self._recent_rfmoe_densities.append(rf_density_val)
 
         if self._use_rfmoe:
             backbone = self.model.inner_main_network.backbone
