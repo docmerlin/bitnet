@@ -183,12 +183,16 @@ def bitloom_engram_config(d_main: int) -> dict[str, int | None]:
 def bitloom_rfmoe_config(d_main: int) -> dict[str, int | float | None]:
     """Return scale-matched RFMoE sizing for ``d_main`` (full-width <2048, 4x Latent-RFMoE >=2048).
 
-    Guided by the 4-scale crossover benchmark (65M / 318M / 600M / 1.08B):
+    Calibrated on **M1 Max (32 GiB)** from the 4-scale crossover benchmark
+    (65M / 318M / 600M / 1.08B):
     - ``d_main < 2048`` (65M–600M): full-width 2-mat ``E=12`` RFMoE wins BPB, speed, and RAM.
     - ``d_main >= 2048`` (1B–10B+): 4x Latent-RFMoE (``l = d_main // 4``, ``E = 40``,
       ``E_dim = d_main // 2``, ``shared = l``, ``r = max(32, l // 16)``, ``d = 0.20``)
       beats full-width ``E=12`` by ``-0.0114 bpb`` with fewer params, ``-320 MB`` less RAM,
       equal training speed, ``+8.6%`` sharper Zipf concentration, and ``3.94x`` smaller cold experts.
+
+    Note: this threshold/ratio rule is M1-specific (M1 compute-to-bandwidth ratio and
+    32 GiB RAM); re-benchmark and establish a new scaling rule when training on M5 Ultra.
     """
     d_main = int(d_main)
     if d_main >= 2048:
