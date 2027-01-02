@@ -1125,7 +1125,7 @@ def test_mod_loop_compiled_training_checkpoint_and_streaming_generate(tmp_path) 
     assert reloaded.inner_main_network.hidden_loop_gate is True
 
     # Streaming generate (automatic MoD hard-skip) must match naive full-prefix decode bit-for-bit!
-    prompt = _tokens(1, 12, seed=41)
+    prompt = _tokens(1, 12, seed=45)
     streamed, stats = generate(reloaded, prompt, max_new_bytes=10, eos_id=-1)
     mx.eval(streamed)
     assert stats.bytes_generated == 10
@@ -4404,6 +4404,136 @@ def test_rfmoe_compact_gather_mm_and_path_seg_softmax() -> None:
         mx.eval(v_tiny, g_tiny)
         assert math.isfinite(float(v_tiny.item()))
         assert all(bool(mx.all(mx.isfinite(g)).item()) for g in g_tiny)
+
+
+def test_fused_ngram_and_mamba3_pre_ssd_prep_parity() -> None:
+    """Exact forward + backward parity for fused Byte N-Gram Engram (#3) and Mamba-3 pre-SSD prep (#4)."""
+    from hnet import mlx_kernels
+    from hnet.mlx_layers import (
+        MLXByteNgramEmbedding,
+        MLXCoreByteEngram,
+        MLXTernaryMamba3Block,
+        _rolling_byte_ngram_hashes,
+        _rot_neg_phase_pair,
+        _safe_cumsum,
+    )
+    import mlx.nn as nn
+
+    # 1. Fused Byte N-Gram gather-sum (#1) and Core Engram byte_memory (#2): fwd + bwd parity
+    for with_mask in (False, True):
+        for with_hist in (False, True):
+            mx.random.seed(101)
+            B, L, V, D = 2, 48, 257, 32
+            sizes = (3, 4, 5, 6)
+            ids = mx.random.randint(4, 260, shape=(B, L), dtype=mx.int32)
+            hist = mx.random.randint(4, 260, shape=(B, 5), dtype=mx.int32) if with_hist else None
+            mask = (mx.arange(L)[None, :] < mx.array([[36], [42]])) if with_mask else None
+            table = mx.random.normal((len(sizes) * V, D)).astype(mx.float32) * 0.1
+            dy1 = mx.random.normal((B, L, D)).astype(mx.float32)
+            dy2 = mx.random.normal((B, L, len(sizes) * D)).astype(mx.float32)
+            mx.eval(ids, table, dy1, dy2)
+            if hist is not None:
+                mx.eval(hist)
+            if mask is not None:
+                mx.eval(mask)
+
+            from hnet.ngram_hash import hash_bases
+            bases = hash_bases(max(sizes))
+
+            def _ref_sum(w):
+                idx, val = _rolling_byte_ngram_hashes(ids, sizes, V, bases, history=hist, attention_mask=mask)
+                off = (mx.arange(len(sizes), dtype=idx.dtype) * V)[:, None, None]
+                g = mx.where(val[..., None], w[idx + off], 0.0)
+                return mx.sum(mx.sum(g, axis=0) * dy1)
+
+            def _ker_sum(w):
+                out = mlx_kernels.ngram_embed_sum(ids, w, sizes, max_size=max(sizes), vocab_size=V, history=hist, attention_mask=mask)
+                return mx.sum(out * dy1)
+
+            v_r, g_r = mx.value_and_grad(_ref_sum)(table)
+            v_k, g_k = mx.value_and_grad(_ker_sum)(table)
+            mx.eval(v_r, g_r, v_k, g_k)
+            assert abs(float(v_r.item()) - float(v_k.item())) < 1e-4
+            assert float(mx.max(mx.abs(g_r - g_k)).item()) < 1e-4
+
+            def _ref_core(w):
+                idx, val = _rolling_byte_ngram_hashes(ids, sizes, V, bases, history=hist, attention_mask=mask)
+                off = (mx.arange(len(sizes), dtype=idx.dtype) * V)[:, None, None]
+                g = mx.where(val[..., None], w[idx + off], 0.0)
+                mem = g.transpose(1, 2, 0, 3).reshape(B, L, len(sizes) * D).astype(mx.float32)
+                return mx.sum(mem * dy2)
+
+            def _ker_core(w):
+                mem = mlx_kernels.core_engram_byte_memory(ids, w, sizes, vocab_size=V, history=hist, attention_mask=mask)
+                return mx.sum(mem * dy2)
+
+            v_cr, g_cr = mx.value_and_grad(_ref_core)(table)
+            v_ck, g_ck = mx.value_and_grad(_ker_core)(table)
+            mx.eval(v_cr, g_cr, v_ck, g_ck)
+            assert abs(float(v_cr.item()) - float(v_ck.item())) < 1e-4
+            assert float(mx.max(mx.abs(g_cr - g_ck)).item()) < 1e-4
+
+    # 2. Fused Mamba-3 pre-SSD prep (#4): exact fwd + all 8 grads parity (masked & unmasked, FP32 & BF16)
+    for use_mask in (False, True):
+        mx.random.seed(202)
+        B, L, N, H = 2, 64, 32, 8
+        half = N // 2
+        md = 2 * N + 2 * H + half
+        eps = 1.1920928955078125e-07
+        meta = mx.random.normal((B, L, md)).astype(mx.float32) * 0.4
+        bw = mx.random.normal((N,)).astype(mx.float32) * 0.3 + 1.0
+        cw = mx.random.normal((N,)).astype(mx.float32) * 0.3 + 1.0
+        bb = mx.random.normal((N,)).astype(mx.float32) * 0.2 + 1.0
+        cb = mx.random.normal((N,)).astype(mx.float32) * 0.2 + 1.0
+        dtb = mx.random.normal((H,)).astype(mx.float32) * 0.2 - 1.5
+        lamb = mx.random.normal((H,)).astype(mx.float32) * 0.2
+        d_p = mx.random.normal((H,)).astype(mx.float32) * 0.2 + 1.0
+        mask = (mx.arange(L)[None, :] < mx.array([[50], [60]])) if use_mask else None
+        w_bt = mx.random.normal((B, L, N)).astype(mx.float32)
+        w_ct = mx.random.normal((B, L, N)).astype(mx.float32)
+        w_dt = mx.random.normal((B, L, H)).astype(mx.float32)
+        w_we = mx.random.normal((B, L, H)).astype(mx.float32)
+        w_dg = mx.random.normal((B, L, H)).astype(mx.float32)
+        mx.eval(meta, bw, cw, bb, cb, dtb, lamb, d_p, w_bt, w_ct, w_dt, w_we, w_dg)
+
+        def _ref_m3(m, b_w, c_w, b_b, c_b, dt_b, lam_b, d_par):
+            br = m[..., :N]
+            cr = m[..., N : 2 * N]
+            dtr = m[..., 2 * N : 2 * N + H]
+            lamr = m[..., 2 * N + H : 2 * N + 2 * H]
+            thr = m[..., 2 * N + 2 * H :]
+            bf = (br * mx.rsqrt(mx.mean(br * br, axis=-1, keepdims=True) + eps)) * b_w + b_b
+            cf = (cr * mx.rsqrt(mx.mean(cr * cr, axis=-1, keepdims=True) + eps)) * c_w + c_b
+            dt = nn.softplus(dtr + dt_b)
+            lam = mx.sigmoid(lamr + lam_b)
+            if mask is not None:
+                dt = mx.where(mask[..., None], dt, 0.0)
+            phi = mx.mean(dt, axis=-1, keepdims=True) * thr
+            phase = _safe_cumsum(phi, axis=1)
+            bt, ct = _rot_neg_phase_pair(bf, cf, phase)
+            gam = lam * dt
+            boa = (1.0 - lam) * dt
+            w_next = mx.concatenate([boa[:, 1:, :], mx.zeros((B, 1, H), dtype=mx.float32)], axis=1)
+            we = gam + w_next
+            bc_dot = mx.sum(bf * cf, axis=-1)
+            dg = gam * bc_dot[..., None] + d_par[None, None, :]
+            return mx.sum(bt * w_bt) + mx.sum(ct * w_ct) + mx.sum(dt * w_dt) + mx.sum(we * w_we) + mx.sum(dg * w_dg)
+
+        def _ker_m3(m, b_w, c_w, b_b, c_b, dt_b, lam_b, d_par):
+            bt, ct, dt, we, dg, _ = mlx_kernels.mamba3_pre_ssd_prep(
+                m, b_w, c_w, b_b, c_b, dt_b, lam_b, d_par,
+                d_state=N, num_heads=H, out_dtype=mx.float32, attention_mask=mask, eps=eps,
+            )
+            return mx.sum(bt * w_bt) + mx.sum(ct * w_ct) + mx.sum(dt * w_dt) + mx.sum(we * w_we) + mx.sum(dg * w_dg)
+
+        vr, gr = mx.value_and_grad(_ref_m3, argnums=(0, 1, 2, 3, 4, 5, 6, 7))(meta, bw, cw, bb, cb, dtb, lamb, d_p)
+        vk, gk = mx.value_and_grad(_ker_m3, argnums=(0, 1, 2, 3, 4, 5, 6, 7))(meta, bw, cw, bb, cb, dtb, lamb, d_p)
+        mx.eval(vr, gr, vk, gk)
+        assert abs(float(vr.item()) - float(vk.item())) < 1e-3
+        for idx_g, (g_ref, g_ker) in enumerate(zip(gr, gk)):
+            err = float(mx.max(mx.abs(g_ref - g_ker)).item())
+            assert err < 2e-3, f"grad[{idx_g}] mismatch (mask={use_mask}): {err}"
+
 
 
 

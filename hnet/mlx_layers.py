@@ -330,6 +330,41 @@ class MLXTernaryMamba3Block(nn.Module):
             meta_dim = 2 * self.d_state + 2 * self.num_heads + (self.d_state // 2)
             z, x_act_flat, meta = mlx_kernels.mamba3_split_silu(proj, self.d_inner, meta_dim)
             x_ssm_act = x_act_flat.reshape(batch_size, seq_len, self.num_heads, self.head_dim)
+            if attention_mask is not None:
+                x_ssm_act = mx.where(attention_mask.astype(mx.bool_)[..., None, None], x_ssm_act, 0.0)
+            if not return_state and self.d_state <= 128 and self.num_heads <= 128 and self.d_state % 2 == 0:
+                b_tilde, c_tilde, dt, w_eff, diag_skip, phase = mlx_kernels.mamba3_pre_ssd_prep(
+                    meta,
+                    self.b_norm.weight,
+                    self.c_norm.weight,
+                    self.b_bias,
+                    self.c_bias,
+                    self.dt_bias,
+                    self.lam_bias,
+                    self.D,
+                    d_state=self.d_state,
+                    num_heads=self.num_heads,
+                    out_dtype=x.dtype,
+                    attention_mask=attention_mask,
+                    eps=_TORCH_FLOAT32_EPS,
+                )
+                y_ssd, final_state = mlx_kernels.mamba3_ssd(
+                    x_ssm_act,
+                    b_tilde,
+                    c_tilde,
+                    dt,
+                    w_eff,
+                    self.A_log,
+                    diag_skip,
+                    self.chunk_size,
+                    return_state=False,
+                )
+                y = y_ssd.reshape(batch_size, seq_len, self.d_inner)
+                y = self._apply_out_norm(y, z, fused=True)
+                out = x + self.out_proj(y)
+                if attention_mask is not None:
+                    out = mx.where(attention_mask.astype(mx.bool_)[..., None], out, 0.0)
+                return out, None
             m0 = self.d_state
             m1 = m0 + self.d_state
             m2 = m1 + self.num_heads
@@ -984,6 +1019,19 @@ class MLXByteNgramEmbedding(nn.Module):
             if self.proj is not None:
                 total = self.proj(total.astype(self.proj.weight.dtype)).astype(byte_embeddings.dtype)
             return byte_embeddings + total
+        if mlx_kernels.enabled() and input_ids.shape[1] > 0:
+            total = mlx_kernels.ngram_embed_sum(
+                input_ids,
+                self.embedding.weight,
+                self.sizes,
+                max_size=self.max_size,
+                vocab_size=self.vocab_size,
+                history=history,
+                attention_mask=attention_mask,
+            ).astype(byte_embeddings.dtype)
+            if self.proj is not None:
+                total = self.proj(total.astype(self.proj.weight.dtype)).astype(byte_embeddings.dtype)
+            return byte_embeddings + total
         indices, valid = _rolling_byte_ngram_hashes(
             input_ids,
             self.sizes,
@@ -1073,6 +1121,15 @@ class MLXCoreByteEngram(nn.Module):
                 self.sizes,
                 None,
                 vocab_size=self.vocab_size,
+            )
+        if mlx_kernels.enabled() and input_ids.shape[1] > 0:
+            return mlx_kernels.core_engram_byte_memory(
+                input_ids,
+                self.embedding.weight,
+                self.sizes,
+                vocab_size=self.vocab_size,
+                history=history,
+                attention_mask=attention_mask,
             )
         indices, valid = _rolling_byte_ngram_hashes(
             input_ids,
